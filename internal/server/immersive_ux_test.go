@@ -7314,3 +7314,121 @@ print("EXT_ICON_PY_TEST_OK")
 		t.Fatalf("offline python extension icon test failed: err=%v\nout=%s", err, string(out))
 	}
 }
+
+func TestSweepOrphanTabsResolvesImmersiveMethodUnderSweepLockOnHotSwitch(t *testing.T) {
+	ctrl := &fakeAppWindowTabController{
+		fakeMediaGateTabController: fakeMediaGateTabController{
+			fakeMediaTabController: fakeMediaTabController{
+				fakeTabController: fakeTabController{
+					tabs: []cdp.TabInfo{{ID: "boot_blank", URL: "about:blank", Title: "about:blank"}},
+				},
+			},
+		},
+		launcherReady: true,
+	}
+	mgr := lifecycle.NewManager(&fakeShellDocker{running: true}, fakeShellDriver{}, ctrl, lifecycle.Options{
+		TargetContainer: "ange-chrome-browser",
+		ProbeInterval:   5 * time.Millisecond,
+		IdleCheckTick:   time.Hour,
+	})
+	defer mgr.Close()
+	if err := mgr.EnsureAwake(context.Background(), "", ""); err != nil {
+		t.Fatalf("EnsureAwake: %v", err)
+	}
+
+	var methodMu sync.Mutex
+	curMethod := store.ImmersiveMethodApp
+	setMethod := func(m string) {
+		methodMu.Lock()
+		curMethod = m
+		methodMu.Unlock()
+	}
+	getMethod := func() string {
+		methodMu.Lock()
+		defer methodMu.Unlock()
+		return curMethod
+	}
+
+	var preLockGateMu sync.Mutex
+	var preLockEntered chan struct{}
+	reg := newTabRegistry(ctrl, mgr)
+	reg.immersiveEnabled = func() bool {
+		preLockGateMu.Lock()
+		ch := preLockEntered
+		if ch != nil {
+			preLockEntered = nil
+			close(ch)
+		}
+		preLockGateMu.Unlock()
+		return true
+	}
+	reg.immersiveMethod = getMethod
+
+	// Replace initial about:blank with 0px --app /blank placeholder (simulating app mode after last tab closed).
+	if err := reg.ApplyImmersiveMethod(context.Background(), store.ImmersiveMethodApp); err != nil {
+		t.Fatalf("ApplyImmersiveMethod(app init): %v", err)
+	}
+	if pages, _ := ctrl.ListTabs(context.Background()); len(pages) != 1 || !cdp.IsAppLauncherBlankURL(pages[0].URL) {
+		t.Fatalf("expected initial 0px --app /blank placeholder, got %+v", pages)
+	}
+
+	// Direction 1 (app -> crop): start sweepOrphanTabs while method == "app", block it on reg.sweepMu,
+	// switch method -> "crop" and set placeholder to about:blank, then release reg.sweepMu.
+	// The unblocked sweep MUST resolve effectiveImmersiveMethod() == "crop" under sweepMu and keep about:blank!
+	reg.sweepMu.Lock()
+	entered1 := make(chan struct{})
+	preLockGateMu.Lock()
+	preLockEntered = entered1
+	preLockGateMu.Unlock()
+
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		_ = reg.sweepOrphanTabs(context.Background(), nil)
+	}()
+	<-entered1
+
+	setMethod(store.ImmersiveMethodCrop)
+	appPages, _ := ctrl.ListTabs(context.Background())
+	_, _ = reg.ensurePlaceholderTabForMethodLocked(context.Background(), "", store.ImmersiveMethodCrop)
+	for _, p := range appPages {
+		_ = reg.closeTabEnsuringPlaceholderForMethodLocked(context.Background(), p.ID, store.ImmersiveMethodCrop)
+	}
+	reg.sweepMu.Unlock()
+	<-done1
+
+	afterCropPages, _ := ctrl.ListTabs(context.Background())
+	if len(afterCropPages) != 1 || cdp.IsAppLauncherBlankURL(afterCropPages[0].URL) || afterCropPages[0].URL != "about:blank" {
+		t.Fatalf("blocked sweepOrphanTabs reverted about:blank back to --app /blank after app->crop hot-switch: %+v", afterCropPages)
+	}
+
+	// Direction 2 (crop -> app): start sweepOrphanTabs while method == "crop", block it on reg.sweepMu,
+	// switch method -> "app" and set placeholder to --app /blank, then release reg.sweepMu.
+	// The unblocked sweep MUST resolve effectiveImmersiveMethod() == "app" under sweepMu and keep --app /blank!
+	reg.sweepMu.Lock()
+	entered2 := make(chan struct{})
+	preLockGateMu.Lock()
+	preLockEntered = entered2
+	preLockGateMu.Unlock()
+
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		_ = reg.sweepOrphanTabs(context.Background(), nil)
+	}()
+	<-entered2
+
+	setMethod(store.ImmersiveMethodApp)
+	cropPages, _ := ctrl.ListTabs(context.Background())
+	_, _ = reg.ensurePlaceholderTabForMethodLocked(context.Background(), "", store.ImmersiveMethodApp)
+	for _, p := range cropPages {
+		_ = reg.closeTabEnsuringPlaceholderForMethodLocked(context.Background(), p.ID, store.ImmersiveMethodApp)
+	}
+	reg.sweepMu.Unlock()
+	<-done2
+
+	afterAppPages, _ := ctrl.ListTabs(context.Background())
+	if len(afterAppPages) != 1 || !cdp.IsAppLauncherBlankURL(afterAppPages[0].URL) {
+		t.Fatalf("blocked sweepOrphanTabs reverted --app /blank back to about:blank after crop->app hot-switch: %+v", afterAppPages)
+	}
+}

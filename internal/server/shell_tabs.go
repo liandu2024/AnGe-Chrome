@@ -886,6 +886,10 @@ func (r *tabRegistry) ApplyImmersiveMethod(ctx context.Context, rawMethod string
 		return nil
 	}
 
+	// Wait for any in-flight final-tab teardown holding sweepMu to settle before snapshotting len(r.tabs).
+	r.sweepMu.Lock()
+	r.sweepMu.Unlock()
+
 	r.mu.Lock()
 	managedCount := len(r.tabs)
 	r.mu.Unlock()
@@ -1892,6 +1896,9 @@ func (r *tabRegistry) ensurePlaceholderTabLocked(ctx context.Context, theme stri
 }
 
 func (r *tabRegistry) ensurePlaceholderTabForMethodLocked(ctx context.Context, theme, method string) (cdp.TabInfo, error) {
+	if strings.TrimSpace(method) == "" {
+		method = r.effectiveImmersiveMethod()
+	}
 	effTheme := strings.TrimSpace(theme)
 	if effTheme != "" {
 		effTheme = auth.NormalizeTheme(effTheme)
@@ -1935,7 +1942,7 @@ func (r *tabRegistry) ensurePlaceholderTabForMethodLocked(ctx context.Context, t
 }
 
 func (r *tabRegistry) sweepOrphanTabs(ctx context.Context, keepIDs map[string]bool) int {
-	return r.sweepOrphanTabsForMethod(ctx, keepIDs, r.effectiveImmersiveMethod())
+	return r.sweepOrphanTabsForMethod(ctx, keepIDs, "")
 }
 
 func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, keepIDs map[string]bool, method string) int {
@@ -1950,6 +1957,9 @@ func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, keepIDs map[
 
 	if !r.isImmersive() || (r.mgr != nil && r.mgr.State() != lifecycle.StateReady) {
 		return 0
+	}
+	if strings.TrimSpace(method) == "" {
+		method = r.effectiveImmersiveMethod()
 	}
 	pages, err := r.ctrl.ListTabs(ctx)
 	if err != nil || len(pages) == 0 {
@@ -2082,7 +2092,7 @@ func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, keepIDs map[
 		}
 		r.mu.Unlock()
 		if !nowManaged {
-			if r.closeTabEnsuringPlaceholderLocked(ctx, oid) {
+			if r.closeTabEnsuringPlaceholderForMethodLocked(ctx, oid, method) {
 				closedCount++
 			}
 		}
@@ -2108,11 +2118,19 @@ func (r *tabRegistry) closeTabEnsuringPlaceholder(ctx context.Context, tabID str
 
 // closeTabEnsuringPlaceholderLocked must be called with r.sweepMu held (and r.mu NOT held).
 func (r *tabRegistry) closeTabEnsuringPlaceholderLocked(ctx context.Context, tabID string) bool {
+	return r.closeTabEnsuringPlaceholderForMethodLocked(ctx, tabID, "")
+}
+
+// closeTabEnsuringPlaceholderForMethodLocked must be called with r.sweepMu held (and r.mu NOT held).
+func (r *tabRegistry) closeTabEnsuringPlaceholderForMethodLocked(ctx context.Context, tabID, method string) bool {
 	if tabID == "" || !r.available() {
 		return false
 	}
 	if r.mgr != nil && r.mgr.State() != lifecycle.StateReady {
 		return false
+	}
+	if strings.TrimSpace(method) == "" {
+		method = r.effectiveImmersiveMethod()
 	}
 	pages, err := r.ctrl.ListTabs(ctx)
 	if err == nil {
@@ -2152,7 +2170,7 @@ func (r *tabRegistry) closeTabEnsuringPlaceholderLocked(ctx context.Context, tab
 
 		// Never leave Chrome with 0 surviving tabs (which would exit Chrome); spawn a placeholder tab first.
 		if surviving == 0 {
-			if ph, createErr := r.ensurePlaceholderTabLocked(ctx, ""); createErr != nil || ph.ID == "" {
+			if ph, createErr := r.ensurePlaceholderTabForMethodLocked(ctx, "", method); createErr != nil || ph.ID == "" {
 				_ = r.ctrl.NavigateTab(ctx, tabID, "about:blank")
 				r.mu.Lock()
 				delete(r.recentlyClosed, tabID)
@@ -2162,7 +2180,7 @@ func (r *tabRegistry) closeTabEnsuringPlaceholderLocked(ctx context.Context, tab
 			}
 		}
 	} else {
-		_, _ = r.ensurePlaceholderTabLocked(ctx, "")
+		_, _ = r.ensurePlaceholderTabForMethodLocked(ctx, "", method)
 	}
 	r.cleanupTabMediaGate(ctx, tabID)
 	r.clearPendingOpen(tabID)
