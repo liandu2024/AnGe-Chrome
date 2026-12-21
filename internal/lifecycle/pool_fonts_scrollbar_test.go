@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -652,5 +653,140 @@ func TestKeepaliveChromePrefsWebkitFontsAndTranslateLanguages(t *testing.T) {
 	}
 	if !stAfter.ModTime().Equal(stBefore.ModTime()) {
 		t.Fatalf("expected idempotent no-op when Preferences already aligned, mtime changed %v -> %v", stBefore.ModTime(), stAfter.ModTime())
+	}
+}
+
+func TestDockerfilePrebundlesBuiltinFontsDockerignoreAndUnzipWhitespaceFallback(t *testing.T) {
+	dockerfilePath := filepath.Join("..", "..", "Dockerfile")
+	dockerfileBytes, err := os.ReadFile(dockerfilePath)
+	if err != nil {
+		t.Fatalf("ReadFile(Dockerfile): %v", err)
+	}
+	dockerfileSrc := string(dockerfileBytes)
+	for _, wantToken := range []string{
+		"FROM --platform=$BUILDPLATFORM alpine:3.21 AS fonts",
+		"COPY deploy/scripts/download-fonts.sh /tmp/download-fonts.sh",
+		"sh /tmp/download-fonts.sh --dir /bundled-fonts",
+		"FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder",
+		"GOOS=${TARGETOS} GOARCH=${TARGETARCH}",
+		"FROM scratch",
+		"COPY --from=fonts /bundled-fonts/builtin /builtin-fonts",
+		"USER 65534:65534",
+	} {
+		if !strings.Contains(dockerfileSrc, wantToken) {
+			t.Fatalf("Dockerfile missing required token %q", wantToken)
+		}
+	}
+
+	dockerignorePath := filepath.Join("..", "..", ".dockerignore")
+	dockerignoreBytes, err := os.ReadFile(dockerignorePath)
+	if err != nil {
+		t.Fatalf("ReadFile(.dockerignore): %v", err)
+	}
+	dockerignoreSrc := string(dockerignoreBytes)
+	for _, wantIgnore := range []string{
+		".git",
+		".github",
+		".gemini-task",
+		".stitch",
+		"deploy/data",
+		"deploy/.env",
+		"data",
+		"docs/screenshots",
+		"*.log",
+		".DS_Store",
+		"/ange-chrome",
+		"/bin",
+		"/dist",
+	} {
+		if !strings.Contains(dockerignoreSrc, wantIgnore) {
+			t.Fatalf(".dockerignore missing required exclusion %q", wantIgnore)
+		}
+	}
+
+	// Offline test of download-fonts.sh unzip fallback when internal zip paths AND temp/output dirs contain spaces
+	if _, lookErr := exec.LookPath("unzip"); lookErr != nil {
+		t.Skip("unzip not found on host, skipping unzip fallback whitespace test")
+	}
+	scriptBytes, err := os.ReadFile(filepath.Join("..", "..", "deploy", "scripts", "download-fonts.sh"))
+	if err != nil {
+		t.Fatalf("ReadFile(download-fonts.sh): %v", err)
+	}
+	rawScript := string(scriptBytes)
+	startIdx := strings.Index(rawScript, "extract_matching_fonts() {")
+	endIdx := strings.Index(rawScript, "install_font_pack() {")
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatal("failed to locate extract_matching_fonts() block in download-fonts.sh")
+	}
+	extractFunc := rawScript[startIdx:endIdx]
+
+	spaceBase := filepath.Join(t.TempDir(), "dir with spaces")
+	tmpSpaceDir := filepath.Join(spaceBase, "tmp extract area")
+	outSpaceDir := filepath.Join(spaceBase, "out builtin fonts")
+	noPyBin := filepath.Join(spaceBase, "no-py-bin")
+	for _, d := range []string{tmpSpaceDir, outSpaceDir, noPyBin} {
+		if mkErr := os.MkdirAll(d, 0o755); mkErr != nil {
+			t.Fatalf("MkdirAll(%s): %v", d, mkErr)
+		}
+	}
+	for _, tool := range []string{"unzip", "find", "basename", "cp", "chmod", "mv", "rm", "mkdir"} {
+		if p, lookErr := exec.LookPath(tool); lookErr == nil {
+			_ = os.Symlink(p, filepath.Join(noPyBin, tool))
+		}
+	}
+
+	zipPath := filepath.Join(spaceBase, "HarmonyOS Sans Archive.zip")
+	zfOut, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("Create(zipPath): %v", err)
+	}
+	zw := zip.NewWriter(zfOut)
+	for entryPath, content := range map[string]string{
+		"HarmonyOS Sans/HarmonyOS Sans SC/HarmonyOS_Sans_SC_Regular.ttf": "font-regular-bytes",
+		"HarmonyOS Sans/Chinese Fonts/HarmonyOS_Sans_SC_Bold.ttf":        "font-bold-bytes",
+		"HarmonyOS Sans/Unused Folder/HarmonyOS_Sans_SC_Medium.ttf":      "should-not-extract",
+	} {
+		w, wErr := zw.Create(entryPath)
+		if wErr != nil {
+			t.Fatalf("zw.Create(%s): %v", entryPath, wErr)
+		}
+		if _, wErr := w.Write([]byte(content)); wErr != nil {
+			t.Fatalf("zw.Write(%s): %v", entryPath, wErr)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zw.Close: %v", err)
+	}
+	if err := zfOut.Close(); err != nil {
+		t.Fatalf("zfOut.Close: %v", err)
+	}
+
+	runSnippet := "set -eu\nTMP_DIR=\"$TEST_TMP_DIR\"\n" + extractFunc +
+		"\nextract_matching_fonts \"$TEST_ZIP\" \"$TEST_OUT\" \"HarmonyOS_Sans_SC_Regular.ttf|HarmonyOS_Sans_SC_Bold.ttf\"\n"
+	cmd := exec.Command("sh", "-c", runSnippet)
+	cmd.Env = []string{
+		"PATH=" + noPyBin,
+		"TEST_TMP_DIR=" + tmpSpaceDir,
+		"TEST_ZIP=" + zipPath,
+		"TEST_OUT=" + outSpaceDir,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("unzip whitespace fallback failed: %v\noutput: %s", err, string(out))
+	}
+	if !strings.Contains(string(out), "已提取 2 个字体文件") {
+		t.Fatalf("expected count 2 in output, got: %s", string(out))
+	}
+	for wantFile, wantBody := range map[string]string{
+		"HarmonyOS_Sans_SC_Regular.ttf": "font-regular-bytes",
+		"HarmonyOS_Sans_SC_Bold.ttf":    "font-bold-bytes",
+	} {
+		gotBytes, rdErr := os.ReadFile(filepath.Join(outSpaceDir, wantFile))
+		if rdErr != nil || string(gotBytes) != wantBody {
+			t.Fatalf("extracted %s = (%q, %v), want %q", wantFile, string(gotBytes), rdErr, wantBody)
+		}
+	}
+	if _, stErr := os.Stat(filepath.Join(outSpaceDir, "HarmonyOS_Sans_SC_Medium.ttf")); !os.IsNotExist(stErr) {
+		t.Fatalf("unexpected non-matching font extracted: %v", stErr)
 	}
 }

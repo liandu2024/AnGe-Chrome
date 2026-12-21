@@ -32,8 +32,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DataDir != "/data" || cfg.Stateless {
 		t.Errorf("DataDir=%q Stateless=%v, want /data and false", cfg.DataDir, cfg.Stateless)
 	}
-	if cfg.FontsDir != "/fonts" || cfg.HostFontsDir != "" {
-		t.Errorf("FontsDir=%q HostFontsDir=%q, want /fonts and empty", cfg.FontsDir, cfg.HostFontsDir)
+	if cfg.FontsDir != "/fonts" || cfg.BundledFontsDir != "/builtin-fonts" || cfg.HostFontsDir != "" {
+		t.Errorf("FontsDir=%q BundledFontsDir=%q HostFontsDir=%q, want /fonts, /builtin-fonts, and empty", cfg.FontsDir, cfg.BundledFontsDir, cfg.HostFontsDir)
 	}
 	if cfg.Driver != DriverSelkies {
 		t.Errorf("Driver = %q, want %q", cfg.Driver, DriverSelkies)

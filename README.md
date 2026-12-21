@@ -1,8 +1,62 @@
-# AnGe-Chrome
+<div align="center">
+  <img src="./internal/web/brand/logo.svg" alt="AnGe-Chrome Logo" height="56" />
+  <h1>AnGe-Chrome</h1>
+  <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
+  <p>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.3.0</code></a>
+    &nbsp;·&nbsp;
+    <code>Go 1.24 Pure Stdlib</code>
+    &nbsp;·&nbsp;
+    <a href="https://github.com/liandu2024/AnGe-Chrome"><code>GHCR Multi-Arch (linux/amd64 | linux/arm64)</code></a>
+    &nbsp;·&nbsp;
+    <a href="./LICENSE"><code>MIT License</code></a>
+  </p>
+</div>
 
 **AnGe-Chrome (`v0.3.0`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
-它采用 `100%` Go 标准库构建（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，`scratch` 静态镜像约 `12 MB`，网关休眠态常驻内存 `< 25 MB`），直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎。外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过细粒度权限范围（`Scopes`）的 HTTP JSON API 接入。
+网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过细粒度权限范围（`Scopes`）的 HTTP JSON API 接入。
+
+> **官方推荐联动 — [AnGe-Panel](https://panel.angeworld.cc)（[官网](https://panel.angeworld.cc) · [GitHub](https://github.com/liandu2024/AnGe-Panel)）**
+>
+> 颜值+体验双天花板的网站书签收藏导航系统，原生支持一键免密唤起 AnGe-Chrome 云浏览器。在 AnGe-Chrome 后台签发一枚 `AnGe-Panel` 权限模板密钥并填入面板后台，即可直接从书签卡片按应用窗口无栏模式或完整浏览器模式按需唤醒独立云端工作区。
+
+---
+
+## 界面预览
+
+<p align="center">
+  <img src="./docs/screenshots/overview.png" alt="概览控制台与多用户隔离动态容器池（浅色主题）" width="100%" />
+  <br />
+  <sub>概览控制台与多用户隔离动态容器池（浅色主题）</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="./docs/screenshots/settings-dark.png" alt="基础设置、全局圆角与四种无栏沉浸模式（深色主题）" width="100%" />
+      <br />
+      <sub>基础设置、全局圆角与四种无栏沉浸模式（深色主题）</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="./docs/screenshots/keys.png" alt="多 API 密钥细粒度授权与按应用独立策略覆盖" width="100%" />
+      <br />
+      <sub>多 API 密钥细粒度授权与按应用独立策略覆盖</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="./docs/screenshots/fonts.png" alt="开箱即用的内置开源中文字体、自备字体上传与悬浮滚动条" width="100%" />
+      <br />
+      <sub>开箱即用的内置开源中文字体、自备字体上传与悬浮滚动条</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="./docs/screenshots/updates.png" alt="关于与双轨更新中心（云端 Chrome 自动更新 + 网关升级）" width="100%" />
+      <br />
+      <sub>关于与双轨更新中心（云端 Chrome 自动更新 + 网关升级）</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -30,22 +84,22 @@
 - **多 API Key 细粒度鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，按 `browser:read`、`browser:launch`、`browser:control`、`browser:probe` 四项权限最小化授权。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
 - **真浏览器排错实验室与安全审计**：内置可视化排错工作台（对应开放接口 `POST /api/v1/probe`），可在无 Cookie 隔离 `BrowserContext` 中按可选白名单 `proxyServer` 测试目标 URL，采集最终重定向 URL、HTTP 状态码、远端 IP、标题与正文摘要、失败子资源、Console 报错与 PNG 网页截图，或通过 `keepTab: true` 签发 30 秒一次性 `launchPath`（`/launch?ticket=...`）转交远程 Chrome 桌面人工处理验证码；内置 500 条定长环形审计日志。
 
-### 4. 通用 Chrome 插件、字体与滚动条管理
+### 4. 通用 Chrome 插件、预置开源字体与滚动条管理
 
 - **通用插件管理**：内置 AdGuard 广告拦截预设，支持输入 32 位扩展 ID 或 Chrome 应用商店链接添加扩展，通过 Chrome 官方 `ExtensionInstallForcelist` 托管策略实时下发至 `/chrome-policy`；支持将独立主工作区已配置好的扩展状态自动快照为模板供新用户工作区初始化复用，并支持按 API Key 独立勾选启用的扩展。
-- **中文字体与流式上传**：内置 4 套免费商用开源字体目录支持（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`，可通过 `deploy/scripts/download-fonts.sh` 下载至 `deploy/data/fonts/builtin/`），并支持在后台流式上传自备版权字体文件（`.ttf` / `.otf` / `.ttc`，单文件上限 `128 MB`，纯 Go 解析 SFNT/TTC `name` 表识别中英文字体族名）。容器内 `99-ange-fonts.conf` 仅配置 `sans-serif`、`system-ui`、`serif`、`monospace` 通用字体族兜底链并校准中文 `500` 字重至常规字重，不覆盖网页显式声明的 `font-family` 与 `@font-face`。
-- **滚动条样式**：支持通过扩展托管的 `OverlayScrollbar` 非侵入式悬浮滚动条（`overlay`，默认，不挤压视口宽度）与经典常驻滚动条（`classic`），可全局设置或按 API Key 独立覆盖。
+- **预置开源中文字体与流式上传**：官方多架构镜像已直接预打包 4 套免费商用开源字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），网关启动时通过固定 `32 KiB` 流式缓冲自动原子同步至共享字体卷 `builtin/` 目录（零 Go 二进制内存膨胀），并支持在后台流式上传自备版权字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`，单文件上限 `128 MB`，纯 Go 解析 SFNT/TTC `name` 表识别中英文字体族名）。容器内 `99-ange-fonts.conf` 仅配置 `sans-serif`、`system-ui`、`serif`、`monospace` 通用字体族兜底链并校准中文 `500` 字重至常规字重，不覆盖网页显式声明的 `font-family` 与 `@font-face`。
+- **滚动条样式**：支持通过 `--enable-features=OverlayScrollbar` 启用非侵入式悬浮滚动条（`overlay`，默认，不挤压视口宽度）与经典常驻滚动条（`classic`），可全局设置或按 API Key 独立覆盖。
 
 ### 5. 关于与双轨更新中心（`/admin#/about?updates`）
 
 - **云端 Chrome 浏览器更新**：在「关于 → 更新」页签（`/admin#/about?updates`）中，网关通过纯 Go OCI Registry v2 客户端直接查询远端 `lscr.io/linuxserver/chrome` 多架构摘要与完整镜像构建版本号（含 `-ls` 构建后缀，无需预先拉取大镜像）。支持后台一键拉取镜像、配置每日/每周低峰时段自动检查更新，以及可选自动清理未被任何容器引用的旧镜像（`force=false`）。更新完成后仅平滑重建休眠态与零连接空闲容器，当前存在活跃连接的用户会话不受中断，待其断开休眠后下次唤醒自动切换至新镜像；当前已是最新版本时，前后端双重拦截重复拉取。
-- **AnGe-Chrome 网关更新**：后台自动比对当前网关版本与 GitHub Releases 最新版本，并提供宿主机升级命令一键复制；配合宿主机 `scripts/upgrade.sh` 可手动平滑更新 `gateway` 与 `socket-proxy`（完整保留 `.env`、`./data/*` 与运行中的浏览器容器），或注册 `systemd timer` / `/etc/cron.d` 定时自动升级。新版网关启动时会自动将二进制内嵌的 `10-clean-chrome-locks.sh` 与 `20-chrome-keepalive.sh` 原子同步至 `/data/init/`。
+- **AnGe-Chrome 网关更新**：后台自动比对当前网关版本与 GitHub Releases 最新版本，并提供宿主机升级命令一键复制；配合宿主机 `scripts/upgrade.sh` 可手动平滑更新 `gateway` 与 `socket-proxy`（完整保留 `.env`、`./data/*` 与运行中的浏览器容器），或注册 `systemd timer` / `/etc/cron.d` 定时自动升级。新版网关启动时会自动将二进制内嵌的 `10-clean-chrome-locks.sh`、`20-chrome-keepalive.sh` 与镜像内置开源字体原子同步至对应数据卷。
 
 ---
 
 ## 二、安全架构基线
 
-- **纯标准库与最小只读容器**：网关基于 `go 1.24` 纯标准库静态编译（`CGO_ENABLED=0`，支持 `linux/amd64` 与 `linux/arm64`），运行于 `FROM scratch`，以 `65534:65534`（`nobody`）、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`、`mem_limit: 96m` 运行。
+- **纯标准库与最小只读容器**：网关基于 `go 1.24` 纯标准库静态编译（`CGO_ENABLED=0`，原生交叉编译支持 `linux/amd64` 与 `linux/arm64`），运行于 `FROM scratch`，以 `65534:65534`（`nobody`）、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`、`mem_limit: 96m` 运行。
 - **Unix Socket 物理隔离与最小正则白名单**：网关不直接挂载 `/var/run/docker.sock`，而是通过 `ghcr.io/wollomatic/socket-proxy:1`（`network_mode: "none"` + `64KB` `noexec,nosuid,nodev` 私有 `tmpfs` Unix Socket）访问受控接口。`socket-proxy` 正则白名单仅放行：
   - `GET`：`/_ping`、容器列表与受控容器 `ange-chrome-gateway` / `ange-chrome-browser` / `ange-chrome-u-[a-z0-9-]+` 状态查询、本地镜像列表与镜像元数据查询；
   - `POST`：仅限 `ange-chrome-u-[a-z0-9-]+` 命名的受控用户浏览器容器创建、受控浏览器容器 `start` / `stop`、以及 `images/create` 镜像拉取；
@@ -67,7 +121,7 @@
 
 ### 1. 一键脚本部署（推荐）
 
-`scripts/install.sh` 会自动检查 Docker 与 Compose v2 环境、探测 `/var/run/docker.sock` 所属组 GID、创建并设置 `${INSTALL_DIR}/deploy/data/{gateway,chrome-policy,fonts,users,browser-config}` 权限（`65534:65534`）、同步复制 `scripts/upgrade.sh` 与 `deploy/scripts/download-fonts.sh`、选择空闲端口（默认 `127.0.0.1:8088` 与 `0.0.0.0:8443`）、生成 `0600` 权限 `.env` 并启动服务：
+`scripts/install.sh` 会自动检查 Docker 与 Compose v2 环境、探测 `/var/run/docker.sock` 所属组 GID、创建并设置 `${INSTALL_DIR}/deploy/data/{gateway,chrome-policy,fonts,users,browser-config}` 权限（`65534:65534`）、同步复制 `scripts/upgrade.sh`、选择空闲端口（默认 `127.0.0.1:8088` 与 `0.0.0.0:8443`）、生成 `0600` 权限 `.env` 并启动服务：
 
 ```bash
 chmod +x scripts/install.sh
@@ -101,16 +155,15 @@ stat -c '%g' /var/run/docker.sock
 docker compose up -d
 ```
 
-### 3. 下载内置开源中文字体（可选推荐）
+### 3. 内置开源中文字体说明（开箱即用）
 
-执行 `deploy/scripts/download-fonts.sh` 可一键下载 `HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC` 与 `Inter` 四套免费商用开源字体至 `deploy/data/fonts/builtin/`（已存在自动跳过，传 `--force` 强制重新下载）：
+使用官方镜像（`ghcr.io/liandu2024/ange-chrome:latest`）或执行 `docker build` 构建时，`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC` 与 `Inter` 四套免费商用开源中文字体已直接内置打包进镜像 `/builtin-fonts`，首次启动自动同步到 `./data/fonts/builtin/`，**无需再手动下载字体**。
+
+`deploy/scripts/download-fonts.sh` 仅在无 Docker 直接裸机编译运行网关时作为可选离线补齐脚本保留：
 
 ```bash
-# 在默认安装目录执行：
-cd /opt/ange-chrome && ./deploy/scripts/download-fonts.sh
-
-# 或在源码仓库根目录执行：
-./deploy/scripts/download-fonts.sh
+# 仅在无 Docker 直接裸机运行编译后的网关二进制时按需执行：
+./deploy/scripts/download-fonts.sh --dir /path/to/data/fonts
 ```
 
 ### 4. 升级与定时自动更新
@@ -134,7 +187,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 
 ## 四、开放 API 与权限范围（Scopes）速查表
 
-所有 `/api/v1/*` 接口使用 `Authorization: Bearer <agc_*>` 鉴权（同时兼容 `.env` 中的 `ANGE_CHROME_API_SECRET`，可在 `/admin`「API 密钥」页随时一键停用环境变量主密钥）：
+所有 `/api/v1/*` 接口使用 `Authorization: Bearer <agc_*>` 鉴权，支持在 `/admin`「API 密钥」页签发多枚具名 `agc_*` 细粒度密钥（同时兼容环境变量 `ANGE_CHROME_API_SECRET`）：
 
 | 方法与路径 | 所需权限 Scope | 功能说明 |
 | :--- | :--- | :--- |
@@ -158,6 +211,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | :--- | :--- | :---: | :--- |
 | `ANGE_CHROME_DATA_DIR` | `/data` | 否 | 网关持久化目录（存放 `0600` 的 `seal.key`、`state.json` 及自动同步的 `init/` 脚本） |
 | `ANGE_CHROME_FONTS_DIR` | `/fonts` | 否 | 共享字体根目录（含 `builtin/` 开源字体与 `custom/` 后台上传字体） |
+| `ANGE_CHROME_BUNDLED_FONTS_DIR` | `/builtin-fonts` | 否 | 镜像内预打包开源字体只读目录（启动时流式自动同步至 `FONTS_DIR/builtin`，不存在时自动跳过） |
 | `ANGE_CHROME_POLICY_DIR` | 空（Compose 设 `/chrome-policy`） | 否 | Chrome 托管策略共享目录（各命名空间独立 JSON，容器只读挂载热生效） |
 | `ANGE_CHROME_STATELESS` | `false` | 否 | 设为 `true` 时启用纯内存无状态模式（此时 `API_SECRET` 与 `SESSION_SECRET` 均必填，在线持久化变更返回 `409`） |
 | `ANGE_CHROME_API_SECRET` | 空 | 仅无状态必填 | 可选环境变量主密钥（空或 ≥ 32 字节；推荐留空并在 `/admin` 签发细粒度密钥） |
@@ -195,6 +249,38 @@ node --check internal/web/admin/*.js internal/web/admin/views/*.js
 
 ---
 
-## 七、开源协议
+## 七、交流社区与安格生态
+
+### 社区与交流
+
+- **YouTube 频道（安格视界）**：[https://www.youtube.com/@Ange-Digital-Life](https://www.youtube.com/@Ange-Digital-Life)
+- **安格视界 Telegram 群**：[https://t.me/angeworld2024](https://t.me/angeworld2024)
+- **安格超市（VPS / 住宅 IP / 账号）**：[https://blog.angeworld.cc/market](https://blog.angeworld.cc/market)
+
+### 安格生态产品
+
+| 产品 | 入口 | 说明 |
+| :--- | :--- | :--- |
+| **AnGe-Panel** | [官网](https://panel.angeworld.cc) · [GitHub](https://github.com/liandu2024/AnGe-Panel) | 颜值+体验双天花板的网站书签收藏导航系统，原生支持一键免密唤起 AnGe-Chrome 云浏览器 |
+| **Open-Box** | [GitHub](https://github.com/liandu2024/Open-Box) | 路由器双核代理面板，可对接 AnGe-Chrome 真浏览器探针 |
+| **OPENDOOR** | [官网](https://ai.opendoor.sbs) | 按需付费 AI 接口 |
+| **DownMan** | [官网](https://downman.sbs) | 极速下载工具 |
+| **TOPIP** | [官网](https://topip.sbs) | 纯净住宅 IP |
+
+---
+
+## 八、Star 增长趋势
+
+<a href="https://github.com/liandu2024/AnGe-Chrome">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liandu2024/AnGe-Chrome&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liandu2024/AnGe-Chrome&type=Date" />
+    <img alt="AnGe-Chrome Star History Chart" src="https://api.star-history.com/svg?repos=liandu2024/AnGe-Chrome&type=Date" width="100%" />
+  </picture>
+</a>
+
+---
+
+## 九、开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源发布。

@@ -24,6 +24,7 @@ const (
 
 	DefaultDataDir             = "/data"
 	DefaultFontsDir            = "/fonts"
+	DefaultBundledFontsDir     = "/builtin-fonts"
 	MinSecretLength            = 32
 	DefaultProbeMaxConcurrency = 2
 	MaxProbeConcurrencyLimit   = 32
@@ -106,6 +107,7 @@ type Config struct {
 	PublicURL              string
 	DataDir                string
 	FontsDir               string
+	BundledFontsDir        string
 	ChromePolicyDir        string
 	InitScriptsDir         string
 	Stateless              bool
@@ -244,6 +246,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		PublicURL:           strings.TrimRight(getStr("PUBLIC_URL", ""), "/"),
 		DataDir:             getStr("DATA_DIR", DefaultDataDir),
 		FontsDir:            getStr("FONTS_DIR", DefaultFontsDir),
+		BundledFontsDir:     getStr("BUNDLED_FONTS_DIR", DefaultBundledFontsDir),
 		ChromePolicyDir:     getStr("POLICY_DIR", ""),
 		InitScriptsDir:      getStr("INIT_DIR", "/init-scripts"),
 		Stateless:           false,

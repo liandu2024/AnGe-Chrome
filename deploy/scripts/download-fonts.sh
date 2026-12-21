@@ -126,7 +126,8 @@ print(f"  -> 已提取 {extracted} 个字体文件")
 PYEXTRACT
   elif command -v unzip >/dev/null 2>&1; then
     sub_tmp="$TMP_DIR/extract.$$"
-    rm -rf "$sub_tmp"
+    list_file="$TMP_DIR/matches.$$"
+    rm -rf "$sub_tmp" "$list_file"
     mkdir -p "$sub_tmp"
     unzip -q -o "$zip_path" -d "$sub_tmp"
     found=0
@@ -134,16 +135,19 @@ PYEXTRACT
     IFS="|"
     for pat in $pattern; do
       IFS="$OLD_IFS"
-      for f in $(find "$sub_tmp" -type f -name "$pat" 2>/dev/null); do
+      : > "$list_file"
+      find "$sub_tmp" -type f -name "$pat" -print > "$list_file" 2>/dev/null || true
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
         base="$(basename "$f")"
         cp "$f" "$out_dir/$base.tmp"
         chmod 0644 "$out_dir/$base.tmp" 2>/dev/null || true
         mv "$out_dir/$base.tmp" "$out_dir/$base"
         found=$((found + 1))
-      done
+      done < "$list_file"
     done
     IFS="$OLD_IFS"
-    rm -rf "$sub_tmp"
+    rm -rf "$sub_tmp" "$list_file"
     if [ "$found" -eq 0 ]; then
       echo "未在压缩包 $zip_path 中找到匹配 $pattern 的字体文件" >&2
       exit 1

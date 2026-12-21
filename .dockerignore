@@ -1,0 +1,13 @@
+.git
+.github
+.gemini-task
+.stitch
+deploy/data
+deploy/.env
+data
+docs/screenshots
+*.log
+.DS_Store
+/ange-chrome
+/bin
+/dist

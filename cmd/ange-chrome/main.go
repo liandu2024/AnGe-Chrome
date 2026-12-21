@@ -19,6 +19,7 @@ import (
 	"ange-chrome/internal/config"
 	"ange-chrome/internal/dockerctl"
 	"ange-chrome/internal/driver"
+	"ange-chrome/internal/fonts"
 	"ange-chrome/internal/initscripts"
 	"ange-chrome/internal/lifecycle"
 	"ange-chrome/internal/proxy"
@@ -62,6 +63,18 @@ func main() {
 			logger.Printf("embedded init scripts sync warning (%s): %v", initDir, syncErr)
 		} else if changed {
 			logger.Printf("synced embedded init scripts to %s (hash=%s)", initDir, initHash)
+		}
+	}
+
+	if !cfg.Stateless {
+		if effectiveFontsDir := resolveEffectiveFontsDir(cfg); effectiveFontsDir != "" {
+			if syncRes, syncErr := fonts.SyncBundledBuiltinFonts(cfg.BundledFontsDir, effectiveFontsDir); syncErr != nil {
+				logger.Printf("bundled builtin fonts sync warning (%s -> %s, fix host permissions with: chown -R 65534:65534 <host-fonts-dir>): %v",
+					cfg.BundledFontsDir, effectiveFontsDir, syncErr)
+			} else if syncRes.Copied > 0 || syncRes.Pruned > 0 {
+				logger.Printf("synced bundled builtin fonts to %s (copied=%d, skipped=%d, pruned=%d)",
+					filepath.Join(effectiveFontsDir, fonts.BuiltinSubdir), syncRes.Copied, syncRes.Skipped, syncRes.Pruned)
+			}
 		}
 	}
 
@@ -236,4 +249,23 @@ func runHashPassword(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println(hash)
+}
+
+func resolveEffectiveFontsDir(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(cfg.FontsDir)
+	if raw != "" && raw != config.DefaultFontsDir {
+		return raw
+	}
+	if raw == config.DefaultFontsDir {
+		if fi, err := os.Stat(raw); err == nil && fi.IsDir() {
+			return raw
+		}
+	}
+	if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+		return filepath.Join(dataDir, "fonts")
+	}
+	return raw
 }

@@ -761,6 +761,7 @@ export function renderSettingsView(container, ctx) {
           </button>
         </div>
         <div class="font-builtin-list" id="st-font-builtin-list"></div>
+        <div class="ext-foot-note" data-i18n="st.fontBuiltinFootNote"></div>
       </section>
 
       <section class="card" id="st-font-custom-card" style="overflow:hidden;">
