@@ -1,0 +1,398 @@
+# AnGe-Chrome 通用开放 REST API 规范 (`v1`)
+
+**AnGe-Chrome** 是一个 100% 纯 Go 标准库构建的独立云端浏览器按需网关与真实 Chrome 诊断服务。任何外部系统（如 **Open-Box** 路由器控制面板、**AnGe-Panel** 导航工作台、自建监控探针、自动化巡检脚本或其他自托管面板）均可通过标准化 HTTP JSON API 实现：
+
+1. **按需冷启与休眠编排**：无人使用时容器 `0 MB` 休眠，API 调用时秒级自动唤醒；
+2. **真浏览器无痕排错诊断（`POST /api/v1/probe`）**：基于真实 Google Chrome 内核（真实 BoringSSL TLS/JA3/JA4 指纹、HTTP/2 & HTTP/3 协商、完整 V8 JS 执行引擎），在隔离无痕 `BrowserContext` 中采集重定向最终落地页、远端服务器 IP、DOM 标题与正文摘要、子资源失败明细、JS 控制台异常及 PNG 网页快照；
+3. **30 秒免密桌面一键接管（`/launch?ticket=...`）**：遇到 Cloudflare 人机质询、登录验证码或复杂交互页面时，一行相对路径即可在浏览器弹出真实远程 Chrome 画面人工接管。
+
+---
+
+## 1. 认证、安全头与限流规则
+
+### 1.1 Bearer API 密钥认证
+
+所有 `/api/v1/*` 接口均强制要求携带服务端共享密钥（即环境变量 `ANGE_CHROME_API_SECRET`，长度 ≥ 32 字节），并在服务端采用恒定时间（Constant-Time）比对：
+
+```http
+Authorization: Bearer <ANGE_CHROME_API_SECRET>
+Content-Type: application/json
+```
+
+> **安全边界**：`ANGE_CHROME_API_SECRET` 属于服务端到服务端（Server-to-Server / BFF）控制密钥，请勿硬编码在公开前端网页 JS 中。浏览器端应使用服务端换取的 30 秒一次性 `launchPath`（`/launch?ticket=...`）访问。
+
+### 1.2 标准错误格式与状态码
+
+所有 API 响应均附带 `Cache-Control: no-store` 与 `Content-Type: application/json; charset=utf-8`。失败响应统一结构如下：
+
+```json
+{
+  "error": "invalid_target_url",
+  "message": "access to cloud metadata host \"metadata.google.internal\" is permanently blocked"
+}
+```
+
+| HTTP 状态码 | `error` 枚举示例 | 触发原因与处理建议 |
+| :---: | :--- | :--- |
+| `400` | `invalid_json` / `invalid_target_url` / `invalid_wait_ms` / `invalid_timeout_ms` / `invalid_proxy_server` / `invalid_probe_options` / `invalid_keepalive` | 请求 JSON 格式错误、目标 URL 非 Web 协议或命中 SSRF 拦截、参数超出允许区间 |
+| `401` | `unauthorized` | `Authorization: Bearer <secret>` 缺失或不匹配（计入 IP 失败滑窗） |
+| `403` | `proxy_not_allowed` | `probe` 请求传入了 `proxyServer`，但未配置 `ANGE_CHROME_ALLOWED_PROBE_PROXIES` 或目标代理不在白名单内 |
+| `405` | `method_not_allowed` | HTTP 方法不匹配（如对 `POST` 端点发起 `GET`） |
+| `409` | `browser_not_ready` | 调用 `POST /api/v1/open` 且显式指定 `"wakeNow": false` 时，浏览器容器当前处于休眠态 |
+| `429` | `rate_limited` / `probe_concurrency_exceeded` | 鉴权连续失败触发 IP 临时锁定，或并发 `probe` 超过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY`（默认 `2`）；请按 `Retry-After` 头退避重试 |
+| `502` | `wake_failed` / `probe_failed` / `open_failed` / `cdp_list_failed` | 容器冷启动超时或内部 CDP 通信异常 |
+
+### 1.3 内置安全与资源保护机制
+
+- **URL SSRF 防护**：所有接收网址的接口（`tickets`、`open`、`probe`）永久硬拦截非 `http`/`https` 协议、云厂商元数据地址（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254`、`metadata.google.internal` 等）与非标准十六进制/十进制变形 IP；当 `ANGE_CHROME_ALLOW_PRIVATE_URLS=false` 时进一步阻断 RFC1918 私网、Loopback 与 CGNAT 网段。
+- **鉴权防爆破滑窗**：同一客户端 IP 在时间窗口内连续鉴权失败或无效 Ticket 兑换达到阈值后自动触发 `429 rate_limited` 锁定并携带 `Retry-After` 响应头。
+- **探针并发硬限流**：单个 Chrome 渲染进程与无痕上下文会消耗百兆级内存，网关默认限制最多 **`2` 个并发 `probe`**（可通过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY` 调整，范围 `1..32`），超限立即无阻塞返回 `429 probe_concurrency_exceeded`，保护 2 GB 容器永不 OOM。
+
+---
+
+## 2. 接口契约全集
+
+| 方法 | 路径 | 用途摘要 | 是否触发容器唤醒 / 刷新活跃计时 |
+| :---: | :--- | :--- | :--- |
+| `GET` | `/api/v1/health` | 网关存活探针、驱动类型与当前容器状态 | 否（纯只读，不影响闲置休眠） |
+| `GET` | `/api/v1/status` | 详细生命周期快照（活跃桌面连接数、距离休眠倒计时、保活锁） | 否（纯只读，不影响闲置休眠） |
+| `GET` | `/api/v1/tabs` | 查看主浏览器当前打开的页面标签列表（脱敏，不含内部调试地址） | 否（非 `READY` 时直接返回空数组） |
+| `POST` | `/api/v1/open` | 在主浏览器打开目标网址（可按需自动唤醒） | 是 |
+| `POST` | `/api/v1/probe` | **真浏览器排错诊断探针**（默认无痕隔离上下文，可选截图/指定代理/保留标签接管） | 是 |
+| `POST` | `/api/v1/tickets` | 签发 30 秒一次性免密桌面访问票据（`/launch?ticket=...`） | 默认唤醒（`wakeNow` 可控） |
+| `POST` | `/api/v1/wake` | 异步预热唤醒浏览器容器 | 是 |
+| `POST` | `/api/v1/sleep` | 立即优雅刷盘关闭 Chrome 并停止浏览器容器（内存归零） | 立即休眠并清除保活锁 |
+| `POST` | `/api/v1/keepalive` | 设置或清除（`minutes: 0`）临时免休眠保活锁 | 锁定保活截止时间 |
+
+---
+
+### 2.1 `GET /api/v1/health` — 健康检查
+
+- **响应 `200 OK`**：
+  ```json
+  {
+    "ok": true,
+    "version": "0.2.0",
+    "driver": "selkies",
+    "targetContainer": "ange-chrome-browser",
+    "state": "SLEEPING"
+  }
+  ```
+  - `state` 取值：`SLEEPING` | `WAKING` | `READY` | `DRAINING` | `ERROR`。
+
+---
+
+### 2.2 `GET /api/v1/status` — 生命周期运行态快照
+
+- **响应 `200 OK`**：
+  ```json
+  {
+    "state": "READY",
+    "activeWs": 1,
+    "lastActiveAt": 1766048100,
+    "idleTimeoutSec": 900,
+    "disconnectGraceSec": 120,
+    "sleepInSec": 895,
+    "keepAliveUntil": null,
+    "lastError": ""
+  }
+  ```
+  - 当管理后台或 `ANGE_CHROME_IDLE_TIMEOUT=0` 关闭自动休眠时，`idleTimeoutSec` 为 `0` 且 `sleepInSec` 为 `null`（容器唤醒后常驻运行，仍支持调用 `POST /api/v1/sleep` 手动立即休眠）。
+
+---
+
+### 2.3 `GET /api/v1/tabs` — 查询当前主浏览器标签页
+
+- **行为**：
+  - 当容器处于 `SLEEPING` / `WAKING` / `DRAINING` 时，**不会**唤醒容器，立即返回 `200 OK` 及空数组 `tabs: []`；
+  - 当容器处于 `READY` 时，查询本机环回 CDP `/json/list` 并过滤 `type == "page"`，仅输出脱敏字段 `id`、`title`、`url`（**绝不暴露 `webSocketDebuggerUrl`**）。
+- **响应 `200 OK`**：
+  ```json
+  {
+    "state": "READY",
+    "tabs": [
+      {
+        "id": "E41F8A9C2B...",
+        "title": "Google",
+        "url": "https://www.google.com/"
+      }
+    ]
+  }
+  ```
+
+---
+
+### 2.4 `POST /api/v1/open` — 在主浏览器打开目标网址
+
+- **请求体**：
+  ```json
+  {
+    "url": "https://www.google.com",
+    "wakeNow": true
+  }
+  ```
+  - `url`（必填）：目标 Web 网址；
+  - `wakeNow`（可选，默认 `true`）：若容器正在休眠则同步唤醒并在就绪后打开页面（若主浏览器仅有 1 个空白起始标签页会自动原地复用）；若设为 `false` 且容器未处于 `READY`，返回 `409 browser_not_ready`。
+- **响应 `200 OK`**：
+  ```json
+  {
+    "ok": true,
+    "state": "READY",
+    "url": "https://www.google.com"
+  }
+  ```
+
+---
+
+### 2.5 `POST /api/v1/probe` — 真浏览器排错诊断接口（核心接口）
+
+专为弥补传统 HTTP/TCP 探针（`curl` / `sing-box urltest` / `mihomo delay`）无法检测 **真实 Chrome TLS 指纹拦截、JavaScript 重定向、Cloudflare Turnstile / WAF 质询页、流媒体/AI 站点地区封锁提示页、前端静态资源加载失败** 的盲区而设计。
+
+- **请求体**：
+  ```json
+  {
+    "url": "https://www.google.com",
+    "waitMs": 2000,
+    "timeoutMs": 20000,
+    "screenshot": false,
+    "proxyServer": "",
+    "keepTab": false,
+    "caller": "open-box"
+  }
+  ```
+
+| 字段 | 类型 | 默认值 | 约束与说明 |
+| :--- | :---: | :---: | :--- |
+| `url` | `string` | 必填 | 待诊断网址（经 `ValidateTargetURL` 校验） |
+| `waitMs` | `int` | `1500` | 页面 `Page.loadEventFired` 触发后额外等待 JS 渲染与异步请求的毫秒数，范围 `[0, 10000]` |
+| `timeoutMs` | `int` | `20000` | 单次探针执行超时（不含容器首次冷启动耗时），范围 `[3000, 45000]` |
+| `screenshot` | `bool` | `false` | 是否抓取渲染完成后的视口 PNG 截图（Base64 编码返回于 `screenshotBase64`） |
+| `proxyServer` | `string` | `""` | 可选单次隔离代理（格式：`<scheme>://<host>:<port>`，协议支持 `http`、`https`、`socks5`、`socks4`）。**必须命中网关环境变量 `ANGE_CHROME_ALLOWED_PROBE_PROXIES` 白名单**（默认为空即禁止动态指定代理）；不可与 `keepTab: true` 同时使用 |
+| `keepTab` | `bool` | `false` | `false`（默认）：创建无 Cookie 的隔离无痕 `BrowserContext`，探测完毕立即销毁上下文与标签页，零状态残留、不污染主浏览器；`true`（要求 `proxyServer == ""`）：在主浏览器打开并保留该标签页，同时在响应中签发 30 秒一次性 `launchPath` 供人工一键接管 |
+| `caller` | `string` | `""` | 调用方标识（如 `"open-box"`、`"ange-panel"`、`"cli"`），用于接管票据会话标记 |
+
+- **响应 `200 OK`**：
+  ```json
+  {
+    "ok": true,
+    "url": "https://www.google.com",
+    "finalUrl": "https://www.google.com/",
+    "status": 200,
+    "statusText": "OK",
+    "mimeType": "text/html",
+    "remoteIp": "142.250.xxx.xxx",
+    "title": "Google",
+    "textSnippet": "Google 搜索 手气不错 ...",
+    "elapsedMs": 1420,
+    "failedRequests": [],
+    "consoleErrors": [],
+    "screenshotBase64": "",
+    "launchPath": ""
+  }
+  ```
+  - **字段解读**：
+    - `ok`：主文档导航无底层网络错误（如 `net::ERR_PROXY_CONNECTION_FAILED`）且主文档 HTTP 状态码位于 `200..399` 时为 `true`；若目标站点返回 `403`（如 WAF 拦截页）或连接重置，HTTP 接口本身仍返回 `200 OK`，同时 `ok` 为 `false`，并完整附带拦截页的 `status`、`title`、`textSnippet`、`failedRequests` 与可选 `screenshotBase64`。
+    - `finalUrl`：经历 301/302 跳转及前端 `history` / `location` 跳转后的真实地址（可用于识别是否被重定向至 `/sorry/index`、`/cdn-cgi/challenge` 或地区不支持落地页）。
+    - `remoteIp`：Chrome 实际建连的远端 IP（走透明代理/FakeIP 或 SOCKS5 远端解析时反映连接出口特征）。
+    - `textSnippet`：渲染后 `document.body.innerText` 去首尾空白的前 600 字符摘要。
+    - `failedRequests`：最多前 20 条加载失败或 HTTP ≥ 400 的请求（含 `url`、`type`、`status`、`errorText`）。
+    - `consoleErrors`：最多前 20 条 `console.error` 与未捕获 `Runtime.exceptionThrown` 错误信息。
+    - `launchPath`：当 `keepTab: true` 时返回 `/launch?ticket=<30s一次性票据>`，拼接到 AnGe-Chrome 外部访问根地址后即可在浏览器直接打开远程桌面。
+
+---
+
+### 2.6 `POST /api/v1/tickets` — 签发 30 秒一次性免密桌面票据
+
+- **请求体**：
+  ```json
+  {
+    "targetUrl": "https://www.google.com",
+    "operatorId": "",
+    "caller": "open-box",
+    "wakeNow": true,
+    "keepAliveMin": 0
+  }
+  ```
+  - `targetUrl`（可选）：兑换票据后自动打开的目标网址（留空则仅打开当前浏览器桌面）；
+  - `operatorId` / `caller`（可选）：操作者或调用系统标识（`operatorId` 为空时自动回退采用 `caller`）；
+  - `wakeNow`（可选，默认 `true`）：签票瞬间即并发异步触发容器唤醒；
+  - `keepAliveMin`（可选，默认 `0`）：顺带设置临时免休眠分钟数（上限 `ANGE_CHROME_KEEPALIVE_MAX_MIN`）。
+- **响应 `200 OK`**：
+  ```json
+  {
+    "ticket": "t1_...",
+    "expiresIn": 30,
+    "state": "WAKING",
+    "launchPath": "/launch?ticket=t1_..."
+  }
+  ```
+  外部前端只需在新窗口打开 `<ANGE_CHROME_PUBLIC_URL> + data.launchPath`，网关验证一次性票据后立即 `302` 剥离 URL 票据、种下独立源 `HttpOnly` 会话 Cookie，若容器正在冷启动则自动展示 SSE 实时进度等待页，就绪后无缝切入远程 Chrome 桌面。
+
+---
+
+### 2.7 `POST /api/v1/wake`、`POST /api/v1/sleep`、`POST /api/v1/keepalive`
+
+- **`POST /api/v1/wake`**（无请求体）→ `200 OK`: `{"state": "WAKING"}`（已就绪则返 `"READY"`）。
+- **`POST /api/v1/sleep`**（无请求体）→ `200 OK`: `{"state": "SLEEPING"}`（自动切断远程流、调用 CDP `Browser.close` 刷盘 SQLite/Cookie 后停止容器）。
+- **`POST /api/v1/keepalive`**：
+  - 请求：`{"minutes": 60}`（传 `0` 清除保活锁）
+  - 响应 `200 OK`：`{"keepAliveUntil": 1766051700}`（清除后为 `null`）。
+
+---
+
+## 3. 典型场景：与 Open-Box 联动做真浏览器节点排错
+
+在软路由代理运维（如 **Open-Box**）中，经常出现 **`urltest` 延迟测试显示 60ms 绿灯，但用户实际浏览器打不开网页** 的棘手情况（常见原因：出口 IP 被 Cloudflare 弹盾、搜索引擎触发 `/sorry` 验证码、AI 站点提示地区不支持、QUIC/MTU 黑洞导致大包 JS 卡死、分流规则把关键静态 CDN 分流到了错误的出口）。
+
+通过对接 AnGe-Chrome，Open-Box 可以提供 **「一键真浏览器诊断 + 远程桌面接管」** 两段式闭环体验：
+
+### 第一步：部署准备（放行 Open-Box 代理白名单）
+
+如果希望在诊断时由 Open-Box 动态指定某个节点本地监听端口（而不影响全局透明代理），在 AnGe-Chrome 的 `.env` 中将 Open-Box 所在主机或内网段加入白名单：
+
+```dotenv
+# 仅允许探针使用本机或局域网路由器代理端口，杜绝被滥用为公网开放跳板
+ANGE_CHROME_ALLOWED_PROBE_PROXIES=127.0.0.1,192.168.1.0/24
+```
+
+### 第二步：后台自动无痕诊断（`keepTab: false`）
+
+用户在 Open-Box 面板点击某个节点或目标站点的「真浏览器排错」按钮，Open-Box Go 后端调用 `POST /api/v1/probe`：
+
+```bash
+curl -sS -X POST "${ANGE_CHROME_ENDPOINT}/api/v1/probe" \
+  -H "Authorization: Bearer ${ANGE_CHROME_API_SECRET}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://www.google.com",
+    "waitMs": 2500,
+    "timeoutMs": 25000,
+    "screenshot": true,
+    "proxyServer": "socks5://openbox.lan:7890",
+    "keepTab": false,
+    "caller": "open-box"
+  }'
+```
+
+Open-Box 即可在诊断弹窗中直观呈现：
+- **真实 HTTP 状态与最终 URL**：例如 `status: 403`、`title: "Just a moment..."`（一眼确认命中 Cloudflare 质询）或重定向到了风控验证页；
+- **子资源故障定位**：从 `failedRequests` 一眼看出是主站不通，还是某个静态 CDN 的 JS 脚本加载超时（`net::ERR_TIMED_OUT`）导致白屏；
+- **真实渲染画面**：直接将 `data:image/png;base64,${screenshotBase64}` 渲染在诊断报告卡片内，所见即所得，且无痕 `BrowserContext` 已自动销毁，零 Cookie 残留。
+
+### 第三步：遇到验证码或复杂页面，一键弹出真 Chrome 人工接管（`keepTab: true`）
+
+当诊断发现目标站点需要手动完成一次人机验证、同意 Cookie 横幅或交互式登录调试（走默认透明代理路由）时，Open-Box 调用：
+
+```bash
+curl -sS -X POST "${ANGE_CHROME_ENDPOINT}/api/v1/probe" \
+  -H "Authorization: Bearer ${ANGE_CHROME_API_SECRET}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://www.google.com",
+    "waitMs": 1000,
+    "keepTab": true,
+    "caller": "open-box"
+  }'
+```
+
+将返回的 `launchPath`（如 `/launch?ticket=t1_...`）拼接到 AnGe-Chrome 外部访问根地址并在新标签页打开，用户无需输入任何密码即可直接进入刚才已打开该网页的真实 Chrome 远程桌面完成交互；关闭页面闲置 15 分钟后，AnGe-Chrome 自动优雅刷盘休眠回 `0 MB`。
+
+---
+
+## 4. Go 标准库客户端接入示例
+
+以下示例仅使用 Go 标准库，可直接复制到 `Open-Box`、`AnGe-Panel` 或任何 Go 服务中：
+
+```go
+package chromeclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type Client struct {
+	BaseURL   string
+	APISecret string
+	HTTP      *http.Client
+}
+
+type ProbeRequest struct {
+	URL         string `json:"url"`
+	WaitMs      int    `json:"waitMs,omitempty"`
+	TimeoutMs   int    `json:"timeoutMs,omitempty"`
+	Screenshot  bool   `json:"screenshot,omitempty"`
+	ProxyServer string `json:"proxyServer,omitempty"`
+	KeepTab     bool   `json:"keepTab,omitempty"`
+	Caller      string `json:"caller,omitempty"`
+}
+
+type FailedRequest struct {
+	URL       string `json:"url"`
+	Type      string `json:"type"`
+	Status    int    `json:"status"`
+	ErrorText string `json:"errorText"`
+}
+
+type ProbeResponse struct {
+	OK               bool            `json:"ok"`
+	URL              string          `json:"url"`
+	FinalURL         string          `json:"finalUrl"`
+	Status           int             `json:"status"`
+	StatusText       string          `json:"statusText"`
+	MimeType         string          `json:"mimeType"`
+	RemoteIP         string          `json:"remoteIp"`
+	Title            string          `json:"title"`
+	TextSnippet      string          `json:"textSnippet"`
+	ElapsedMs        int64           `json:"elapsedMs"`
+	FailedRequests   []FailedRequest `json:"failedRequests"`
+	ConsoleErrors    []string        `json:"consoleErrors"`
+	ScreenshotBase64 string          `json:"screenshotBase64"`
+	LaunchPath       string          `json:"launchPath"`
+}
+
+func (c *Client) Probe(ctx context.Context, reqBody ProbeRequest) (*ProbeResponse, error) {
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 60 * time.Second}
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	endpoint := strings.TrimRight(c.BaseURL, "/") + "/api/v1/probe"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APISecret)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		var apiErr struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
+		return nil, fmt.Errorf("ange-chrome probe HTTP %d (%s): %s", resp.StatusCode, apiErr.Error, apiErr.Message)
+	}
+
+	var out ProbeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+```

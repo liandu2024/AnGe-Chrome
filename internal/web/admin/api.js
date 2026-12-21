@@ -1,0 +1,152 @@
+// Unified Admin API client with mandatory X-AnGe-Admin: 1 CSRF header & same-origin cookie credentials.
+import { t } from './i18n.js';
+
+let unauthorizedHandler = null;
+
+export function onUnauthorized(fn) {
+  unauthorizedHandler = fn;
+}
+
+export class ApiError extends Error {
+  constructor(status, code, message, payload = {}) {
+    super(message || code || `HTTP ${status}`);
+    this.status = status;
+    this.code = code || 'request_failed';
+    this.payload = payload;
+  }
+}
+
+export async function apiFetch(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = {
+    'X-AnGe-Admin': '1',
+    Accept: 'application/json',
+    ...(options.headers || {}),
+  };
+
+  const fetchOpts = {
+    method,
+    headers,
+    credentials: 'same-origin',
+    cache: 'no-store',
+  };
+
+  if (options.body !== undefined) {
+    if (typeof FormData !== 'undefined' && options.body instanceof FormData) {
+      fetchOpts.body = options.body;
+    } else {
+      headers['Content-Type'] = 'application/json';
+      fetchOpts.body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
+    }
+  }
+
+  let resp;
+  try {
+    resp = await fetch(path, fetchOpts);
+  } catch (netErr) {
+    throw new ApiError(0, 'network_error', t('api.networkError'));
+  }
+
+  let data = {};
+  const text = await resp.text();
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      data = { message: text };
+    }
+  }
+
+  if (!resp.ok) {
+    if (resp.status === 401 && !options.ignore401 && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    const msg = data.message || data.error || t('api.requestFailed', { status: resp.status });
+    throw new ApiError(resp.status, data.error || 'http_error', msg, data);
+  }
+  return data;
+}
+
+export const api = {
+  bootstrap: () => apiFetch('/admin/api/bootstrap', { ignore401: true }),
+  setup: (password) => apiFetch('/admin/api/setup', { method: 'POST', body: { password }, ignore401: true }),
+  login: (password) => apiFetch('/admin/api/login', { method: 'POST', body: { password }, ignore401: true }),
+  logout: () => apiFetch('/admin/api/logout', { method: 'POST', body: {} }),
+
+  overview: () => apiFetch('/admin/api/overview'),
+  launchBrowser: (targetUrl = '', theme = '', workspaceKey = '', uiMode = '') => {
+    const body = {};
+    if (targetUrl) body.targetUrl = targetUrl;
+    if (theme) body.theme = theme;
+    if (workspaceKey) body.workspaceKey = workspaceKey;
+    if (uiMode) body.uiMode = uiMode;
+    return apiFetch('/admin/api/browser/launch', { method: 'POST', body });
+  },
+  wakeBrowser: () => apiFetch('/admin/api/browser/wake', { method: 'POST', body: {} }),
+  sleepBrowser: () => apiFetch('/admin/api/browser/sleep', { method: 'POST', body: {} }),
+  keepAlive: (minutes, workspaceKey = '') => {
+    const body = { minutes };
+    if (workspaceKey) body.workspaceKey = workspaceKey;
+    return apiFetch('/admin/api/browser/keepalive', { method: 'POST', body });
+  },
+  openTab: (url, workspaceKey = '') => {
+    const body = { url };
+    if (workspaceKey) body.workspaceKey = workspaceKey;
+    return apiFetch('/admin/api/browser/open', { method: 'POST', body });
+  },
+
+  wakeWorkspace: (slug, uiMode = '') => {
+    const body = {};
+    if (uiMode) body.uiMode = uiMode;
+    return apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/wake`, { method: 'POST', body });
+  },
+  sleepWorkspace: (slug) =>
+    apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/sleep`, { method: 'POST', body: {} }),
+  revokeWorkspace: (slug) =>
+    apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/revoke`, { method: 'POST', body: {} }),
+  removeWorkspaceContainer: (slug) =>
+    apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/container`, { method: 'DELETE', body: {} }),
+  cleanupWorkspace: (slug) =>
+    apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/container`, { method: 'DELETE', body: {} }),
+
+  listKeys: () => apiFetch('/admin/api/keys'),
+  createKey: (payload) => apiFetch('/admin/api/keys', { method: 'POST', body: payload }),
+  revealKey: (id, mode = 'view') =>
+    apiFetch(`/admin/api/keys/${encodeURIComponent(id)}/reveal`, { method: 'POST', body: { mode } }),
+  updateKey: (id, payload) =>
+    apiFetch(`/admin/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: payload }),
+  deleteKey: (id) =>
+    apiFetch(`/admin/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} }),
+  getKeyPolicy: (id) =>
+    apiFetch(`/admin/api/keys/${encodeURIComponent(id)}/policy`),
+  updateKeyPolicy: (id, policy) =>
+    apiFetch(`/admin/api/keys/${encodeURIComponent(id)}/policy`, { method: 'PUT', body: policy }),
+  saveKeyPolicy: (id, policy) =>
+    apiFetch(`/admin/api/keys/${encodeURIComponent(id)}/policy`, { method: 'PUT', body: policy }),
+  setEnvPolicy: (ignoreEnvApiSecret) =>
+    apiFetch('/admin/api/keys/env-policy', { method: 'PUT', body: { ignoreEnvApiSecret } }),
+
+  runProbe: (payload) => apiFetch('/admin/api/probe', { method: 'POST', body: payload }),
+
+  getSettings: () => apiFetch('/admin/api/settings'),
+  saveSettings: (payload) => apiFetch('/admin/api/settings', { method: 'PUT', body: payload }),
+  changePassword: (currentPassword, newPassword) =>
+    apiFetch('/admin/api/settings/password', { method: 'POST', body: { currentPassword, newPassword } }),
+  getFonts: () => apiFetch('/admin/api/fonts'),
+  uploadFont: (file) => {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    return apiFetch('/admin/api/fonts/upload', { method: 'POST', body: fd });
+  },
+  deleteCustomFont: (name) =>
+    apiFetch(`/admin/api/fonts/custom?name=${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  listAudit: (category = 'all', limit = 500) =>
+    apiFetch(`/admin/api/audit?category=${encodeURIComponent(category)}&limit=${encodeURIComponent(limit)}`),
+  getUpdates: () => apiFetch('/admin/api/updates'),
+  getUpdateSettings: () => apiFetch('/admin/api/updates/settings'),
+  saveUpdateSettings: (payload) => apiFetch('/admin/api/updates/settings', { method: 'PUT', body: payload }),
+  checkUpdates: (target = 'all') =>
+    apiFetch('/admin/api/updates/check', { method: 'POST', body: { target } }),
+  applyChromeUpdate: () =>
+    apiFetch('/admin/api/updates/chrome/apply', { method: 'POST', body: {} }),
+};

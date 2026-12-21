@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-theme-mode="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AnGe-Chrome 管理控制台</title>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var raw = localStorage.getItem('ange_chrome_admin_theme');
+        var mode = (raw === 'light' || raw === 'dark' || raw === 'system') ? raw : 'system';
+        var dark = mode === 'dark' || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var resolved = dark ? 'dark' : 'light';
+        root.setAttribute('data-theme', resolved);
+        root.setAttribute('data-theme-mode', mode);
+        root.style.colorScheme = resolved;
+
+        var rawRad = localStorage.getItem('ange_chrome_admin_radius');
+        var rad = 16;
+        if (rawRad !== null && rawRad !== '') {
+          var parsedRad = parseInt(rawRad, 10);
+          if (!isNaN(parsedRad) && parsedRad >= 0 && parsedRad <= 28) {
+            rad = parsedRad;
+          }
+        }
+        root.style.setProperty('--ui-radius', rad + 'px');
+        root.setAttribute('data-ui-radius', String(rad));
+
+        var rawLang = localStorage.getItem('ange_chrome_admin_lang') || 'auto';
+        var effLang = 'en';
+        if (rawLang === 'zh-CN' || rawLang === 'zh-TW' || rawLang === 'en') {
+          effLang = rawLang;
+        } else {
+          var navs = (navigator.languages && navigator.languages.length) ? navigator.languages : (navigator.language ? [navigator.language] : []);
+          for (var i = 0; i < navs.length; i++) {
+            var tag = String(navs[i] || '').trim().toLowerCase().replace(/_/g, '-');
+            if (!tag) continue;
+            if (tag.indexOf('zh-tw') === 0 || tag.indexOf('zh-hk') === 0 || tag.indexOf('zh-mo') === 0 || tag.indexOf('zh-hant') === 0) { effLang = 'zh-TW'; break; }
+            if (tag === 'zh' || tag.indexOf('zh-cn') === 0 || tag.indexOf('zh-sg') === 0 || tag.indexOf('zh-hans') === 0) { effLang = 'zh-CN'; break; }
+            if (tag === 'en' || tag.indexOf('en-') === 0) { effLang = 'en'; break; }
+          }
+        }
+        root.lang = effLang;
+      } catch (_) {}
+    })();
+  </script>
+  <link id="admin-favicon" rel="icon" type="image/svg+xml" href="/brand/logo.svg" />
+  <link rel="stylesheet" href="/admin/admin.css" />
+</head>
+<body>
+  <div id="floating-toast" class="toast" role="status" aria-live="polite" hidden>
+    <span id="toast-icon" class="toast-icon"></span>
+    <span id="toast-text" class="toast-text"></span>
+  </div>
+
+  <div id="app-root" class="app-root"></div>
+
+  <div id="modal-root" class="modal-backdrop" hidden></div>
+
+  <script type="module" src="/admin/app.js"></script>
+</body>
+</html>

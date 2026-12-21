@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>正在唤醒云浏览器 · AnGe-Chrome</title>
+  <link rel="icon" type="image/svg+xml" href="/brand/logo.svg" />
+  <style>
+    :root {
+      --ui-radius: 16px;
+      --r-lg: var(--ui-radius);
+      --r-sm: calc(var(--ui-radius) * 0.5625);
+      --r-pill: calc(var(--ui-radius) * 2);
+    }
+    :root,
+    :root[data-theme="light"] {
+      --bg: #FAFAFA;
+      --surface: #FFFFFF;
+      --border: #E4E4E7;
+      --border-soft: #F4F4F5;
+      --ink: #18181B;
+      --ink-secondary: #52525B;
+      --ink-muted: #71717A;
+      --accent: #0F766E;
+      --accent-hover: #115E59;
+      --accent-soft: rgba(15, 118, 110, 0.08);
+      --danger: #DC2626;
+      --toast-bg: #18181B;
+      --toast-fg: #FAFAFA;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0B0C0E;
+        --surface: #141519;
+        --border: rgba(255, 255, 255, 0.09);
+        --border-soft: rgba(255, 255, 255, 0.05);
+        --ink: #F4F4F5;
+        --ink-secondary: #A1A1AA;
+        --ink-muted: #71717A;
+        --accent: #2DD4BF;
+        --accent-hover: #5EEAD4;
+        --accent-soft: rgba(45, 212, 191, 0.10);
+        --danger: #F87171;
+        --toast-bg: #27272A;
+        --toast-fg: #F4F4F5;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --bg: #0B0C0E;
+      --surface: #141519;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-soft: rgba(255, 255, 255, 0.05);
+      --ink: #F4F4F5;
+      --ink-secondary: #A1A1AA;
+      --ink-muted: #71717A;
+      --accent: #2DD4BF;
+      --accent-hover: #5EEAD4;
+      --accent-soft: rgba(45, 212, 191, 0.10);
+      --danger: #F87171;
+      --toast-bg: #27272A;
+      --toast-fg: #F4F4F5;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .toast-bar {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-16px);
+      background: var(--toast-bg);
+      color: var(--toast-fg);
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      padding: 10px 16px;
+      font-size: 14px;
+      line-height: 1.45;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 1000;
+      max-width: calc(100vw - 32px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+    }
+    .toast-bar.visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+      pointer-events: auto;
+    }
+    .toast-bar.error svg { color: var(--danger); }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-lg);
+      padding: 32px;
+    }
+    .header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-secondary);
+    }
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: var(--r-sm);
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .brand-icon img {
+      display: block;
+    }
+    .timer {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 13px;
+      color: var(--ink-muted);
+      padding: 4px 10px;
+      border-radius: var(--r-pill);
+      border: 1px solid var(--border);
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin-bottom: 6px;
+    }
+    .subtitle {
+      font-size: 14px;
+      color: var(--ink-secondary);
+      margin-bottom: 24px;
+      line-height: 1.5;
+    }
+    .progress-track {
+      height: 3px;
+      width: 100%;
+      background: var(--border-soft);
+      border-radius: var(--r-pill);
+      overflow: hidden;
+      margin-bottom: 24px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 22%;
+      background: var(--accent);
+      border-radius: var(--r-pill);
+      transition: width 0.35s ease;
+    }
+    .steps {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .step {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 14px;
+      color: var(--ink-muted);
+      transition: color 0.2s ease;
+    }
+    .step.active {
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .step.done {
+      color: var(--accent);
+    }
+    .step-dot {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .step.active .step-dot {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .step.done .step-dot {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--surface);
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    .spinner {
+      animation: spin 1s linear infinite;
+    }
+    .footer-actions {
+      margin-top: 26px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 52px;
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 8px 16px;
+      border-radius: var(--r-sm);
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s ease;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) .btn { color: #0B0C0E; font-weight: 600; }
+    }
+    :root[data-theme="dark"] .btn { color: #0B0C0E; font-weight: 600; }
+    .btn.show { display: inline-flex; }
+    .btn:hover { background: var(--accent-hover); }
+  </style>
+</head>
+<body>
+  <div id="toast" class="toast-bar" role="status" aria-live="polite">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9"></circle>
+      <line x1="12" y1="8" x2="12" y2="12"></line>
+      <line x1="12" y1="16" x2="12.01" y2="16"></line>
+    </svg>
+    <span id="toastText"></span>
+  </div>
+
+  <main class="card">
+    <div class="header-row">
+      <div class="brand">
+        <span class="brand-icon">
+          <img src="/brand/logo.svg" alt="AnGe-Chrome" width="20" height="20" />
+        </span>
+        <span>AnGe-Chrome</span>
+      </div>
+      <span id="timer" class="timer">00.0s</span>
+    </div>
+
+    <h1 id="titleText">正在唤醒云端浏览器</h1>
+    <p id="statusDesc" class="subtitle">容器正从零内存休眠态冷启动，持久化登录态与书签将自动恢复。</p>
+
+    <div class="progress-track">
+      <div id="progressFill" class="progress-fill"></div>
+    </div>
+
+    <ul class="steps">
+      <li id="step-starting" class="step active">
+        <span class="step-dot"></span>
+        <span>启动受控浏览器容器</span>
+      </li>
+      <li id="step-waiting_stream" class="step">
+        <span class="step-dot"></span>
+        <span>等待远程画面与音频流就绪</span>
+      </li>
+      <li id="step-waiting_cdp" class="step">
+        <span class="step-dot"></span>
+        <span>连接调试通道并打开目标页面</span>
+      </li>
+      <li id="step-ready" class="step">
+        <span class="step-dot"></span>
+        <span>切入云端浏览器桌面</span>
+      </li>
+    </ul>
+
+    <div class="footer-actions">
+      <span class="hint">独立安全源 · 会话已加密保护</span>
+      <button id="retryBtn" type="button" class="btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="23 4 23 10 17 10"></polyline>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+        </svg>
+        <span>重试唤醒</span>
+      </button>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const checkSVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+      const spinSVG = '<svg class="spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"></path></svg>';
+      const idleSVG = '<svg width="6" height="6" viewBox="0 0 8 8" fill="currentColor"><circle cx="4" cy="4" r="2.5"></circle></svg>';
+
+      const order = ["starting", "waiting_stream", "waiting_cdp", "ready"];
+      const widthMap = { starting: "24%", waiting_stream: "54%", waiting_cdp: "82%", navigating: "90%", ready: "100%" };
+
+      const toast = document.getElementById("toast");
+      const toastText = document.getElementById("toastText");
+      const progressFill = document.getElementById("progressFill");
+      const statusDesc = document.getElementById("statusDesc");
+      const titleText = document.getElementById("titleText");
+      const retryBtn = document.getElementById("retryBtn");
+      const timerEl = document.getElementById("timer");
+
+      let toastTimer = null;
+      function showToast(msg, isErr) {
+        toastText.textContent = msg;
+        toast.classList.toggle("error", !!isErr);
+        toast.classList.add("visible");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.remove("visible");
+        }, 4500);
+      }
+
+      const startTs = performance.now();
+      const clockId = setInterval(function () {
+        const sec = ((performance.now() - startTs) / 1000).toFixed(1);
+        timerEl.textContent = (sec < 10 ? "0" : "") + sec + "s";
+      }, 100);
+
+      function renderStage(stage, msg) {
+        const mapped = stage === "navigating" ? "waiting_cdp" : stage;
+        const activeIdx = order.indexOf(mapped);
+        if (widthMap[stage]) {
+          progressFill.style.width = widthMap[stage];
+        }
+        if (msg) {
+          statusDesc.textContent = msg;
+        }
+        order.forEach(function (key, idx) {
+          const li = document.getElementById("step-" + key);
+          const dot = li.querySelector(".step-dot");
+          li.classList.remove("active", "done");
+          if (stage === "ready" || idx < activeIdx) {
+            li.classList.add("done");
+            dot.innerHTML = checkSVG;
+          } else if (idx === activeIdx) {
+            li.classList.add("active");
+            dot.innerHTML = spinSVG;
+          } else {
+            dot.innerHTML = idleSVG;
+          }
+        });
+      }
+
+      renderStage("starting");
+
+      const params = new URLSearchParams(window.location.search);
+      function resolveSafeNextPath() {
+        const raw = (params.get("next") || "").trim();
+        if (raw && raw.startsWith("/") && !raw.startsWith("//")) {
+          return raw;
+        }
+        return "/";
+      }
+      const nextRedirectPath = resolveSafeNextPath();
+
+      let es = null;
+      function connectSSE(reqId) {
+        if (es) {
+          es.close();
+        }
+        const url = "/waking/events" + (reqId ? "?req=" + encodeURIComponent(reqId) : "");
+        es = new EventSource(url);
+
+        function handlePayload(e) {
+          let data = {};
+          try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+          const st = data.stage || e.type;
+          if (st === "error") {
+            es.close();
+            titleText.textContent = "云浏览器唤醒未完成";
+            retryBtn.classList.add("show");
+            showToast(data.error || data.message || "容器启动超时，请点击重试", true);
+            return;
+          }
+          renderStage(st, data.message);
+          if (st === "ready") {
+            clearInterval(clockId);
+            es.close();
+            window.location.replace(nextRedirectPath);
+          }
+        }
+
+        ["starting", "waiting_stream", "waiting_cdp", "navigating", "ready", "error"].forEach(function (evName) {
+          es.addEventListener(evName, handlePayload);
+        });
+        es.onmessage = handlePayload;
+        es.onerror = function () {
+          fetch("/waking/events?probe=1", { credentials: "same-origin" }).then(function (r) {
+            if (r.status === 401) {
+              window.location.replace("/error?code=session_required");
+            }
+          }).catch(function () {});
+        };
+      }
+
+      connectSSE(params.get("req") || "");
+
+      retryBtn.addEventListener("click", function () {
+        retryBtn.classList.remove("show");
+        titleText.textContent = "正在唤醒云端浏览器";
+        renderStage("starting", "正在重新发起容器唤醒...");
+        fetch("/waking/retry", { method: "POST", credentials: "same-origin" })
+          .then(function (r) {
+            if (r.status === 401) {
+              window.location.replace("/error?code=session_required");
+              return null;
+            }
+            return r.json();
+          })
+          .then(function (data) {
+            if (data && data.reqId) {
+              connectSSE(data.reqId);
+            }
+          })
+          .catch(function () {
+            retryBtn.classList.add("show");
+            showToast("网络请求失败，请稍后重试", true);
+          });
+      });
+    })();
+  </script>
+</body>
+</html>

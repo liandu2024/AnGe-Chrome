@@ -1,0 +1,1670 @@
+<!DOCTYPE html>
+<html lang="zh-CN" translate="no">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="google" content="notranslate" />
+  <title>AnGe-Chrome</title>
+  <link id="dynamic-favicon" rel="icon" type="image/svg+xml" href="/brand/logo.svg" />
+  <style>
+    :root {
+      --ui-radius: 16px;
+      --r-lg: var(--ui-radius);
+      --r-sm: calc(var(--ui-radius) * 0.5625);
+      --r-pill: calc(var(--ui-radius) * 2);
+    }
+    :root,
+    :root[data-theme="dark"] {
+      --bg: #0B0C0E;
+      --surface: #14161A;
+      --surface-elevated: rgba(20, 22, 26, 0.92);
+      --border: rgba(255, 255, 255, 0.11);
+      --ink: #F4F4F5;
+      --ink-secondary: #A1A1AA;
+      --ink-muted: #71717A;
+      --accent: #0F766E;
+      --accent-bright: #2DD4BF;
+      --accent-soft: rgba(45, 212, 191, 0.12);
+      --danger: #F87171;
+      color-scheme: dark;
+    }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #F6F7F8;
+        --surface: #FFFFFF;
+        --surface-elevated: rgba(255, 255, 255, 0.94);
+        --border: rgba(24, 24, 27, 0.12);
+        --ink: #18181B;
+        --ink-secondary: #52525B;
+        --ink-muted: #71717A;
+        --accent: #0F766E;
+        --accent-bright: #0F766E;
+        --accent-soft: rgba(15, 118, 110, 0.08);
+        --danger: #DC2626;
+        color-scheme: light;
+      }
+    }
+    :root[data-theme="light"] {
+      --bg: #F6F7F8;
+      --surface: #FFFFFF;
+      --surface-elevated: rgba(255, 255, 255, 0.94);
+      --border: rgba(24, 24, 27, 0.12);
+      --ink: #18181B;
+      --ink-secondary: #52525B;
+      --ink-muted: #71717A;
+      --accent: #0F766E;
+      --accent-bright: #0F766E;
+      --accent-soft: rgba(15, 118, 110, 0.08);
+      --danger: #DC2626;
+      color-scheme: light;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #viewport {
+      position: fixed;
+      inset: 0;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    #stream-frame {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      border: 0;
+      display: block;
+      background: var(--bg);
+      transition: opacity 100ms ease;
+    }
+    #stream-frame.is-switching {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #switch-poster {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 5;
+      opacity: 0;
+      pointer-events: none;
+      display: block;
+      transition: opacity 110ms ease;
+    }
+    #switch-poster.visible {
+      opacity: 1;
+    }
+    html.is-touch-device,
+    html.is-touch-device body,
+    html.is-touch-device #viewport,
+    html.is-touch-device #stream-frame {
+      touch-action: none;
+      overscroll-behavior: none;
+    }
+
+    /* 仅在初始化极短瞬间展示无包边上下动态品牌连接遮罩 */
+    #boot-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      transition: opacity 180ms ease;
+    }
+    #boot-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .boot-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      padding: 24px;
+      text-align: center;
+      user-select: none;
+    }
+    .boot-logo-wrap {
+      position: relative;
+      width: 52px;
+      height: 52px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .boot-logo-wrap::before {
+      content: "";
+      position: absolute;
+      inset: -14px;
+      border-radius: 50%;
+      background: var(--accent-soft);
+      filter: blur(18px);
+      opacity: 0.7;
+      pointer-events: none;
+      animation: bootGlow 2.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+    }
+    .boot-logo {
+      position: relative;
+      width: 52px;
+      height: 52px;
+      display: block;
+      object-fit: contain;
+      animation: bootFloat 2.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+      will-change: transform;
+    }
+    .boot-text {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .boot-brand {
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .boot-status {
+      display: inline-flex;
+      align-items: baseline;
+      justify-content: center;
+      gap: 4px;
+      max-width: min(460px, 88vw);
+      font-size: 13.5px;
+      font-weight: 400;
+      line-height: 1.5;
+      letter-spacing: 0.02em;
+      color: var(--ink-secondary);
+    }
+    .boot-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      margin-left: 1px;
+    }
+    .boot-dots span {
+      width: 3.5px;
+      height: 3.5px;
+      border-radius: 50%;
+      background: currentColor;
+      opacity: 0.22;
+      animation: bootDotFade 1.35s ease-in-out infinite;
+    }
+    .boot-dots span:nth-child(2) { animation-delay: 0.2s; }
+    .boot-dots span:nth-child(3) { animation-delay: 0.4s; }
+    #boot-overlay.is-error .boot-status {
+      color: var(--danger);
+    }
+    #boot-overlay.is-error .boot-dots {
+      display: none;
+    }
+    #boot-overlay.is-error .boot-logo,
+    #boot-overlay.is-error .boot-logo-wrap::before {
+      animation: none;
+    }
+    #boot-overlay.is-error .boot-logo-wrap::before {
+      opacity: 0;
+    }
+    @keyframes bootFloat {
+      0%, 100% { transform: translateY(0) scale(1); }
+      50% { transform: translateY(-3px) scale(1.035); }
+    }
+    @keyframes bootGlow {
+      0%, 100% { opacity: 0.4; transform: scale(0.94); }
+      50% { opacity: 0.85; transform: scale(1.08); }
+    }
+    @keyframes bootDotFade {
+      0%, 80%, 100% { opacity: 0.2; transform: translateY(0); }
+      40% { opacity: 0.85; transform: translateY(-1px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #stream-frame,
+      #boot-overlay,
+      #switch-poster,
+      .boot-logo,
+      .boot-logo-wrap::before,
+      .boot-dots span {
+        animation: none !important;
+        transition: none !important;
+      }
+      .boot-dots span {
+        opacity: 0.55;
+      }
+    }
+
+    /* 空壳起始页（当打开 /@ 且云端停留在 about:blank 时显示） */
+    #launcher-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 30;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+    }
+    #launcher-overlay.visible {
+      display: flex;
+    }
+    .launcher-card {
+      width: 100%;
+      max-width: 560px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-lg);
+      padding: 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.18);
+    }
+    .launcher-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .launcher-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .launcher-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--r-sm);
+      background: var(--accent-soft);
+      color: var(--accent-bright);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .launcher-icon img {
+      display: block;
+    }
+    .launcher-badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 9px;
+      border-radius: var(--r-pill);
+      background: var(--accent-soft);
+      color: var(--accent-bright);
+    }
+    .launcher-form {
+      display: flex;
+      gap: 8px;
+    }
+    .launcher-input {
+      flex: 1;
+      height: 40px;
+      padding: 0 14px;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 13.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      outline: none;
+      transition: border-color 140ms ease;
+    }
+    .launcher-input:focus {
+      border-color: var(--accent-bright);
+    }
+    .launcher-submit {
+      height: 40px;
+      padding: 0 18px;
+      border: none;
+      border-radius: var(--r-sm);
+      background: var(--accent);
+      color: #fff;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity 140ms ease;
+    }
+    .launcher-submit:hover { opacity: 0.9; }
+    .launcher-links {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .launcher-shortcuts {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .launcher-link {
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      text-decoration: none;
+      padding: 2px 0;
+      transition: color 140ms ease;
+    }
+    .launcher-link:hover {
+      color: var(--accent-bright);
+    }
+
+    /* 顶部轻提示消息条 */
+    #toast-bar {
+      position: fixed;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-20px);
+      z-index: 80;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      max-width: calc(100vw - 24px);
+      padding: 8px 14px;
+      border-radius: var(--r-pill);
+      background: var(--surface-elevated);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+      font-size: 12.5px;
+      color: var(--ink);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease;
+    }
+    #toast-bar.visible {
+      transform: translateX(-50%) translateY(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+    #toast-bar.error {
+      border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <iframe
+      id="stream-frame"
+      src="about:blank"
+      allow="clipboard-read; clipboard-write; autoplay; fullscreen; microphone; gamepad"
+      allowfullscreen
+    ></iframe>
+    <canvas id="switch-poster" aria-hidden="true"></canvas>
+  </div>
+
+  <div id="boot-overlay">
+    <div class="boot-stage">
+      <div class="boot-logo-wrap">
+        <img class="boot-logo" src="/brand/logo.svg" alt="AnGe-Chrome" width="52" height="52" decoding="async" />
+      </div>
+      <div class="boot-text">
+        <div class="boot-brand">AnGe-Chrome</div>
+        <div class="boot-status">
+          <span id="boot-label">正在连接云浏览器</span>
+          <span class="boot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="launcher-overlay">
+    <div class="launcher-card">
+      <div class="launcher-head">
+        <div class="launcher-brand">
+          <span class="launcher-icon">
+            <img src="/brand/logo.svg" alt="AnGe-Chrome" width="22" height="22" />
+          </span>
+          <span>AnGe-Chrome</span>
+        </div>
+        <span class="launcher-badge">纯净无栏模式</span>
+      </div>
+      <form id="launcher-form" class="launcher-form" autocomplete="off">
+        <input
+          id="launcher-input"
+          class="launcher-input"
+          type="text"
+          placeholder="输入网址（如 https://www.baidu.com）或搜索词后按回车"
+          autofocus
+        />
+        <button class="launcher-submit" type="submit">前往</button>
+      </form>
+      <div class="launcher-links">
+        <span>关闭本标签页将自动销毁对应云端页签</span>
+        <div class="launcher-shortcuts">
+          <button type="button" class="launcher-link" data-nav="chrome://extensions">扩展管理</button>
+          <button type="button" class="launcher-link" data-nav="chrome://settings">Chrome 设置</button>
+          <a class="launcher-link" href="/admin" target="_blank" rel="noopener noreferrer">控制台</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-bar">
+    <span id="toast-text"></span>
+  </div>
+
+  <script>
+  (() => {
+    const SESSION_KEY = 'ange_chrome_shell_tab_id_v1';
+    const PARENT_STACK_KEY = 'ange_chrome_shell_parent_stack_v1';
+    const FRESH_TAB_HANDOFF_SENTINEL = '__new__';
+    const TOP_CROP_STORAGE_KEY = 'ange_chrome_top_crop_v3_';
+    const TOP_CROP_BLEED_PX = 2;
+    const DEFAULT_CHROME_TOP_BAR_PX = 87;
+    const IMMERSIVE_METHOD = (document.documentElement.getAttribute('data-immersive-method') || '').trim().toLowerCase();
+    const IS_CROP_METHOD = !IMMERSIVE_METHOD || IMMERSIVE_METHOD === 'crop';
+    const STREAM_SRC = '/_s/';
+    const DEFAULT_FAVICON = document.getElementById('dynamic-favicon').getAttribute('href');
+
+    const frame = document.getElementById('stream-frame');
+    const switchPoster = document.getElementById('switch-poster');
+    const bootOverlay = document.getElementById('boot-overlay');
+    const bootLabel = document.getElementById('boot-label');
+    const launcherOverlay = document.getElementById('launcher-overlay');
+    const launcherForm = document.getElementById('launcher-form');
+    const launcherInput = document.getElementById('launcher-input');
+    const toastBar = document.getElementById('toast-bar');
+    const toastText = document.getElementById('toast-text');
+
+    const SHELL_I18N = {
+      'zh-CN': {
+        connecting: '正在连接云浏览器',
+        badge: '纯净无栏模式',
+        placeholder: '输入网址（如 example.com）或搜索词后按回车',
+        go: '前往',
+        closeHint: '关闭本标签页将自动销毁对应云端页签',
+        ext: '扩展管理',
+        chromeSettings: 'Chrome 设置',
+        console: '控制台',
+        navFail: '跳转失败：',
+        bootFail: '连接云浏览器失败：',
+        connFail: '连接失败：',
+      },
+      'zh-TW': {
+        connecting: '正在連線雲端瀏覽器',
+        badge: '純淨無欄模式',
+        placeholder: '輸入網址（如 example.com）或搜尋詞後按 Enter',
+        go: '前往',
+        closeHint: '關閉本分頁將自動銷毀對應雲端分頁',
+        ext: '擴充功能管理',
+        chromeSettings: 'Chrome 設定',
+        console: '控制台',
+        navFail: '跳轉失敗：',
+        bootFail: '連線雲端瀏覽器失敗：',
+        connFail: '連線失敗：',
+      },
+      en: {
+        connecting: 'Connecting to cloud browser',
+        badge: 'Chromeless Mode',
+        placeholder: 'Enter URL (e.g. example.com) or search query',
+        go: 'Go',
+        closeHint: 'Closing this tab automatically closes its cloud tab',
+        ext: 'Extensions',
+        chromeSettings: 'Chrome Settings',
+        console: 'Console',
+        navFail: 'Navigation failed: ',
+        bootFail: 'Failed to connect to cloud browser: ',
+        connFail: 'Connection failed: ',
+      },
+    };
+
+    function resolveShellLang() {
+      const rawMode = String((document.documentElement.getAttribute && document.documentElement.getAttribute('data-ui-lang')) || 'auto').trim();
+      if (rawMode === 'zh-CN' || rawMode === 'zh-TW' || rawMode === 'en') return rawMode;
+      const navList = Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : (navigator.language ? [navigator.language] : []);
+      for (let i = 0; i < navList.length; i++) {
+        const tag = String(navList[i] || '').trim().toLowerCase().replace(/_/g, '-');
+        if (!tag) continue;
+        if (tag.startsWith('zh-tw') || tag.startsWith('zh-hk') || tag.startsWith('zh-mo') || tag.startsWith('zh-hant')) return 'zh-TW';
+        if (tag === 'zh' || tag.startsWith('zh-cn') || tag.startsWith('zh-sg') || tag.startsWith('zh-hans')) return 'zh-CN';
+        if (tag === 'en' || tag.startsWith('en-')) return 'en';
+      }
+      return 'en';
+    }
+
+    const shellLang = resolveShellLang();
+    const shellCopy = SHELL_I18N[shellLang] || SHELL_I18N.en;
+    try {
+      document.documentElement.lang = shellLang;
+      if (bootLabel) bootLabel.textContent = shellCopy.connecting;
+      if (launcherInput && typeof launcherInput.setAttribute === 'function') {
+        launcherInput.setAttribute('placeholder', shellCopy.placeholder);
+      }
+      if (launcherOverlay && typeof launcherOverlay.querySelector === 'function') {
+        const bEl = launcherOverlay.querySelector('.launcher-badge');
+        if (bEl) bEl.textContent = shellCopy.badge;
+        const sEl = launcherOverlay.querySelector('.launcher-submit');
+        if (sEl) sEl.textContent = shellCopy.go;
+        const hEl = launcherOverlay.querySelector('.launcher-links > span');
+        if (hEl) hEl.textContent = shellCopy.closeHint;
+        const extEl = launcherOverlay.querySelector('[data-nav="chrome://extensions"]');
+        if (extEl) extEl.textContent = shellCopy.ext;
+        const setEl = launcherOverlay.querySelector('[data-nav="chrome://settings"]');
+        if (setEl) setEl.textContent = shellCopy.chromeSettings;
+        const admEl = launcherOverlay.querySelector('a[href="/admin"]');
+        if (admEl) admEl.textContent = shellCopy.console;
+      }
+    } catch {}
+
+    const MAX_PARENT_TAB_STACK = 16;
+    const MAX_HANDLED_POPUPS = 64;
+    const parentTabStack = [];
+    const handledPopupIds = new Set();
+
+    let tabId = '';
+    let bootFromUrlHandoff = false;
+    let adoptingPopupTabId = '';
+    let currentUrl = '';
+    let currentFaviconVer = '';
+    let eventSource = null;
+    let streamMounted = false;
+    let streamKilled = false;
+    let hasSwitchPoster = false;
+    let posterProbeCanvas = null;
+    let posterProbeCtx = null;
+    let hideStreamTimer = null;
+    let activateSeq = 0;
+    let awaitingFrameSeq = null;
+    let awaitingFreshMount = false;
+    let revealStreamTimer = null;
+    let toastTimer = null;
+    let lastAudioUnlockAt = 0;
+    let appliedTopBarPx = null;
+    let appliedCropCss = null;
+
+    // Selkies 已同步云端与本地 DPR（1 云端 DIP 恒等于 1 本地 CSS px），裁切高度与窗口尺寸及 DPR 无关。
+    function computeTopCropCss(topBar) {
+      const cropCss = topBar > 0 ? topBar + TOP_CROP_BLEED_PX : 0;
+      if (cropCss <= 0) return 0;
+      const V = Number(window.innerHeight) || 0;
+      const maxCrop = V > 0 ? Math.min(200, Math.floor(V * 0.25)) : 200;
+      return Math.max(0, Math.min(maxCrop, cropCss));
+    }
+
+    function applyFrameCropStyle(cropCss) {
+      const nextTop = cropCss <= 0 ? '0' : ('-' + cropCss + 'px');
+      const nextHeight = cropCss <= 0 ? '100%' : ('calc(100% + ' + cropCss + 'px)');
+      frame.style.top = nextTop;
+      frame.style.height = nextHeight;
+      if (switchPoster && switchPoster.style) {
+        switchPoster.style.top = nextTop;
+        switchPoster.style.height = nextHeight;
+      }
+    }
+
+    function persistCachedTopBar(topBar) {
+      if (!IS_CROP_METHOD || !(topBar > 0)) return;
+      try {
+        sessionStorage.setItem(TOP_CROP_STORAGE_KEY, String(Math.round(topBar)));
+      } catch {}
+    }
+
+    function readInitialTopBarPx() {
+      if (!IS_CROP_METHOD) return 0;
+      try {
+        const cached = sessionStorage.getItem(TOP_CROP_STORAGE_KEY);
+        if (cached !== null && cached !== '') {
+          const parsed = Number(cached);
+          if (Number.isFinite(parsed) && parsed > 0 && parsed <= 220) {
+            return Math.round(parsed);
+          }
+        }
+      } catch {}
+      return DEFAULT_CHROME_TOP_BAR_PX;
+    }
+
+    function ingestChromeMetrics(payload) {
+      if (!payload || typeof payload !== 'object') return;
+      if (typeof payload.chromeTopBarPx !== 'number' || !Number.isFinite(payload.chromeTopBarPx) || payload.chromeTopBarPx < 0) {
+        return;
+      }
+      const outerH = typeof payload.chromeOuterHeight === 'number' ? payload.chromeOuterHeight : 0;
+      const innerH = typeof payload.chromeInnerHeight === 'number' ? payload.chromeInnerHeight : 0;
+      // 忽略尚未完成首次窗口测量的零值占位响应，避免覆盖首屏 89px 预置（视频全屏时 outerH > 0，正常归零）
+      if (payload.chromeTopBarPx === 0 && outerH <= 0 && innerH <= 0) {
+        return;
+      }
+      const nextTopBar = Math.round(payload.chromeTopBarPx);
+      if (nextTopBar > 0) {
+        persistCachedTopBar(nextTopBar);
+      }
+      // 仅当服务端下发的 chromeTopBarPx 数值本身变化时才更新 iframe 样式
+      if (nextTopBar === appliedTopBarPx) {
+        return;
+      }
+      appliedTopBarPx = nextTopBar;
+      const nextCrop = computeTopCropCss(nextTopBar);
+      if (nextCrop !== appliedCropCss) {
+        appliedCropCss = nextCrop;
+        applyFrameCropStyle(nextCrop);
+      }
+    }
+
+    // 首屏零闪现预置：无缓存默认 87 + 2 = 89，挂载 #stream-frame 之前一次性写好样式
+    appliedTopBarPx = readInitialTopBarPx();
+    appliedCropCss = computeTopCropCss(appliedTopBarPx);
+    applyFrameCropStyle(appliedCropCss);
+
+    function showToast(msg, isError) {
+      if (!msg) return;
+      toastText.textContent = msg;
+      toastBar.classList.toggle('error', Boolean(isError));
+      toastBar.classList.add('visible');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastBar.classList.remove('visible'), 4500);
+    }
+
+    function isBlankUrl(u) {
+      const s = (u || '').trim().toLowerCase();
+      if (!s || s === 'about:blank' || s.startsWith('chrome://newtab') || s.startsWith('chrome://new-tab-page')) {
+        return true;
+      }
+      try {
+        const parsed = new URL(s);
+        if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]') && parsed.pathname === '/blank') {
+          return true;
+        }
+      } catch {}
+      return false;
+    }
+
+    function splitLocationHashHandoff(rawHash) {
+      const hash = rawHash || '';
+      if (!hash) return { cleanHash: '', handoffTabId: '' };
+      if (hash.startsWith('#__t=')) {
+        let id = hash.slice('#__t='.length);
+        try { id = decodeURIComponent(id); } catch {}
+        return { cleanHash: '', handoffTabId: id.trim() };
+      }
+      const markerIdx = hash.lastIndexOf('&__t=');
+      if (hash.startsWith('#') && markerIdx >= 1) {
+        let id = hash.slice(markerIdx + '&__t='.length);
+        try { id = decodeURIComponent(id); } catch {}
+        return { cleanHash: hash.slice(0, markerIdx), handoffTabId: id.trim() };
+      }
+      return { cleanHash: hash, handoffTabId: '' };
+    }
+
+    function parseTargetFromLocation() {
+      const pathname = window.location.pathname || '';
+      if (!pathname.startsWith('/@')) return '';
+      let rest = pathname.slice(2);
+      try { rest = decodeURIComponent(rest); } catch {}
+      rest = rest.trim();
+      if (!rest) return '';
+      if (window.location.search) rest += window.location.search;
+      const { cleanHash } = splitLocationHashHandoff(window.location.hash || '');
+      if (cleanHash) rest += cleanHash;
+      if (rest.startsWith('https:/') && !rest.startsWith('https://')) {
+        rest = 'https://' + rest.slice('https:/'.length);
+      } else if (rest.startsWith('http:/') && !rest.startsWith('http://')) {
+        rest = 'http://' + rest.slice('http:/'.length);
+      } else if (rest.startsWith('chrome:/') && !rest.startsWith('chrome://')) {
+        rest = 'chrome://' + rest.slice('chrome:/'.length);
+      } else if (rest.startsWith('chrome-extension:/') && !rest.startsWith('chrome-extension://')) {
+        rest = 'chrome-extension://' + rest.slice('chrome-extension:/'.length);
+      }
+      return rest;
+    }
+
+    function consumeHandoffTabId() {
+      const { handoffTabId } = splitLocationHashHandoff(window.location.hash || '');
+      if (handoffTabId === FRESH_TAB_HANDOFF_SENTINEL) {
+        bootFromUrlHandoff = true;
+        try {
+          sessionStorage.removeItem(SESSION_KEY);
+          sessionStorage.removeItem(PARENT_STACK_KEY);
+        } catch {}
+        return '';
+      }
+      if (handoffTabId) {
+        bootFromUrlHandoff = true;
+        try {
+          sessionStorage.setItem(SESSION_KEY, handoffTabId);
+          sessionStorage.removeItem(PARENT_STACK_KEY);
+        } catch {}
+        return handoffTabId;
+      }
+      bootFromUrlHandoff = false;
+      try {
+        return (sessionStorage.getItem(SESSION_KEY) || '').trim();
+      } catch {
+        return '';
+      }
+    }
+
+    function extractHost(u) {
+      try {
+        const parsed = new URL(u);
+        return parsed.host || u;
+      } catch {
+        return u || 'AnGe-Chrome';
+      }
+    }
+
+    function setFaviconHref(href) {
+      const next = href || DEFAULT_FAVICON;
+      const oldEl = document.getElementById('dynamic-favicon');
+      const link = document.createElement('link');
+      link.id = 'dynamic-favicon';
+      link.rel = 'icon';
+      if (next === DEFAULT_FAVICON || next.endsWith('.svg')) {
+        link.type = 'image/svg+xml';
+      }
+      link.href = next;
+      if (oldEl && oldEl.parentNode) {
+        oldEl.parentNode.replaceChild(link, oldEl);
+      } else {
+        document.head.appendChild(link);
+      }
+    }
+
+    function currentHistoryState() {
+      const base = (history.state && typeof history.state === 'object') ? Object.assign({}, history.state) : {};
+      if (tabId) base.angeTabId = tabId;
+      return base;
+    }
+
+    function syncBrowserBar(url, title, faviconVer) {
+      const cleanUrl = (url || '').trim();
+      currentUrl = cleanUrl;
+
+      if (!isBlankUrl(cleanUrl)) {
+        launcherOverlay.classList.remove('visible');
+        const nextPath = '/@' + cleanUrl;
+        try {
+          if (window.location.pathname + window.location.search + window.location.hash !== nextPath) {
+            history.replaceState(currentHistoryState(), '', nextPath);
+          }
+        } catch {}
+        document.title = (title && title.trim()) ? title.trim() : extractHost(cleanUrl);
+        if (tabId && faviconVer && faviconVer !== currentFaviconVer) {
+          currentFaviconVer = faviconVer;
+          setFaviconHref('/shell/api/tabs/' + encodeURIComponent(tabId) + '/favicon?v=' + encodeURIComponent(faviconVer));
+        }
+      } else {
+        try {
+          if (window.location.pathname + window.location.search + window.location.hash !== '/@') {
+            history.replaceState(currentHistoryState(), '', '/@');
+          }
+        } catch {}
+        document.title = 'AnGe-Chrome';
+        if (currentFaviconVer !== '') {
+          currentFaviconVer = '';
+          setFaviconHref(DEFAULT_FAVICON);
+        }
+      }
+    }
+
+    function normalizeUserInputUrl(raw) {
+      const s = (raw || '').trim();
+      if (!s) return '';
+      if (/^(https?:\/\/|chrome:\/\/|chrome-extension:\/\/|about:)/i.test(s)) return s;
+      if (/^[^\s]+\.[^\s]+$/.test(s) || /^localhost(?::\d+)?(\/|$)/i.test(s) || /^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(\/|$)/.test(s)) {
+        return 'https://' + s;
+      }
+      return 'https://www.google.com/search?q=' + encodeURIComponent(s);
+    }
+
+    async function shellPost(path, payload) {
+      const res = await fetch(path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AnGe-Shell': '1',
+        },
+        body: JSON.stringify(payload || {}),
+      });
+      if (res.status === 401) {
+        window.location.replace('/login');
+        throw new Error('session_required');
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.message || data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function postStreamAudioControl(action) {
+      try {
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage({ type: 'ange-audio-control', action }, window.location.origin);
+        }
+      } catch {}
+    }
+
+    function maybeUnlockStreamAudio() {
+      if (!streamMounted || document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastAudioUnlockAt < 400) return;
+      lastAudioUnlockAt = now;
+      postStreamAudioControl('unlock');
+    }
+
+    window.addEventListener('pointerdown', maybeUnlockStreamAudio, { capture: true, passive: true });
+    window.addEventListener('touchstart', maybeUnlockStreamAudio, { capture: true, passive: true });
+    window.addEventListener('keydown', maybeUnlockStreamAudio, { capture: true, passive: true });
+
+    function clearSwitchPoster() {
+      hasSwitchPoster = false;
+      if (switchPoster && switchPoster.classList) {
+        switchPoster.classList.remove('visible');
+      }
+    }
+
+    function isStreamElementVisible(docWin, el) {
+      if (!el || el.isConnected === false) return false;
+      if (docWin && typeof docWin.getComputedStyle === 'function') {
+        try {
+          const cs = docWin.getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) {
+            return false;
+          }
+        } catch {}
+      } else if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden' || el.style.opacity === '0')) {
+        return false;
+      }
+      if (typeof el.getBoundingClientRect === 'function') {
+        try {
+          const rect = el.getBoundingClientRect();
+          if (!rect || !(rect.width > 0 && rect.height > 0)) return false;
+        } catch {}
+      }
+      return true;
+    }
+
+    function captureStreamPoster() {
+      try {
+        if (!streamMounted || streamKilled || !switchPoster || typeof switchPoster.getContext !== 'function') {
+          return false;
+        }
+        const doc = frame && frame.contentDocument;
+        if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+        const docWin = (frame && frame.contentWindow) || window;
+
+        let srcEl = null;
+        const vids = Array.from(doc.querySelectorAll('video') || []);
+        vids.sort((a, b) => (b && b.id === 'videoStream' ? 1 : 0) - (a && a.id === 'videoStream' ? 1 : 0));
+        for (let i = 0; i < vids.length; i++) {
+          const v = vids[i];
+          if (!isStreamElementVisible(docWin, v)) continue;
+          if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+            srcEl = v;
+            break;
+          }
+        }
+        if (!srcEl) {
+          const canvases = Array.from(doc.querySelectorAll('canvas') || []);
+          canvases.sort((a, b) => (b && b.id === 'videoCanvas' ? 1 : 0) - (a && a.id === 'videoCanvas' ? 1 : 0));
+          for (let i = 0; i < canvases.length; i++) {
+            const c = canvases[i];
+            if (!isStreamElementVisible(docWin, c)) continue;
+            if (c.width > 0 && c.height > 0) {
+              srcEl = c;
+              break;
+            }
+          }
+        }
+        if (!srcEl) return false;
+
+        if (!posterProbeCanvas) {
+          posterProbeCanvas = document.createElement('canvas');
+          posterProbeCanvas.width = 8;
+          posterProbeCanvas.height = 8;
+          posterProbeCtx = (typeof posterProbeCanvas.getContext === 'function')
+            ? (posterProbeCanvas.getContext('2d', { willReadFrequently: true }) || posterProbeCanvas.getContext('2d'))
+            : null;
+        }
+        if (posterProbeCtx && typeof posterProbeCtx.drawImage === 'function' && typeof posterProbeCtx.getImageData === 'function') {
+          posterProbeCtx.clearRect(0, 0, 8, 8);
+          posterProbeCtx.drawImage(srcEl, 0, 0, 8, 8);
+          const imgData = posterProbeCtx.getImageData(0, 0, 8, 8);
+          const px = imgData && imgData.data;
+          if (px && px.length >= 4) {
+            let hasNonBlack = false;
+            for (let i = 0; i < px.length; i += 4) {
+              if (px[i + 3] > 0 && (px[i] > 2 || px[i + 1] > 2 || px[i + 2] > 2)) {
+                hasNonBlack = true;
+                break;
+              }
+            }
+            if (!hasNonBlack) return false;
+          }
+        }
+
+        let cssW = Number(frame.clientWidth || window.innerWidth) || 1280;
+        let cssH = Number(frame.clientHeight || window.innerHeight) || 720;
+        if (typeof frame.getBoundingClientRect === 'function') {
+          const fr = frame.getBoundingClientRect();
+          if (fr && fr.width > 0 && fr.height > 0) {
+            cssW = fr.width;
+            cssH = fr.height;
+          }
+        }
+        const dpr = Math.min(Math.max(Number(window.devicePixelRatio) || 1, 1), 2);
+        const targetW = Math.min(3840, Math.max(1, Math.round(cssW * dpr)));
+        const targetH = Math.min(2400, Math.max(1, Math.round(cssH * dpr)));
+        if (switchPoster.width !== targetW) switchPoster.width = targetW;
+        if (switchPoster.height !== targetH) switchPoster.height = targetH;
+
+        const ctx2d = switchPoster.getContext('2d');
+        if (!ctx2d || typeof ctx2d.drawImage !== 'function') return false;
+        ctx2d.clearRect(0, 0, targetW, targetH);
+        ctx2d.drawImage(srcEl, 0, 0, targetW, targetH);
+        hasSwitchPoster = true;
+        if (switchPoster.classList) {
+          switchPoster.classList.add('visible');
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function clearRevealTimers() {
+      if (revealStreamTimer !== null) {
+        clearTimeout(revealStreamTimer);
+        revealStreamTimer = null;
+      }
+    }
+
+    function maskStreamForSwitch() {
+      clearRevealTimers();
+      awaitingFrameSeq = null;
+      awaitingFreshMount = false;
+      frame.classList.add('is-switching');
+    }
+
+    function revealStreamIfCurrent(seq) {
+      if (seq !== undefined && seq !== activateSeq) return;
+      if (document.visibilityState !== 'visible') return;
+      clearRevealTimers();
+      awaitingFrameSeq = null;
+      awaitingFreshMount = false;
+      frame.classList.remove('is-switching');
+      clearSwitchPoster();
+      if (bootOverlay && bootOverlay.classList) {
+        bootOverlay.classList.add('hidden');
+      }
+    }
+
+    function scheduleRevealFallback(seq, delayMs) {
+      if (revealStreamTimer !== null) {
+        clearTimeout(revealStreamTimer);
+      }
+      revealStreamTimer = setTimeout(() => {
+        revealStreamTimer = null;
+        revealStreamIfCurrent(seq);
+      }, delayMs);
+      if (revealStreamTimer && typeof revealStreamTimer.unref === 'function') {
+        revealStreamTimer.unref();
+      }
+    }
+
+    function postStreamFrameSync(seq) {
+      if (!frame || !frame.contentWindow) return;
+      try {
+        frame.contentWindow.postMessage({ type: 'ange-frame-sync', seq }, window.location.origin);
+      } catch {}
+    }
+
+    frame.addEventListener('load', () => {});
+
+    window.addEventListener('message', (e) => {
+      if (!e || e.origin !== window.location.origin) return;
+      if (e.source && frame && frame.contentWindow && e.source !== frame.contentWindow) return;
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'ange-stream-killed') {
+        streamKilled = true;
+        if (document.visibilityState === 'visible' && awaitingFrameSeq !== null) {
+          clearRevealTimers();
+          frame.classList.add('is-switching');
+          frame.src = 'about:blank';
+          streamMounted = false;
+          streamKilled = false;
+          awaitingFreshMount = true;
+          awaitingFrameSeq = activateSeq;
+          mountStream();
+          scheduleRevealFallback(activateSeq, 1800);
+        }
+        return;
+      }
+      if (msg.type === 'ange-stream-focus-killed') {
+        streamKilled = true;
+        if (document.visibilityState === 'visible' && tabId) {
+          activateAndRevealForegroundTab();
+        }
+        return;
+      }
+      if (msg.type !== 'ange-frame-ready') return;
+      if (awaitingFreshMount) {
+        revealStreamIfCurrent(activateSeq);
+      } else if (awaitingFrameSeq !== null && msg.seq === awaitingFrameSeq) {
+        revealStreamIfCurrent(awaitingFrameSeq);
+      }
+    });
+
+    function mountStream() {
+      clearTimeout(hideStreamTimer);
+      hideStreamTimer = null;
+      if (!streamMounted) {
+        streamKilled = false;
+        frame.src = STREAM_SRC;
+        streamMounted = true;
+      } else {
+        postStreamAudioControl('resume');
+      }
+    }
+
+    function scheduleUnmountStream() {
+      clearTimeout(hideStreamTimer);
+      hideStreamTimer = setTimeout(() => {
+        if (document.visibilityState === 'hidden' && streamMounted) {
+          frame.src = 'about:blank';
+          streamMounted = false;
+          streamKilled = false;
+        }
+      }, 1200);
+      if (hideStreamTimer && typeof hideStreamTimer.unref === 'function') {
+        hideStreamTimer.unref();
+      }
+    }
+
+    function saveParentTabStack() {
+      try {
+        if (parentTabStack.length === 0) {
+          sessionStorage.removeItem(PARENT_STACK_KEY);
+        } else {
+          sessionStorage.setItem(PARENT_STACK_KEY, JSON.stringify(parentTabStack));
+        }
+      } catch {}
+    }
+
+    function clearParentTabStack() {
+      parentTabStack.length = 0;
+      saveParentTabStack();
+    }
+
+    function restoreParentTabStack(activeId) {
+      parentTabStack.length = 0;
+      try {
+        const raw = sessionStorage.getItem(PARENT_STACK_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        const seen = new Set();
+        for (let i = 0; i < parsed.length; i++) {
+          const item = parsed[i];
+          if (!item || typeof item !== 'object' || typeof item.tabId !== 'string') continue;
+          const id = item.tabId.trim();
+          if (!id || id === activeId || seen.has(id)) continue;
+          seen.add(id);
+          parentTabStack.push({
+            tabId: id,
+            url: typeof item.url === 'string' ? item.url : '',
+            title: typeof item.title === 'string' ? item.title : '',
+            faviconVer: typeof item.faviconVer === 'string' ? item.faviconVer : '',
+          });
+        }
+        while (parentTabStack.length > MAX_PARENT_TAB_STACK) {
+          parentTabStack.shift();
+        }
+        saveParentTabStack();
+      } catch {}
+    }
+
+    function pushParentTabStack(entry) {
+      if (!entry || !entry.tabId) return;
+      for (let i = parentTabStack.length - 1; i >= 0; i--) {
+        if (parentTabStack[i].tabId === entry.tabId) {
+          parentTabStack.splice(i, 1);
+        }
+      }
+      parentTabStack.push(entry);
+      if (parentTabStack.length > MAX_PARENT_TAB_STACK) {
+        parentTabStack.shift();
+      }
+      saveParentTabStack();
+    }
+
+    function popParentTabStack() {
+      const prev = parentTabStack.pop();
+      saveParentTabStack();
+      return prev;
+    }
+
+    async function adoptPopupInPlace(ev) {
+      const prevTabId = tabId;
+      if (!prevTabId || !ev || !ev.tabId || ev.tabId === prevTabId || adoptingPopupTabId === ev.tabId) {
+        return;
+      }
+      adoptingPopupTabId = ev.tabId;
+      const snapshot = {
+        tabId: prevTabId,
+        url: currentUrl,
+        title: document.title,
+        faviconVer: currentFaviconVer,
+      };
+      try {
+        const res = await shellPost('/shell/api/tabs/' + encodeURIComponent(prevTabId) + '/adopt-popup', {
+          popupTabId: ev.tabId,
+        });
+        if (tabId !== prevTabId) return;
+        pushParentTabStack(snapshot);
+        tabId = ev.tabId;
+        currentFaviconVer = '';
+        try { sessionStorage.setItem(SESSION_KEY, tabId); } catch {}
+
+        const nextUrl = ((res && res.url) || ev.url || '').trim();
+        const nextTitle = ((res && res.title) || ev.title || '').trim();
+        const nextFav = (res && res.faviconVer) || '';
+        const nextPath = !isBlankUrl(nextUrl) ? ('/@' + nextUrl) : '/@';
+        try {
+          history.pushState({ angeTabId: tabId, fromTabId: prevTabId }, '', nextPath);
+        } catch {}
+
+        if (res) ingestChromeMetrics(res);
+        connectEvents(tabId);
+        syncBrowserBar(nextUrl, nextTitle, nextFav);
+      } catch {
+        // Popup already closed or handed off elsewhere.
+      } finally {
+        if (adoptingPopupTabId === ev.tabId) {
+          adoptingPopupTabId = '';
+        }
+      }
+    }
+
+    function markPopupHandled(id) {
+      if (!id || handledPopupIds.has(id)) return false;
+      handledPopupIds.add(id);
+      while (handledPopupIds.size > MAX_HANDLED_POPUPS) {
+        const first = handledPopupIds.values().next().value;
+        if (first === undefined) break;
+        handledPopupIds.delete(first);
+      }
+      return true;
+    }
+
+    function buildPopupShellUrl(ev) {
+      const popupId = (ev && typeof ev.tabId === 'string') ? ev.tabId.trim() : '';
+      const target = ((ev && ev.url) || '').trim();
+      const encodedId = encodeURIComponent(popupId);
+      if (target.indexOf('#') !== -1) {
+        return '/@' + target + '&__t=' + encodedId;
+      }
+      return '/@' + target + '#__t=' + encodedId;
+    }
+
+    function buildFreshPopupShellUrl(rawUrl) {
+      const target = (rawUrl || '').trim();
+      if (target.indexOf('#') !== -1) {
+        return '/@' + target + '&__t=' + FRESH_TAB_HANDOFF_SENTINEL;
+      }
+      return '/@' + target + '#__t=' + FRESH_TAB_HANDOFF_SENTINEL;
+    }
+
+    function yieldStreamForPopupTab() {
+      captureStreamPoster();
+      maskStreamForSwitch();
+      postStreamAudioControl('suspend');
+      clearTimeout(hideStreamTimer);
+      hideStreamTimer = null;
+      frame.src = 'about:blank';
+      streamMounted = false;
+      streamKilled = false;
+    }
+
+    function openPopupHostTab(absUrl) {
+      if (streamMounted && frame && frame.contentWindow && typeof frame.contentWindow.open === 'function') {
+        try {
+          const w = frame.contentWindow.open(absUrl, '_blank');
+          if (w && !w.closed) return w;
+        } catch {}
+      }
+      try {
+        const w2 = window.open(absUrl, '_blank');
+        if (w2 && !w2.closed) return w2;
+      } catch {}
+      return null;
+    }
+
+    const recentFreshPopupMap = new Map();
+    const FRESH_POPUP_DEDUP_MS = 400;
+
+    function markFreshPopupHandled(rawUrl) {
+      if (!rawUrl) return false;
+      const now = Date.now();
+      for (const [k, ts] of recentFreshPopupMap.entries()) {
+        if (now - ts >= FRESH_POPUP_DEDUP_MS) {
+          recentFreshPopupMap.delete(k);
+        }
+      }
+      const prevTs = recentFreshPopupMap.get(rawUrl);
+      if (typeof prevTs === 'number' && now - prevTs < FRESH_POPUP_DEDUP_MS) {
+        return false;
+      }
+      recentFreshPopupMap.set(rawUrl, now);
+      return true;
+    }
+
+    function handleIncomingPopup(ev) {
+      if (document.visibilityState !== 'visible') return;
+      const popupId = (ev && typeof ev.tabId === 'string') ? ev.tabId.trim() : '';
+      const rawUrl = (ev && typeof ev.url === 'string') ? ev.url.trim() : '';
+      if ((ev && ev.openMode === 'fresh') || (!popupId && rawUrl)) {
+        if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
+        if (!markFreshPopupHandled(rawUrl)) return;
+        const absFreshUrl = window.location.origin + buildFreshPopupShellUrl(rawUrl);
+        const win = openPopupHostTab(absFreshUrl);
+        if (win) {
+          try { win.focus(); } catch {}
+          yieldStreamForPopupTab();
+          return;
+        }
+        navigateCurrent(rawUrl);
+        return;
+      }
+      if (!popupId || popupId === tabId) return;
+      if (!markPopupHandled(popupId)) return;
+
+      const shellUrl = buildPopupShellUrl(ev);
+      const absShellUrl = window.location.origin + shellUrl;
+      const win = openPopupHostTab(absShellUrl);
+      if (win) {
+        try { win.focus(); } catch {}
+        yieldStreamForPopupTab();
+        return;
+      }
+      // Popup blocked by browser: silently adopt in-place with zero banner interruption.
+      adoptPopupInPlace(ev);
+    }
+
+    window.addEventListener('popstate', (e) => {
+      if (parentTabStack.length === 0) return;
+      if (e && e.state && e.state.angeTabId === tabId) return;
+      const prev = popParentTabStack();
+      if (!prev || !prev.tabId) return;
+      const childToClose = tabId;
+      tabId = prev.tabId;
+      currentFaviconVer = '';
+      try { sessionStorage.setItem(SESSION_KEY, tabId); } catch {}
+      connectEvents(prev.tabId);
+      syncBrowserBar(prev.url, prev.title, prev.faviconVer);
+      shellPost('/shell/api/tabs/' + encodeURIComponent(prev.tabId) + '/switch-back', {
+        closeTabId: childToClose,
+      })
+        .then((res) => {
+          if (res && tabId === prev.tabId) {
+            ingestChromeMetrics(res);
+            if (res.url) syncBrowserBar(res.url, res.title, res.faviconVer);
+          }
+        })
+        .catch(() => {});
+    });
+
+    function connectEvents(id) {
+      const prevSource = eventSource;
+      const es = new EventSource('/shell/api/tabs/' + encodeURIComponent(id) + '/events');
+      eventSource = es;
+      if (prevSource) {
+        try { prevSource.close(); } catch {}
+      }
+      es.addEventListener('meta', (e) => {
+        if (id !== tabId) return;
+        try {
+          const ev = JSON.parse(e.data);
+          syncBrowserBar(ev.url, ev.title, ev.faviconVer);
+        } catch {}
+      });
+      es.addEventListener('state', (e) => {
+        if (id !== tabId) return;
+        try {
+          const ev = JSON.parse(e.data);
+          ingestChromeMetrics(ev);
+        } catch {}
+      });
+      es.addEventListener('popup', (e) => {
+        if (id !== tabId) return;
+        try {
+          const ev = JSON.parse(e.data);
+          handleIncomingPopup(ev);
+        } catch {}
+      });
+      es.addEventListener('closed', () => {
+        if (id !== tabId) return;
+        // If an adopted popup (e.g. OAuth login popup) auto-closed, seamlessly pop back to parent tab.
+        if (parentTabStack.length > 0) {
+          const prev = popParentTabStack();
+          if (prev && prev.tabId) {
+            tabId = prev.tabId;
+            currentFaviconVer = '';
+            try { sessionStorage.setItem(SESSION_KEY, tabId); } catch {}
+            connectEvents(prev.tabId);
+            syncBrowserBar(prev.url, prev.title, prev.faviconVer);
+            shellPost('/shell/api/tabs/' + encodeURIComponent(prev.tabId) + '/activate', {})
+              .then((res) => {
+                if (res && tabId === prev.tabId) {
+                  ingestChromeMetrics(res);
+                  if (res.url) syncBrowserBar(res.url, res.title, res.faviconVer);
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+        }
+        clearParentTabStack();
+        try { sessionStorage.removeItem(SESSION_KEY); } catch {}
+        window.close();
+        clearSwitchPoster();
+        launcherOverlay.classList.add('visible');
+      });
+    }
+
+    async function navigateCurrent(rawInput) {
+      const target = normalizeUserInputUrl(rawInput);
+      if (!target) return;
+      try {
+        if (!tabId) {
+          const res = await shellPost('/shell/api/tabs/open', { url: target, lang: navigator.language || '' });
+          tabId = res.tabId;
+          ingestChromeMetrics(res);
+          try { sessionStorage.setItem(SESSION_KEY, tabId); } catch {}
+          connectEvents(tabId);
+        } else {
+          await shellPost('/shell/api/tabs/' + encodeURIComponent(tabId) + '/navigate', { url: target, lang: navigator.language || '' });
+        }
+        launcherOverlay.classList.remove('visible');
+        syncBrowserBar(target, '');
+        mountStream();
+        revealStreamIfCurrent(activateSeq);
+      } catch (err) {
+        showToast(shellCopy.navFail + (err.message || err), true);
+      }
+    }
+
+    launcherForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      navigateCurrent(launcherInput.value);
+    });
+
+    document.querySelectorAll('[data-nav]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        navigateCurrent(btn.getAttribute('data-nav'));
+      });
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'F11' || e.code === 'F11' || e.keyCode === 122) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      // Escape closes the quick launcher overlay when a page is already open
+      if (e.key === 'Escape' && launcherOverlay.classList.contains('visible') && !isBlankUrl(currentUrl)) {
+        launcherOverlay.classList.remove('visible');
+      }
+    }, true);
+
+    let lastReportedProfile = '';
+
+    function detectDeviceProfile() {
+      const ua = String(navigator.userAgent || '');
+      const uaMob = Boolean(navigator.userAgentData && navigator.userAgentData.mobile === true);
+      const plat = String(navigator.platform || '');
+      const tp = Number(navigator.maxTouchPoints || 0);
+      const isAnd = ua.indexOf('Android') !== -1;
+      const isMob = ua.indexOf('Mobile') !== -1;
+      if (uaMob || ua.indexOf('iPhone') !== -1 || ua.indexOf('iPod') !== -1 || (isAnd && isMob)) {
+        return 'mobile';
+      }
+      if (ua.indexOf('iPad') !== -1 || (plat === 'MacIntel' && tp > 1) || (isAnd && !isMob)) {
+        return 'tablet';
+      }
+      return 'desktop';
+    }
+
+    function installOuterTouchGuards() {
+      const prof = detectDeviceProfile();
+      const isTouch = prof === 'mobile' || prof === 'tablet' || Number(navigator.maxTouchPoints || 0) > 0 || ('ontouchstart' in window);
+      if (!isTouch) return;
+      document.documentElement.classList.add('is-touch-device');
+
+      const isInteractiveOuterTarget = (el) => {
+        if (!el || typeof el.closest !== 'function') return false;
+        return Boolean(el.closest('input, textarea, button, a'));
+      };
+
+      document.addEventListener('gesturestart', (e) => {
+        e.preventDefault();
+      }, { passive: false });
+      document.addEventListener('gesturechange', (e) => {
+        e.preventDefault();
+      }, { passive: false });
+
+      document.addEventListener('touchmove', (e) => {
+        if (e.touches && e.touches.length > 1) {
+          e.preventDefault();
+          return;
+        }
+        if (!e.target || typeof e.target.closest !== 'function' || !e.target.closest('input, textarea')) {
+          e.preventDefault();
+        }
+      }, { passive: false });
+
+      let lastOuterTouchEndAt = 0;
+      document.addEventListener('touchend', (e) => {
+        const now = Date.now();
+        if (now - lastOuterTouchEndAt <= 300 && !isInteractiveOuterTarget(e.target)) {
+          e.preventDefault();
+        }
+        lastOuterTouchEndAt = now;
+      }, { passive: false });
+    }
+
+    async function reportDeviceProfileIfChanged() {
+      const prof = detectDeviceProfile();
+      if (prof === lastReportedProfile) return;
+      lastReportedProfile = prof;
+      let dpr = Number(window.devicePixelRatio || 1);
+      if (!Number.isFinite(dpr) || dpr <= 0) dpr = 1;
+      try {
+        await shellPost('/shell/api/device', {
+          profile: prof,
+          dpr,
+          ua: String(navigator.userAgent || '').slice(0, 300),
+          lang: navigator.language || '',
+        });
+      } catch {
+        lastReportedProfile = '';
+      }
+    }
+
+    installOuterTouchGuards();
+
+    function activateAndRevealForegroundTab() {
+      frame.classList.add('is-switching');
+      const mySeq = ++activateSeq;
+      clearTimeout(hideStreamTimer);
+      hideStreamTimer = null;
+      reportDeviceProfileIfChanged();
+      if (!tabId) {
+        revealStreamIfCurrent(mySeq);
+        return;
+      }
+      const finishForegroundReveal = () => {
+        if (mySeq !== activateSeq || document.visibilityState !== 'visible') return;
+        if (!streamMounted || streamKilled) {
+          frame.src = 'about:blank';
+          streamMounted = false;
+          streamKilled = false;
+          awaitingFreshMount = true;
+          awaitingFrameSeq = mySeq;
+          mountStream();
+          scheduleRevealFallback(mySeq, 1800);
+        } else {
+          awaitingFreshMount = false;
+          awaitingFrameSeq = mySeq;
+          postStreamAudioControl('resume');
+          postStreamFrameSync(mySeq);
+          scheduleRevealFallback(mySeq, 280);
+        }
+      };
+      shellPost('/shell/api/tabs/' + encodeURIComponent(tabId) + '/activate', {})
+        .then((res) => {
+          if (mySeq !== activateSeq || document.visibilityState !== 'visible') return;
+          if (res) {
+            ingestChromeMetrics(res);
+            if (res.url) syncBrowserBar(res.url, res.title, res.faviconVer);
+          }
+          finishForegroundReveal();
+        })
+        .catch(() => {
+          finishForegroundReveal();
+        });
+    }
+
+    // Multi-tab coordination: 0ms audio suspend on backgrounding, seamless resume/activate on foreground
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') {
+        captureStreamPoster();
+        activateSeq++;
+        maskStreamForSwitch();
+        postStreamAudioControl('suspend');
+        if (tabId) scheduleUnmountStream();
+        return;
+      }
+      activateAndRevealForegroundTab();
+    });
+
+    // Side-by-side dual-window recovery when returning focus to a visible window whose stream was KILLed
+    window.addEventListener('focus', () => {
+      if (document.visibilityState === 'visible' && streamKilled && tabId) {
+        activateAndRevealForegroundTab();
+      }
+    });
+
+    // Cross-tab hot reload when admin updates stream quality settings in /admin#/settings
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'ange_chrome_stream_updated' && streamMounted) {
+        frame.src = 'about:blank';
+        streamKilled = false;
+        setTimeout(() => {
+          if (streamMounted && document.visibilityState === 'visible') {
+            streamKilled = false;
+            frame.src = STREAM_SRC;
+          }
+        }, 60);
+      }
+    });
+
+    // Closing this host tab immediately silences local + cloud audio and schedules 1.5s F5-refresh grace cleanup
+    function notifyDetach() {
+      if (!tabId) return;
+      const relatedTabIds = parentTabStack.map((item) => item && item.tabId).filter(Boolean);
+      try {
+        const blob = new Blob([JSON.stringify({ relatedTabIds })], { type: 'application/json' });
+        navigator.sendBeacon('/shell/api/tabs/' + encodeURIComponent(tabId) + '/detach', blob);
+      } catch {}
+      postStreamAudioControl('suspend');
+      if (eventSource) {
+        try { eventSource.close(); } catch {}
+        eventSource = null;
+      }
+      clearTimeout(hideStreamTimer);
+      hideStreamTimer = null;
+      clearSwitchPoster();
+      frame.src = 'about:blank';
+      streamMounted = false;
+      streamKilled = false;
+    }
+    window.addEventListener('pagehide', notifyDetach);
+
+    async function boot() {
+      bootOverlay.classList.remove('is-error');
+      const wantTabId = consumeHandoffTabId();
+      const wantUrl = parseTargetFromLocation();
+      await reportDeviceProfileIfChanged();
+      try {
+        const res = await shellPost('/shell/api/tabs/open', {
+          tabId: wantTabId,
+          url: wantUrl,
+          lang: navigator.language || '',
+        });
+        tabId = res.tabId;
+        if (!bootFromUrlHandoff && wantTabId && tabId === wantTabId) {
+          restoreParentTabStack(tabId);
+        } else {
+          clearParentTabStack();
+        }
+        try {
+          const { cleanHash } = splitLocationHashHandoff(window.location.hash || '');
+          history.replaceState({ angeTabId: tabId }, '', window.location.pathname + window.location.search + cleanHash);
+        } catch {}
+        ingestChromeMetrics(res);
+        try { sessionStorage.setItem(SESSION_KEY, tabId); } catch {}
+        connectEvents(tabId);
+        syncBrowserBar(res.url || wantUrl, res.title || '', res.faviconVer || '');
+        if (isBlankUrl(res.url || wantUrl)) {
+          clearSwitchPoster();
+          launcherOverlay.classList.add('visible');
+          setTimeout(() => launcherInput.focus(), 50);
+          if (document.visibilityState === 'visible') {
+            mountStream();
+          }
+          bootOverlay.classList.add('hidden');
+        } else if (document.visibilityState === 'visible') {
+          const bootSeq = ++activateSeq;
+          awaitingFreshMount = true;
+          awaitingFrameSeq = bootSeq;
+          frame.classList.add('is-switching');
+          mountStream();
+          scheduleRevealFallback(bootSeq, 1800);
+        } else {
+          bootOverlay.classList.add('hidden');
+        }
+      } catch (err) {
+        bootOverlay.classList.add('is-error');
+        bootLabel.textContent = shellCopy.bootFail + (err.message || err);
+        showToast(shellCopy.connFail + (err.message || err), true);
+      }
+    }
+
+    boot();
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>访问受限或会话已过期 · AnGe-Chrome</title>
+  <link rel="icon" type="image/svg+xml" href="/brand/logo.svg" />
+  <style>
+    :root {
+      --ui-radius: 16px;
+      --r-lg: var(--ui-radius);
+      --r-sm: calc(var(--ui-radius) * 0.5625);
+      --r-xs: calc(var(--ui-radius) * 0.375);
+    }
+    :root,
+    :root[data-theme="light"] {
+      --bg: #FAFAFA;
+      --surface: #FFFFFF;
+      --border: #E4E4E7;
+      --ink: #18181B;
+      --ink-secondary: #52525B;
+      --ink-muted: #71717A;
+      --accent: #0F766E;
+      --accent-hover: #115E59;
+      --accent-soft: rgba(15, 118, 110, 0.08);
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0B0C0E;
+        --surface: #141519;
+        --border: rgba(255, 255, 255, 0.09);
+        --ink: #F4F4F5;
+        --ink-secondary: #A1A1AA;
+        --ink-muted: #71717A;
+        --accent: #2DD4BF;
+        --accent-hover: #5EEAD4;
+        --accent-soft: rgba(45, 212, 191, 0.10);
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --bg: #0B0C0E;
+      --surface: #141519;
+      --border: rgba(255, 255, 255, 0.09);
+      --ink: #F4F4F5;
+      --ink-secondary: #A1A1AA;
+      --ink-muted: #71717A;
+      --accent: #2DD4BF;
+      --accent-hover: #5EEAD4;
+      --accent-soft: rgba(45, 212, 191, 0.10);
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-lg);
+      padding: 32px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-secondary);
+      margin-bottom: 18px;
+    }
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: var(--r-sm);
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .brand-icon img {
+      display: block;
+    }
+    .code-badge {
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--ink-muted);
+      border: 1px solid var(--border);
+      border-radius: var(--r-xs);
+      padding: 2px 8px;
+      margin-bottom: 10px;
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin-bottom: 8px;
+    }
+    p {
+      font-size: 14px;
+      color: var(--ink-secondary);
+      line-height: 1.6;
+      margin-bottom: 24px;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      appearance: none;
+      text-decoration: none;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 9px 16px;
+      border-radius: var(--r-sm);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s ease;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) .btn { color: #0B0C0E; font-weight: 600; }
+    }
+    :root[data-theme="dark"] .btn { color: #0B0C0E; font-weight: 600; }
+    .btn:hover { background: var(--accent-hover); }
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--ink);
+    }
+    .btn-ghost:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <span class="brand-icon">
+        <img src="/brand/logo.svg" alt="AnGe-Chrome" width="20" height="20" />
+      </span>
+      <span>AnGe-Chrome</span>
+    </div>
+
+    <div id="codeBadge" class="code-badge">SESSION_REQUIRED</div>
+    <h1 id="errTitle">云浏览器会话未建立或已过期</h1>
+    <p id="errDesc">出于安全源隔离保护，请返回管理后台或来源面板重新点击打开云浏览器。</p>
+
+    <div class="actions">
+      <button id="closeBtn" type="button" class="btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 18 9 12 15 6"></polyline>
+        </svg>
+        <span>返回上一页 / 关闭标签</span>
+      </button>
+      <a href="/admin" class="btn btn-ghost">返回管理后台</a>
+      <a id="loginLink" href="/login" class="btn btn-ghost" style="display:none;">独立密码登录</a>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const map = {
+        ticket_invalid: {
+          badge: "TICKET_INVALID",
+          title: "一次性启动票据无效或已过期",
+          desc: "免密启动票据有效期为 30 秒且仅限单次兑换，请返回管理后台或来源面板重新点击打开。"
+        },
+        session_required: {
+          badge: "SESSION_REQUIRED",
+          title: "云浏览器会话未建立或已过期",
+          desc: "出于安全源隔离保护，请返回管理后台或来源面板重新点击打开云浏览器。"
+        },
+        session_revoked: {
+          badge: "SESSION_REVOKED",
+          title: "当前用户会话已被注销吊销",
+          desc: "来源系统已执行登出或管理员已注销该工作区会话，请返回来源系统重新登录打开。"
+        },
+        capacity_reached: {
+          badge: "CAPACITY_REACHED",
+          title: "并发云浏览器席位已满",
+          desc: "当前活跃云浏览器容器已达上限，请稍后重试或在管理控制台调高最大并发浏览器数。"
+        },
+        invalid_url: {
+          badge: "INVALID_TARGET_URL",
+          title: "目标网址未通过安全策略校验",
+          desc: "仅允许打开合法的 HTTP / HTTPS 网址，禁止访问浏览器内部协议或受保护的云元数据网段。"
+        },
+        rate_limited: {
+          badge: "RATE_LIMITED",
+          title: "当前 IP 认证失败次数过多",
+          desc: "已触发滑动窗口防爆破锁定，请等待 10 分钟后再试。"
+        },
+        logged_out: {
+          badge: "LOGGED_OUT",
+          title: "已安全退出云浏览器会话",
+          desc: "当前浏览器会话凭证已清除，下次可从管理后台或来源面板重新一键打开。"
+        }
+      };
+
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get("code") || "session_required";
+      const item = map[code] || map.session_required;
+
+      document.getElementById("codeBadge").textContent = item.badge;
+      document.getElementById("errTitle").textContent = item.title;
+      document.getElementById("errDesc").textContent = item.desc;
+
+      fetch("/login", { method: "HEAD" }).then(function (r) {
+        if (r.status === 200) {
+          document.getElementById("loginLink").style.display = "inline-flex";
+        }
+      }).catch(function () {});
+
+      document.getElementById("closeBtn").addEventListener("click", function () {
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          window.close();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

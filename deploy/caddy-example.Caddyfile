@@ -1,0 +1,24 @@
+# AnGe-Chrome 独立子域 Caddy 反代配置模板
+# Caddy 默认自动申请/续签 HTTPS 证书，并原生支持 WebSocket 升级与 text/event-stream 无缓冲流式刷新。
+
+chrome.your-domain.tld {
+	encode zstd gzip
+
+	request_body {
+		max_size 512MB
+	}
+
+	# SSE 唤醒进度流显式立即刷新
+	@sse path /waking/events
+	reverse_proxy @sse 127.0.0.1:8088 {
+		flush_interval -1
+	}
+
+	# 主入口、API 与 Selkies WebSocket 画面流
+	reverse_proxy 127.0.0.1:8088 {
+		transport http {
+			read_timeout 1h
+			write_timeout 1h
+		}
+	}
+}

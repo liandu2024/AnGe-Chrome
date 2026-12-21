@@ -1,0 +1,22 @@
+# 编译产物
+/ange-chrome
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# 部署环境与持久化数据
+.env
+deploy/.env
+deploy/data/
+deploy/fonts/
+data/
+
+# 日志与临时文件
+*.log
+.DS_Store
+
+# 本地设计与任务临时目录
+.stitch/
+.gemini-task/

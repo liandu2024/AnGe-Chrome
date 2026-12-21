@@ -1,0 +1,211 @@
+services:
+  # 1. 最小权限 Docker Socket Proxy（纯 Go 零依赖、network_mode: none + 私有 tmpfs Unix Socket 隔离）
+  #    仅放行网关自检、受控用户浏览器容器 ange-chrome-u-*（及兼容旧单容器）的生命周期接口，
+  #    以及云端 Chrome 镜像查询/拉取/按 sha256(force=false) 清理未引用旧镜像的极窄接口；
+  #    严禁放行 exec、volumes、networks 或 force=true 镜像删除等其他接口。
+  socket-proxy:
+    image: ghcr.io/wollomatic/socket-proxy:1
+    container_name: ange-chrome-socket-proxy
+    restart: unless-stopped
+    network_mode: "none"
+    read_only: true
+    # 65534 为 nobody UID；GID 需匹配宿主机 /var/run/docker.sock 所属 docker 组 GID（Linux 可用 stat -c '%g' /var/run/docker.sock 查询）
+    user: "65534:${DOCKER_GID:-999}"
+    mem_limit: 32m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - socket-proxy-run:/var/run/docker-proxy
+    command:
+      - "-loglevel=info"
+      - "-proxysocketendpoint=/var/run/docker-proxy/docker.sock"
+      - "-proxysocketendpointfilemode=0660"
+      - "-allowGET=(/v[0-9.]+)?/(_ping|containers/json(\\?[^/]+)?|containers/(ange-chrome-gateway|ange-chrome-browser|ange-chrome-u-[a-z0-9-]+)/json|images/json(\\?[^/]+)?|images/[A-Za-z0-9._:@%/-]+/json)"
+      - "-allowPOST=(/v[0-9.]+)?/(containers/(create(\\?name=ange-chrome-u-[a-z0-9-]+)?|(ange-chrome-browser|ange-chrome-u-[a-z0-9-]+)/(start|stop(\\?t=[0-9]+)?))|images/create(\\?[^/]+)?)"
+      - "-allowDELETE=(/v[0-9.]+)?/(containers/ange-chrome-u-[a-z0-9-]+(\\?force=(1|true))?|images/sha256:[a-f0-9]{64}(\\?force=(0|false))?)"
+      - "-watchdoginterval=3600"
+      - "-stoponwatchdog"
+
+  # 2. AnGe-Chrome 极薄纯 Go 网关（内建 /admin 管理控制台与多应用/多用户按需动态容器池，常驻 < 25MB）
+  gateway:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ${GATEWAY_IMAGE:-ghcr.io/liandu2024/ange-chrome:latest}
+    container_name: ange-chrome-gateway
+    hostname: ange-chrome
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    mem_limit: 96m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - ange-chrome-net
+    ports:
+      # HTTP 端口供外部 Nginx / Caddy / Cloudflare Tunnel 反代终结 HTTPS，或同机/内网服务端调用开放 API
+      - "${GATEWAY_BIND:-127.0.0.1:8088}:8080"
+      # 内置自签 HTTPS 端口供局域网/IP 直连（满足 Selkies WebCodecs/剪贴板/音频的 HTTPS 安全上下文要求，含 /admin）
+      - "${GATEWAY_TLS_BIND:-0.0.0.0:8443}:8443"
+    volumes:
+      # Linux connect(2) 连接 Unix Domain Socket 需写权限，不可加 :ro（tmpfs 自身已限制 64KB + noexec/nosuid/nodev）
+      - socket-proxy-run:/var/run/docker-proxy
+      # 网关专属持久化卷（存放 0600 权限的 seal.key 与 state.json，宿主机需 chown 65534:65534 ./data/gateway && chmod 700 ./data/gateway）
+      - ./data/gateway:/data
+      # Chrome 官方托管策略共享卷（gateway 原子写入 0644 JSON，各用户 browser 容器只读挂载并由 Chrome inotify 实时热加载）
+      - ./data/chrome-policy:/chrome-policy
+      # 共享字体目录（builtin 开源内置字体 + custom 后台上传自备版权字体，各用户 browser 容器只读挂载到 /usr/local/share/fonts/ange）
+      - ./data/fonts:/fonts
+      # 只读挂载 init 脚本目录，供网关自动推导宿主机 <deployDir>/init 绝对路径（无需手工填写宿主机路径）
+      - ./init:/init-scripts:ro
+      # 只读挂载各用户工作区及单容器配置目录，供网关 /shell/api/cursor-map 读取容器自动生成的 .ange-cursor-map.json
+      - ./data/users:/host-data/users:ro
+      - ./data/browser-config:/host-data/browser-config:ro
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - ANGE_CHROME_LISTEN=:8080
+      - ANGE_CHROME_TLS_LISTEN=${ANGE_CHROME_TLS_LISTEN:-:8443}
+      - ANGE_CHROME_TLS_HOSTS=${ANGE_CHROME_TLS_HOSTS:-}
+      - ANGE_CHROME_PUBLIC_URL=${ANGE_CHROME_PUBLIC_URL:-}
+      - ANGE_CHROME_DATA_DIR=/data
+      - ANGE_CHROME_FONTS_DIR=${ANGE_CHROME_FONTS_DIR:-/fonts}
+      - ANGE_CHROME_POLICY_DIR=${ANGE_CHROME_POLICY_DIR:-/chrome-policy}
+      - ANGE_CHROME_INIT_DIR=/init-scripts
+      - ANGE_CHROME_STATELESS=${ANGE_CHROME_STATELESS:-false}
+      - ANGE_CHROME_DRIVER=${ANGE_CHROME_DRIVER:-selkies}
+      - ANGE_CHROME_DOCKER_ADDR=unix:///var/run/docker-proxy/docker.sock
+      - ANGE_CHROME_DOCKER_API_VERSION=${ANGE_CHROME_DOCKER_API_VERSION:-v1.45}
+      - ANGE_CHROME_GATEWAY_CONTAINER=ange-chrome-gateway
+      - ANGE_CHROME_POOL_ENABLED=${ANGE_CHROME_POOL_ENABLED:-true}
+      - ANGE_CHROME_POOL_NETWORK=${ANGE_CHROME_POOL_NETWORK:-ange-chrome-net}
+      - ANGE_CHROME_MAX_ACTIVE_BROWSERS=${ANGE_CHROME_MAX_ACTIVE_BROWSERS:-2}
+      - ANGE_CHROME_DEFAULT_UI_MODE=${ANGE_CHROME_DEFAULT_UI_MODE:-standard}
+      - ANGE_CHROME_HOST_DATA_DIR=${ANGE_CHROME_HOST_DATA_DIR:-}
+      - ANGE_CHROME_HOST_FONTS_DIR=${ANGE_CHROME_HOST_FONTS_DIR:-}
+      - ANGE_CHROME_HOST_INIT_DIR=${ANGE_CHROME_HOST_INIT_DIR:-}
+      - ANGE_CHROME_HOST_POLICY_DIR=${ANGE_CHROME_HOST_POLICY_DIR:-}
+      - ANGE_CHROME_TARGET_CONTAINER=ange-chrome-browser
+      - ANGE_CHROME_UPSTREAM_ADDR=${ANGE_CHROME_UPSTREAM_ADDR:-127.0.0.1:3000}
+      - ANGE_CHROME_UPSTREAM_USER=${ANGE_CHROME_UPSTREAM_USER:-ange}
+      - ANGE_CHROME_UPSTREAM_PASS=${UPSTREAM_BASIC_PASS}
+      - ANGE_CHROME_CDP_ADDR=127.0.0.1:9222
+      - ANGE_CHROME_CDP_PROXY_PORT=${ANGE_CHROME_CDP_PROXY_PORT:-9223}
+      - ANGE_CHROME_IDLE_TIMEOUT=${ANGE_CHROME_IDLE_TIMEOUT:-15m}
+      - ANGE_CHROME_DISCONNECT_GRACE=${ANGE_CHROME_DISCONNECT_GRACE:-120s}
+      - ANGE_CHROME_STOP_TIMEOUT=${ANGE_CHROME_STOP_TIMEOUT:-20s}
+      - ANGE_CHROME_WAKING_TIMEOUT=${ANGE_CHROME_WAKING_TIMEOUT:-45s}
+      - ANGE_CHROME_SESSION_TTL=${ANGE_CHROME_SESSION_TTL:-12h}
+      - ANGE_CHROME_KEEPALIVE_MAX_MIN=${ANGE_CHROME_KEEPALIVE_MAX_MIN:-360}
+      - ANGE_CHROME_ALLOW_PRIVATE_URLS=${ANGE_CHROME_ALLOW_PRIVATE_URLS:-true}
+      - ANGE_CHROME_ALLOWED_PROBE_PROXIES=${ANGE_CHROME_ALLOWED_PROBE_PROXIES:-}
+      - ANGE_CHROME_PROBE_MAX_CONCURRENCY=${ANGE_CHROME_PROBE_MAX_CONCURRENCY:-2}
+      - ANGE_CHROME_TRUST_PROXY=${ANGE_CHROME_TRUST_PROXY:-true}
+      - ANGE_CHROME_INSECURE_COOKIE=${ANGE_CHROME_INSECURE_COOKIE:-false}
+      - ANGE_CHROME_API_SECRET=${ANGE_CHROME_API_SECRET:-}
+      - ANGE_CHROME_SESSION_SECRET=${ANGE_CHROME_SESSION_SECRET:-}
+      - ANGE_CHROME_STANDALONE_PASSWORD_HASH=${ANGE_CHROME_STANDALONE_PASSWORD_HASH:-}
+      # 动态容器池浏览器模板参数透传
+      - BROWSER_IMAGE=${BROWSER_IMAGE:-lscr.io/linuxserver/chrome:latest}
+      - BROWSER_SHM_SIZE=${BROWSER_SHM_SIZE:-1gb}
+      - BROWSER_MEM_LIMIT=${BROWSER_MEM_LIMIT:-2g}
+      - BROWSER_CPUS=${BROWSER_CPUS:-2.0}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - BROWSER_LANG=${BROWSER_LANG:-zh_CN:zh}
+      - BROWSER_UI_FONT_SIZE=${BROWSER_UI_FONT_SIZE:-9}
+      - EXTRA_CHROME_FLAGS=${EXTRA_CHROME_FLAGS:-}
+      - BROWSER_DOCKER_MODS=${BROWSER_DOCKER_MODS:-}
+      - BROWSER_INSTALL_PACKAGES=${BROWSER_INSTALL_PACKAGES:-}
+      - SELKIES_FRAMERATE=${SELKIES_FRAMERATE:-30,8-60}
+      - SELKIES_USE_CSS_SCALING=${SELKIES_USE_CSS_SCALING:-false}
+      - SELKIES_VIDEO_FULLCOLOR=${SELKIES_VIDEO_FULLCOLOR:-false}
+      - SELKIES_VIDEO_CRF=${SELKIES_VIDEO_CRF:-22,5-50}
+      - SELKIES_VIDEO_PAINTOVER_CRF=${SELKIES_VIDEO_PAINTOVER_CRF:-14,5-50}
+      - SELKIES_USE_PAINT_OVER_QUALITY=${SELKIES_USE_PAINT_OVER_QUALITY:-true}
+      - SELKIES_VIDEO_BITRATE=${SELKIES_VIDEO_BITRATE:-15000,100-1000000}
+      - SELKIES_AUDIO_ON_START=${SELKIES_AUDIO_ON_START:-true}
+      - SELKIES_AUDIO_FRAME_DURATION_MS=${SELKIES_AUDIO_FRAME_DURATION_MS:-10}
+      - SELKIES_AUDIO_REDUNDANCY=${SELKIES_AUDIO_REDUNDANCY:-false}
+      - SELKIES_JPEG_QUALITY=${SELKIES_JPEG_QUALITY:-90,1-100}
+      - SELKIES_PAINT_OVER_JPEG_QUALITY=${SELKIES_PAINT_OVER_JPEG_QUALITY:-98,1-100}
+      - SELKIES_CPU_ENCODE_THREADING=${SELKIES_CPU_ENCODE_THREADING:-true}
+      - SELKIES_UI_TITLE=${SELKIES_UI_TITLE:-AnGe-Chrome}
+    depends_on:
+      - socket-proxy
+
+  # 3. 旧单容器兼容模式（默认不随 docker compose up -d 拉起；仅当显式设置 ANGE_CHROME_POOL_ENABLED=false
+  #    并指定 --profile legacy-single 时启用）
+  browser:
+    profiles: ["legacy-single"]
+    image: ${BROWSER_IMAGE:-lscr.io/linuxserver/chrome:latest}
+    container_name: ange-chrome-browser
+    restart: "no"
+    network_mode: "service:gateway"
+    shm_size: "${BROWSER_SHM_SIZE:-1gb}"
+    mem_limit: "${BROWSER_MEM_LIMIT:-2g}"
+    cpus: ${BROWSER_CPUS:-2.0}
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Asia/Shanghai}
+      - CUSTOM_USER=${ANGE_CHROME_UPSTREAM_USER:-ange}
+      - PASSWORD=${UPSTREAM_BASIC_PASS}
+      - CHROME_CLI=--user-data-dir=/config/chrome-profile --remote-debugging-port=9222 --lang=zh-CN --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required ${EXTRA_CHROME_FLAGS:-}
+      - BROWSER_KIOSK=${BROWSER_KIOSK:-true}
+      - ANGE_FONT_FALLBACK=${ANGE_FONT_FALLBACK:-HarmonyOS Sans SC}
+      - BROWSER_LANG=${BROWSER_LANG:-zh_CN:zh}
+      - BROWSER_UI_FONT_SIZE=${BROWSER_UI_FONT_SIZE:-9}
+      - DOCKER_MODS=${BROWSER_DOCKER_MODS:-}
+      - INSTALL_PACKAGES=${BROWSER_INSTALL_PACKAGES:-}
+      - DISABLE_SUDO=true
+      - DISABLE_TERMINALS=true
+      - DISABLE_OPEN_TOOLS=true
+      - HARDEN_KEYBINDS=true
+      - NO_DECOR=true
+      - SELKIES_ENABLE_SHARING=false
+      - SELKIES_ENABLE_COLLAB=false
+      - SELKIES_FRAMERATE=${SELKIES_FRAMERATE:-30,8-60}
+      - SELKIES_USE_CSS_SCALING=${SELKIES_USE_CSS_SCALING:-false}
+      - SELKIES_VIDEO_FULLCOLOR=${SELKIES_VIDEO_FULLCOLOR:-false}
+      - SELKIES_VIDEO_CRF=${SELKIES_VIDEO_CRF:-22,5-50}
+      - SELKIES_VIDEO_PAINTOVER_CRF=${SELKIES_VIDEO_PAINTOVER_CRF:-14,5-50}
+      - SELKIES_USE_PAINT_OVER_QUALITY=${SELKIES_USE_PAINT_OVER_QUALITY:-true}
+      - SELKIES_VIDEO_BITRATE=${SELKIES_VIDEO_BITRATE:-15000,100-1000000}
+      - SELKIES_AUDIO_ON_START=${SELKIES_AUDIO_ON_START:-true}
+      - SELKIES_AUDIO_FRAME_DURATION_MS=${SELKIES_AUDIO_FRAME_DURATION_MS:-10}
+      - SELKIES_AUDIO_REDUNDANCY=${SELKIES_AUDIO_REDUNDANCY:-false}
+      - SELKIES_JPEG_QUALITY=${SELKIES_JPEG_QUALITY:-90,1-100}
+      - SELKIES_PAINT_OVER_JPEG_QUALITY=${SELKIES_PAINT_OVER_JPEG_QUALITY:-98,1-100}
+      - SELKIES_CPU_ENCODE_THREADING=${SELKIES_CPU_ENCODE_THREADING:-true}
+      - SELKIES_UI_TITLE=${SELKIES_UI_TITLE:-AnGe-Chrome}
+    volumes:
+      - ./data/browser-config:/config
+      - ./data/fonts:/usr/local/share/fonts/ange:ro
+      - ./data/chrome-policy:/etc/opt/chrome/policies/managed:ro
+      - ./data/chrome-policy:/etc/chromium/policies/managed:ro
+      - ./init/10-clean-chrome-locks.sh:/custom-cont-init.d/10-clean-chrome-locks.sh:ro
+      - ./init/20-chrome-keepalive.sh:/custom-cont-init.d/20-chrome-keepalive.sh:ro
+    depends_on:
+      - gateway
+
+networks:
+  # 自定义桥接网络供 gateway 与各动态用户容器 ange-chrome-u-* 按容器名互通；
+  # 严禁设置 internal: true（云浏览器需访问公网与局域网目标站点），且浏览器容器不配置宿主机 ports 映射。
+  ange-chrome-net:
+    name: ${ANGE_CHROME_POOL_NETWORK:-ange-chrome-net}
+    driver: bridge
+
+volumes:
+  socket-proxy-run:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=64k,uid=65534,gid=65534,mode=0750,noexec,nosuid,nodev

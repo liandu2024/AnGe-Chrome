@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Vet, Race Tests & Multi-Arch Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify zero third-party module dependencies
+        run: |
+          if grep -Eq '^[[:space:]]*require\b' go.mod; then
+            echo "Error: go.mod must remain 100% pure Go stdlib with zero third-party dependencies" >&2
+            exit 1
+          fi
+
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n \
+            scripts/install.sh \
+            scripts/upgrade.sh \
+            deploy/scripts/download-fonts.sh \
+            deploy/init/10-clean-chrome-locks.sh \
+            deploy/init/20-chrome-keepalive.sh
+
+      - name: Validate Admin Console ESM syntax
+        run: |
+          for f in internal/web/admin/*.js internal/web/admin/views/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & integration tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Cross-compile static binary (linux/amd64)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" -o /tmp/ange-chrome-linux-amd64 ./cmd/ange-chrome
+
+      - name: Cross-compile static binary (linux/arm64)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -trimpath -ldflags="-s -w" -o /tmp/ange-chrome-linux-arm64 ./cmd/ange-chrome

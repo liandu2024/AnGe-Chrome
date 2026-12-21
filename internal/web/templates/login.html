@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>独立访问登录 · AnGe-Chrome</title>
+  <link rel="icon" type="image/svg+xml" href="/brand/logo.svg" />
+  <style>
+    :root {
+      --ui-radius: 16px;
+      --r-lg: var(--ui-radius);
+      --r-sm: calc(var(--ui-radius) * 0.5625);
+      --r-xs: calc(var(--ui-radius) * 0.375);
+    }
+    :root,
+    :root[data-theme="light"] {
+      --bg: #FAFAFA;
+      --surface: #FFFFFF;
+      --border: #E4E4E7;
+      --ink: #18181B;
+      --ink-secondary: #52525B;
+      --ink-muted: #71717A;
+      --accent: #0F766E;
+      --accent-hover: #115E59;
+      --accent-soft: rgba(15, 118, 110, 0.08);
+      --danger: #DC2626;
+      --toast-bg: #18181B;
+      --toast-fg: #FAFAFA;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0B0C0E;
+        --surface: #141519;
+        --border: rgba(255, 255, 255, 0.09);
+        --ink: #F4F4F5;
+        --ink-secondary: #A1A1AA;
+        --ink-muted: #71717A;
+        --accent: #2DD4BF;
+        --accent-hover: #5EEAD4;
+        --accent-soft: rgba(45, 212, 191, 0.10);
+        --danger: #F87171;
+        --toast-bg: #27272A;
+        --toast-fg: #F4F4F5;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --bg: #0B0C0E;
+      --surface: #141519;
+      --border: rgba(255, 255, 255, 0.09);
+      --ink: #F4F4F5;
+      --ink-secondary: #A1A1AA;
+      --ink-muted: #71717A;
+      --accent: #2DD4BF;
+      --accent-hover: #5EEAD4;
+      --accent-soft: rgba(45, 212, 191, 0.10);
+      --danger: #F87171;
+      --toast-bg: #27272A;
+      --toast-fg: #F4F4F5;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .toast-bar {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-16px);
+      background: var(--toast-bg);
+      color: var(--toast-fg);
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      padding: 10px 16px;
+      font-size: 14px;
+      line-height: 1.45;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 1000;
+      max-width: calc(100vw - 32px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+    }
+    .toast-bar.visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+      pointer-events: auto;
+    }
+    .toast-bar.error svg { color: var(--danger); }
+    .toast-bar.ok svg { color: var(--accent); }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-lg);
+      padding: 32px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-secondary);
+      margin-bottom: 18px;
+    }
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: var(--r-sm);
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .brand-icon img {
+      display: block;
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .subtitle {
+      font-size: 14px;
+      color: var(--ink-secondary);
+      margin-bottom: 24px;
+      line-height: 1.5;
+    }
+    .field {
+      margin-bottom: 18px;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      margin-bottom: 7px;
+    }
+    .input-group {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    input {
+      width: 100%;
+      height: 42px;
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      padding: 0 78px 0 13px;
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input.url-input {
+      padding-right: 13px;
+    }
+    input:focus {
+      border-color: var(--accent);
+    }
+    .input-tools {
+      position: absolute;
+      right: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .icon-btn {
+      width: 30px;
+      height: 30px;
+      border: none;
+      background: transparent;
+      color: var(--ink-muted);
+      border-radius: var(--r-xs);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+    .icon-btn:hover {
+      color: var(--ink);
+      background: var(--accent-soft);
+    }
+    .submit-btn {
+      width: 100%;
+      height: 42px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #FFFFFF;
+      font-size: 14px;
+      font-weight: 500;
+      border-radius: var(--r-sm);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) .submit-btn { color: #0B0C0E; font-weight: 600; }
+    }
+    :root[data-theme="dark"] .submit-btn { color: #0B0C0E; font-weight: 600; }
+    .submit-btn:hover { background: var(--accent-hover); }
+    .submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div id="toast" class="toast-bar" role="status" aria-live="polite">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9"></circle>
+      <line x1="12" y1="8" x2="12" y2="12"></line>
+      <line x1="12" y1="16" x2="12.01" y2="16"></line>
+    </svg>
+    <span id="toastText"></span>
+  </div>
+
+  <main class="card">
+    <div class="brand">
+      <span class="brand-icon">
+        <img src="/brand/logo.svg" alt="AnGe-Chrome" width="20" height="20" />
+      </span>
+      <span>AnGe-Chrome Standalone</span>
+    </div>
+
+    <h1>进入独立云端浏览器</h1>
+    <p class="subtitle">验证访问口令后将自动唤醒容器并建立加密会话。</p>
+
+    <form id="loginForm" autocomplete="off">
+      <div class="field">
+        <label for="passwordInput">独立访问口令</label>
+        <div class="input-group">
+          <input id="passwordInput" name="password" type="password" placeholder="请输入独立访问口令" required />
+          <div class="input-tools">
+            <button id="togglePwdBtn" type="button" class="icon-btn" title="显示或隐藏明文" aria-label="显示或隐藏明文">
+              <svg id="eyeOpenIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              <svg id="eyeOffIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+                <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+                <line x1="1" y1="1" x2="23" y2="23"></line>
+              </svg>
+            </button>
+            <button id="copyPwdBtn" type="button" class="icon-btn" title="复制口令" aria-label="复制口令">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="targetUrlInput">直达网址（可选）</label>
+        <input id="targetUrlInput" class="url-input" name="targetUrl" type="url" placeholder="https://..." />
+      </div>
+
+      <button id="submitBtn" type="submit" class="submit-btn">
+        <span>唤醒并进入云浏览器</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+          <polyline points="12 5 19 12 12 19"></polyline>
+        </svg>
+      </button>
+    </form>
+  </main>
+
+  <script>
+    (function () {
+      const toast = document.getElementById("toast");
+      const toastText = document.getElementById("toastText");
+      const pwdInput = document.getElementById("passwordInput");
+      const urlInput = document.getElementById("targetUrlInput");
+      const toggleBtn = document.getElementById("togglePwdBtn");
+      const copyBtn = document.getElementById("copyPwdBtn");
+      const eyeOpen = document.getElementById("eyeOpenIcon");
+      const eyeOff = document.getElementById("eyeOffIcon");
+      const submitBtn = document.getElementById("submitBtn");
+      const form = document.getElementById("loginForm");
+
+      let toastTimer = null;
+      function showToast(msg, isError) {
+        toastText.textContent = msg;
+        toast.classList.toggle("error", !!isError);
+        toast.classList.toggle("ok", !isError);
+        toast.classList.add("visible");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.remove("visible");
+        }, 3600);
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("url")) {
+        urlInput.value = params.get("url");
+      }
+
+      toggleBtn.addEventListener("click", function () {
+        const showPlain = pwdInput.type === "password";
+        pwdInput.type = showPlain ? "text" : "password";
+        eyeOpen.style.display = showPlain ? "none" : "block";
+        eyeOff.style.display = showPlain ? "block" : "none";
+      });
+
+      copyBtn.addEventListener("click", function () {
+        const val = pwdInput.value;
+        if (!val) {
+          showToast("请先输入口令后再复制", true);
+          return;
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(val).then(function () {
+            showToast("口令已复制到剪贴板", false);
+          }).catch(function () {
+            fallbackCopy(val);
+          });
+        } else {
+          fallbackCopy(val);
+        }
+      });
+
+      function fallbackCopy(val) {
+        const prevType = pwdInput.type;
+        pwdInput.type = "text";
+        pwdInput.select();
+        let copied = false;
+        try {
+          copied = document.execCommand("copy");
+        } catch (_) {
+          copied = false;
+        }
+        if (copied) {
+          pwdInput.type = prevType;
+          showToast("口令已复制到剪贴板", false);
+        } else {
+          eyeOpen.style.display = "none";
+          eyeOff.style.display = "block";
+          showToast("浏览器限制了剪贴板访问，已切换明文供手动复制", true);
+        }
+      }
+
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        const password = pwdInput.value;
+        const targetUrl = urlInput.value.trim();
+        if (!password) {
+          showToast("请输入访问口令", true);
+          return;
+        }
+        submitBtn.disabled = true;
+        fetch("/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ password: password, targetUrl: targetUrl })
+        })
+          .then(function (r) {
+            return r.json().then(function (body) { return { status: r.status, body: body }; });
+          })
+          .then(function (res) {
+            if (res.status === 200 && res.body && res.body.redirectUrl) {
+              window.location.replace(res.body.redirectUrl);
+              return;
+            }
+            submitBtn.disabled = false;
+            if (res.status === 429) {
+              showToast("失败次数过多，当前 IP 已临时锁定 10 分钟", true);
+            } else if (res.status === 400) {
+              showToast(res.body.message || "直达网址格式不受支持", true);
+            } else {
+              showToast("访问口令不正确", true);
+            }
+          })
+          .catch(function () {
+            submitBtn.disabled = false;
+            showToast("网络请求异常，请检查反代连接", true);
+          });
+      });
+    })();
+  </script>
+</body>
+</html>

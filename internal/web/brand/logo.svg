@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="ag-ring-red" x1="10" y1="8" x2="54" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F43F5E"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="ag-ring-gold" x1="56" y1="22" x2="34" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="ag-ring-emerald" x1="28" y1="58" x2="8" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ag-mark-left" x1="60" y1="60" x2="260" y2="452" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="ag-mark-right" x1="256" y1="60" x2="464" y2="452" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="52%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+  </defs>
+  <path d="M 9.94 14.76 A 28.00 28.00 0 0 1 54.06 14.76 L 47.89 23.55 A 18.00 18.00 0 0 0 19.96 18.62 Z" fill="url(#ag-ring-red)"/>
+  <path d="M 57.96 21.51 A 28.00 28.00 0 0 1 35.90 59.73 L 31.37 49.99 A 18.00 18.00 0 0 0 49.61 28.26 Z" fill="url(#ag-ring-gold)"/>
+  <path d="M 28.10 59.73 A 28.00 28.00 0 0 1 6.04 21.51 L 16.74 22.46 A 18.00 18.00 0 0 0 26.44 49.12 Z" fill="url(#ag-ring-emerald)"/>
+  <g transform="translate(18.69 16.92) scale(0.0520)">
+    <path d="M188.03 80.16C193.35 67.84 205.39 60 218.83 60H254.11C264.75 60 272.03 70.64 268.11 80.44L135.67 430.72C130.77 443.6 118.45 452 104.59 452H70.99C51.39 452 38.37 431.56 46.63 413.64L188.03 80.16Z" fill="url(#ag-mark-left)"/>
+    <path d="M286.59 71.76C290.09 64.62 297.37 60 305.35 60H316.27C329.71 60 341.89 67.84 347.21 80.16L466.07 412.52C473.63 431 460.19 452 440.17 452H217.15C198.59 452 183.55 436.96 183.55 418.4V396C183.55 377.44 198.59 362.4 217.15 362.4H344.27L261.39 156.88C258.59 150.02 258.87 142.18 261.95 135.46L286.59 71.76Z" fill="url(#ag-mark-right)"/>
+  </g>
+</svg>
