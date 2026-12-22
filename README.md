@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.3.0</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.3.1</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.3.0`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.3.1`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
 网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过细粒度权限范围（`Scopes`）的 HTTP JSON API 接入。
 
@@ -152,6 +152,8 @@ sudo chmod 755 ./data/chrome-policy ./data/fonts ./data/fonts/builtin ./data/fon
 # 查询宿主机 docker.sock 所属组 GID 并填入 .env 的 DOCKER_GID，同时替换 UPSTREAM_BASIC_PASS 为随机字符串
 stat -c '%g' /var/run/docker.sock
 
+# 预拉取动态容器池所需的浏览器镜像，无需启动旧版单容器服务
+docker compose --profile legacy-single pull --policy missing browser
 docker compose up -d
 ```
 
@@ -192,7 +194,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | 方法与路径 | 所需权限 Scope | 功能说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.3.0`）、驱动类型、池模式状态与默认工作区状态 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.3.1`）、驱动类型、池模式状态与默认工作区状态 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
 | `POST /api/v1/tickets` | `browser:launch` | 按密钥命名空间与可选 `userId` / `uiMode` / `targetUrl` 签发 30 秒一次性免密桌面票据（`/launch?ticket=...`） |
@@ -217,6 +219,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `ANGE_CHROME_API_SECRET` | 空 | 仅无状态必填 | 可选环境变量主密钥（空或 ≥ 32 字节；推荐留空并在 `/admin` 签发细粒度密钥） |
 | `ANGE_CHROME_SESSION_SECRET` | 空（由 `seal.key` 自动派生） | 仅无状态必填 | 会话签名主密钥（空或 ≥ 32 字节） |
 | `ANGE_CHROME_POOL_ENABLED` | `true` | 否 | 是否启用多应用/多用户按需动态容器池（设为 `false` 并配合 `--profile legacy-single` 可回退旧单容器模式） |
+| `ANGE_CHROME_GATEWAY_CONTAINER` | `ange-chrome-gateway` | 否 | 网关容器名称，供宿主机挂载探测使用。仅在宿主机直接运行网关时显式设为空字符串，使用本地数据目录。 |
 | `ANGE_CHROME_POOL_NETWORK` | `ange-chrome-net` | 否 | 网关与动态用户浏览器容器互通的 Docker 桥接网络名称 |
 | `ANGE_CHROME_MAX_ACTIVE_BROWSERS` | `2` | 否 | 初始最大并发运行浏览器容器数（范围 `1..16`，可在 `/admin` 热更新） |
 | `ANGE_CHROME_DEFAULT_UI_MODE` | `standard` | 否 | 初始默认界面模式：`standard` 或 `immersive`（可在 `/admin` 全局或按 Key 覆盖） |
@@ -243,7 +246,10 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 go vet ./...
 go test -race -count=1 ./...
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ange-chrome ./cmd/ange-chrome
-bash -n scripts/install.sh scripts/upgrade.sh deploy/scripts/download-fonts.sh deploy/init/10-clean-chrome-locks.sh deploy/init/20-chrome-keepalive.sh
+for file in scripts/*.sh deploy/scripts/*.sh deploy/init/*.sh internal/initscripts/*.sh; do
+  bash -n "$file" || exit 1
+done
+bash scripts/test-deploy.sh
 node --check internal/web/admin/*.js internal/web/admin/views/*.js
 ```
 

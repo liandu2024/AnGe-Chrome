@@ -807,7 +807,7 @@ export function navigateTo(route, param = '') {
 
 function renderSetupView(root, preserved = null) {
   stopTimersAndCleanup();
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.3.0';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.3.1';
   root.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -898,7 +898,7 @@ function renderSetupView(root, preserved = null) {
 
 function renderLoginView(root, preservedPwd = '') {
   stopTimersAndCleanup();
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.3.0';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.3.1';
   root.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -998,7 +998,7 @@ function syncShellChromeLabels() {
 }
 
 function renderConsoleShell(root) {
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.3.0';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.3.1';
   const initPoolStatus = t('side.poolStatus', {
     active: 0,
     max: (state.bootstrap && state.bootstrap.maxActiveBrowsers) || 2,

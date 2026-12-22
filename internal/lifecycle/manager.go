@@ -98,8 +98,9 @@ type Manager struct {
 	cdp    cdp.Navigator
 	opts   Options
 
-	activeWS atomic.Int64
-	wakeSeq  atomic.Int64
+	activeWS    atomic.Int64
+	activeTasks int // guarded by mu, excludes WebSocket streams
+	wakeSeq     atomic.Int64
 
 	mu               sync.Mutex
 	startedAt        time.Time
@@ -353,49 +354,15 @@ func (m *Manager) TriggerWake(reqID, targetURL string) (string, State) {
 				m.state = StateError
 				m.lastError = liveErr.Error()
 			}
-			cur = m.state
 			m.mu.Unlock()
 		}
 	}
 
-	m.mu.Lock()
-	cur = m.state
-	initialStage := StageStarting
-	initialMsg := "正在唤醒云浏览器容器..."
-	var preStartedFlight *wakeFlight
-	if cur == StateReady {
-		initialStage = StageNavigating
-		initialMsg = "正在打开目标页面..."
-	} else if cur == StateWaking && m.flight != nil && m.flight.stage != "" {
-		initialStage = m.flight.stage
-	} else if (cur == StateSleeping || cur == StateError) && m.flight == nil && m.drainDone == nil {
-		// Pre-create the singleflight wakeFlight synchronously so concurrent capacity checks immediately observe StateWaking.
-		preStartedFlight = &wakeFlight{
-			done:  make(chan struct{}),
-			stage: StageStarting,
-		}
-		m.flight = preStartedFlight
-		m.state = StateWaking
-		m.lastError = ""
-	}
-	m.publishReqLocked(WakeEvent{
-		ReqID:   reqID,
-		Stage:   initialStage,
-		State:   StateWaking,
-		Message: initialMsg,
-	})
-	m.mu.Unlock()
-
-	if preStartedFlight != nil {
-		go func(fl *wakeFlight) {
-			m.finishPreStartedFlight(fl)
-		}(preStartedFlight)
-	}
-
+	fl := m.reserveWake(reqID)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), m.opts.WakingTimeout+m.opts.StopTimeout+15*time.Second)
 		defer cancel()
-		_ = m.EnsureAwake(ctx, reqID, targetURL)
+		_ = m.finishWakeRequest(ctx, reqID, targetURL, fl)
 	}()
 
 	st := m.State()
@@ -403,6 +370,40 @@ func (m *Manager) TriggerWake(reqID, targetURL string) (string, State) {
 		st = StateWaking
 	}
 	return reqID, st
+}
+
+// reserveWake publishes WAKING before the pool releases its capacity lock.
+// Waiters retain the exact flight, even if it finishes before they are scheduled.
+func (m *Manager) reserveWake(reqID string) *wakeFlight {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stage := StageStarting
+	if m.state == StateReady {
+		stage = StageNavigating
+	} else if m.flight != nil {
+		stage = m.flight.stage
+	} else if m.drainDone == nil {
+		m.startWakeLocked()
+	}
+	m.publishReqLocked(WakeEvent{ReqID: reqID, Stage: stage, State: StateWaking, Message: stageMessage(stage)})
+	return m.flight
+}
+
+func (m *Manager) startWakeLocked() {
+	fl := &wakeFlight{done: make(chan struct{}), stage: StageStarting}
+	m.flight = fl
+	m.state = StateWaking
+	m.lastError = ""
+	go m.finishPreStartedFlight(fl)
+}
+
+func waitForWake(ctx context.Context, fl *wakeFlight) error {
+	select {
+	case <-fl.done:
+		return fl.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Manager) finishPreStartedFlight(fl *wakeFlight) {
@@ -430,7 +431,17 @@ func (m *Manager) EnsureAwake(ctx context.Context, reqID, targetURL string) erro
 		reqID = NewReqID()
 	}
 
-	if err := m.ensureContainerReady(ctx, reqID); err != nil {
+	return m.finishWakeRequest(ctx, reqID, targetURL, nil)
+}
+
+func (m *Manager) finishWakeRequest(ctx context.Context, reqID, targetURL string, fl *wakeFlight) error {
+	var err error
+	if fl != nil {
+		err = waitForWake(ctx, fl)
+	} else {
+		err = m.ensureContainerReady(ctx, reqID)
+	}
+	if err != nil {
 		m.mu.Lock()
 		m.publishReqLocked(WakeEvent{
 			ReqID:   reqID,
@@ -576,49 +587,13 @@ func (m *Manager) ensureContainerReady(ctx context.Context, reqID string) error 
 			continue
 		}
 
-		if m.flight != nil {
-			fl := m.flight
-			if fl.stage != "" {
-				m.publishReqLocked(WakeEvent{
-					ReqID:   reqID,
-					Stage:   fl.stage,
-					State:   StateWaking,
-					Message: stageMessage(fl.stage),
-				})
-			}
-			m.mu.Unlock()
-
-			select {
-			case <-fl.done:
-				return fl.err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		if m.flight == nil {
+			m.startWakeLocked()
 		}
-
-		// Start a new singleflight wake cycle
-		fl := &wakeFlight{
-			done:  make(chan struct{}),
-			stage: StageStarting,
-		}
-		m.flight = fl
-		m.state = StateWaking
-		m.lastError = ""
-		m.publishReqLocked(WakeEvent{
-			ReqID:   reqID,
-			Stage:   StageStarting,
-			State:   StateWaking,
-			Message: stageMessage(StageStarting),
-		})
+		fl := m.flight
+		m.publishReqLocked(WakeEvent{ReqID: reqID, Stage: fl.stage, State: StateWaking, Message: stageMessage(fl.stage)})
 		m.mu.Unlock()
-
-		m.finishPreStartedFlight(fl)
-
-		// Also wait on caller ctx if it was cancelled while wake failed
-		if fl.err != nil {
-			return fl.err
-		}
-		return ctx.Err()
+		return waitForWake(ctx, fl)
 	}
 }
 
@@ -838,8 +813,8 @@ func (m *Manager) synthesizeEventLocked(reqID string) WakeEvent {
 
 // OnWSOpen records a newly established active WebSocket stream.
 func (m *Manager) OnWSOpen() {
-	m.activeWS.Add(1)
 	m.mu.Lock()
+	m.activeWS.Add(1)
 	m.lastActiveAt = m.opts.Now()
 	m.mu.Unlock()
 }
@@ -867,13 +842,37 @@ func (m *Manager) TouchHTTP() {
 	m.mu.Unlock()
 }
 
+// BeginTask protects a browser operation without inflating the desktop WS count.
+// The caller must defer the returned function before starting the operation.
+func (m *Manager) BeginTask() func() {
+	m.mu.Lock()
+	m.activeTasks++
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		m.activeTasks--
+		m.lastActiveAt = m.opts.Now()
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) inUseLocked() bool {
+	return m.activeWS.Load() > 0 || m.activeTasks > 0 || m.keepAliveUntil.After(m.opts.Now())
+}
+
+func (m *Manager) inUse() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.inUseLocked()
+}
+
 // SetKeepAlive sets or clears (minutes == 0) the temporary keepalive lock.
 func (m *Manager) SetKeepAlive(minutes int) (*time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if minutes < 0 || minutes > m.opts.KeepAliveMaxMin {
 		return nil, fmt.Errorf("%w: must be between 0 and %d", ErrInvalidKeepAlive, m.opts.KeepAliveMaxMin)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if minutes == 0 {
 		m.keepAliveUntil = time.Time{}
@@ -886,11 +885,23 @@ func (m *Manager) SetKeepAlive(minutes int) (*time.Time, error) {
 
 // SleepNow clears any keepalive lock, severs active WebSocket streams, and gracefully stops the browser container.
 func (m *Manager) SleepNow(ctx context.Context) (State, error) {
+	return m.sleep(ctx, false)
+}
+
+var errWorkspaceBusy = errors.New("workspace is no longer idle")
+
+func (m *Manager) sleep(ctx context.Context, onlyIdle bool) (State, error) {
 	var closeWS func() int
 	var drainDone chan struct{}
 
 	for {
 		m.mu.Lock()
+		// Recheck at the transition to DRAINING. Activity can start after LRU selection.
+		if onlyIdle && (m.state != StateReady || m.inUseLocked()) {
+			state := m.state
+			m.mu.Unlock()
+			return state, errWorkspaceBusy
+		}
 		m.keepAliveUntil = time.Time{}
 		closeWS = m.opts.CloseAllWS
 
@@ -1014,14 +1025,15 @@ func (m *Manager) Status() StatusSnapshot {
 	defer m.mu.Unlock()
 
 	now := m.opts.Now()
-	if ws > 0 {
-		m.lastActiveAt = now
+	lastActive := m.lastActiveAt
+	if ws > 0 || m.activeTasks > 0 {
+		lastActive = now
 	}
 
 	snap := StatusSnapshot{
 		State:              m.state,
 		ActiveWS:           ws,
-		LastActiveAt:       m.lastActiveAt.Unix(),
+		LastActiveAt:       lastActive.Unix(),
 		IdleTimeoutSec:     int64(m.opts.IdleTimeout.Seconds()),
 		DisconnectGraceSec: int64(m.opts.DisconnectGrace.Seconds()),
 		LastError:          m.lastError,
@@ -1046,7 +1058,7 @@ func (m *Manager) Status() StatusSnapshot {
 
 func (m *Manager) computeSleepDeadlineLocked(now time.Time, ws int64) time.Time {
 	base := m.lastActiveAt
-	if ws > 0 {
+	if ws > 0 || m.activeTasks > 0 {
 		base = now
 	}
 	deadline := base.Add(m.opts.IdleTimeout)
@@ -1081,7 +1093,7 @@ func (m *Manager) checkIdleOnce() {
 
 	m.mu.Lock()
 	now := m.opts.Now()
-	if ws > 0 {
+	if ws > 0 || m.activeTasks > 0 {
 		m.lastActiveAt = now
 		m.mu.Unlock()
 		return
@@ -1130,7 +1142,7 @@ func (m *Manager) checkIdleOnce() {
 	m.mu.Unlock()
 
 	// Last-moment check before closing browser: if a WS stream just connected, abort drain back to READY.
-	if m.activeWS.Load() > 0 {
+	if m.inUse() {
 		m.mu.Lock()
 		m.state = StateReady
 		m.lastActiveAt = m.opts.Now()

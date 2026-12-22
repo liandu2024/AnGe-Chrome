@@ -505,3 +505,45 @@ func TestManagerSingleFlightActiveProtectionOldImagePruneLocalBuildAndSchedule(t
 		t.Fatalf("must NOT prune old image while ActiveUsingOld > 0, got %d removals", removedWhenActive)
 	}
 }
+
+// A tag may be pruned after the last successful check.
+func TestUpdateAvailableAfterLocalTagRemoved(t *testing.T) {
+	cfg := []byte(`{"architecture":"amd64","os":"linux","config":{"Labels":{"org.opencontainers.image.version":"160.0.8200.12"}}}`)
+	dig := sha256Digest(cfg)
+	manifest := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"digest":%q}}`, mediaTypeOCIManifest, dig))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/linuxserver/chrome/manifests/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Docker-Content-Digest", sha256Digest(manifest))
+		w.Header().Set("Content-Type", mediaTypeOCIManifest)
+		_, _ = w.Write(manifest)
+	})
+	mux.HandleFunc("/v2/linuxserver/chrome/blobs/"+dig, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(cfg)
+	})
+	srv := testpipe.NewServer(mux)
+	defer srv.Close()
+	ref := strings.TrimPrefix(srv.BaseURL, "http://") + "/linuxserver/chrome:latest"
+	image := dockerctl.ImageInfo{ID: dig, RepoTags: []string{ref}}
+	dk := &fakeUpdaterDocker{currentImg: image, pulledImg: image}
+	pool := &fakePoolCoord{imageRef: ref}
+	mgr := NewManager(Options{Docker: dk, Pool: pool, TargetArch: "amd64", HTTPClient: srv.Client(), DisableBackground: true})
+	defer mgr.Close()
+	before, err := mgr.CheckNow(context.Background(), TargetChrome)
+	if err != nil || before.Chrome.UpdateAvailable {
+		t.Fatalf("precondition: %v %+v", err, before.Chrome)
+	}
+	dk.mu.Lock()
+	dk.currentImg = dockerctl.ImageInfo{}
+	dk.mu.Unlock()
+	after, err := mgr.CheckNow(context.Background(), TargetChrome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.Chrome.UpdateAvailable || pool.TargetBrowserImageID() != "" {
+		t.Fatalf("local image cache was not cleared: %+v", after.Chrome)
+	}
+	if err := mgr.StartChromeUpdate(TriggerManual); err != nil {
+		t.Fatalf("restore missing tag: %v", err)
+	}
+}

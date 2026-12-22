@@ -52,6 +52,7 @@ type pendingOpenEntry struct {
 	expiresAt     time.Time
 	seenInPoll    bool
 	originWakeURL string
+	handoff       bool // Only the ticket's explicit tab ID may claim this page.
 }
 
 type tabMediaGateState struct {
@@ -1374,13 +1375,21 @@ func (r *tabRegistry) OpenOrAttachWithFullOptions(ctx context.Context, wantTabID
 			}
 		}
 		shouldSweep := r.isImmersive() && (wasEmpty || forceSweepPlaceholders || hasForeignBlankPlaceholder)
+		var candidates map[string]bool
 		if shouldSweep {
+			// Only the opening snapshot can tell us which tabs predate this
+			// session. A later ListTabs may already contain a new popup.
+			candidates = make(map[string]bool, len(pages))
 			now := time.Now()
 			for _, p := range pages {
-				if p.ID == info.ID || isBlankLikeURL(p.URL) || r.isPendingOpenPageLocked(p, now) {
+				if p.ID == info.ID || r.isPendingOpenPageLocked(p, now) {
 					continue
 				}
-				if _, managed := r.tabs[p.ID]; !managed {
+				if _, managed := r.tabs[p.ID]; managed {
+					continue
+				}
+				candidates[p.ID] = true
+				if !isBlankLikeURL(p.URL) {
 					r.recentlyClosed[p.ID] = now
 				}
 			}
@@ -1392,13 +1401,13 @@ func (r *tabRegistry) OpenOrAttachWithFullOptions(ctx context.Context, wantTabID
 		if shouldSweep {
 			if isAppImmersive || hasForeignBlankPlaceholder || forceSweepPlaceholders {
 				sweepCtx, sweepCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-				closed := r.sweepOrphanTabs(sweepCtx, map[string]bool{info.ID: true})
+				closed := r.sweepOrphanTabs(sweepCtx, candidates)
 				sweepCancel()
 				if closed > 0 {
 					_ = r.ctrl.ActivateTab(ctx, info.ID)
 				}
 			} else {
-				r.sweepOrphanTabsAsync(map[string]bool{info.ID: true})
+				r.sweepOrphanTabsAsync(candidates)
 			}
 		}
 		if isAppImmersive {
@@ -1450,6 +1459,9 @@ func (r *tabRegistry) OpenOrAttachWithFullOptions(ctx context.Context, wantTabID
 		for i := len(pages) - 1; i >= 0; i-- {
 			p := pages[i]
 			if _, managed := r.tabs[p.ID]; managed {
+				continue
+			}
+			if r.pendingOpen[p.ID].handoff {
 				continue
 			}
 			if normalizeCompareURL(p.URL) == normWant || r.matchesPromotedWakeOriginLocked(p.ID, normWant, now) {
@@ -1665,6 +1677,20 @@ func (r *tabRegistry) markPendingOpenLocked(tabID string, now time.Time) {
 	r.pendingOpen[tabID] = prev
 }
 
+// reserveHandoff protects a kept probe target from popup detection and orphan
+// sweeps until the shell registers it or its ticket expires.
+func (r *tabRegistry) reserveHandoff(tabID string, expiresAt time.Time) {
+	if tabID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.pendingOpen[tabID]
+	entry.handoff = true
+	entry.expiresAt = expiresAt
+	r.pendingOpen[tabID] = entry
+}
+
 func (r *tabRegistry) markPendingOpen(tabID string) {
 	tabID = strings.TrimSpace(tabID)
 	if tabID == "" {
@@ -1864,26 +1890,16 @@ func (r *tabRegistry) silenceBackgroundTabsLocked(activeTabID string) []string {
 	return toMute
 }
 
-func (r *tabRegistry) sweepOrphanTabsAsync(keepIDs map[string]bool) {
-	if !r.isImmersive() {
+// candidates is an immutable snapshot. A nil snapshot requests a full
+// cleanup after the last managed tab has gone, an empty one matches nothing.
+func (r *tabRegistry) sweepOrphanTabsAsync(candidates map[string]bool) {
+	if !r.isImmersive() || (r.mgr != nil && r.mgr.State() != lifecycle.StateReady) {
 		return
-	}
-	if r.mgr != nil && r.mgr.State() != lifecycle.StateReady {
-		return
-	}
-	var keepCopy map[string]bool
-	if len(keepIDs) > 0 {
-		keepCopy = make(map[string]bool, len(keepIDs))
-		for k, v := range keepIDs {
-			if v {
-				keepCopy[k] = true
-			}
-		}
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = r.sweepOrphanTabs(ctx, keepCopy)
+		_ = r.sweepOrphanTabs(ctx, candidates)
 	}()
 }
 
@@ -1941,11 +1957,11 @@ func (r *tabRegistry) ensurePlaceholderTabForMethodLocked(ctx context.Context, t
 	return blank, createErr
 }
 
-func (r *tabRegistry) sweepOrphanTabs(ctx context.Context, keepIDs map[string]bool) int {
-	return r.sweepOrphanTabsForMethod(ctx, keepIDs, "")
+func (r *tabRegistry) sweepOrphanTabs(ctx context.Context, candidates map[string]bool) int {
+	return r.sweepOrphanTabsForMethod(ctx, candidates, "")
 }
 
-func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, keepIDs map[string]bool, method string) int {
+func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, candidates map[string]bool, method string) int {
 	if !r.isImmersive() {
 		return 0
 	}
@@ -1992,7 +2008,7 @@ func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, keepIDs map[
 	var nonBlankOrphans []string
 	orphanSet := make(map[string]bool)
 	for _, p := range pages {
-		if keepIDs != nil && keepIDs[p.ID] {
+		if candidates != nil && !candidates[p.ID] {
 			continue
 		}
 		if _, managed := r.tabs[p.ID]; managed {
@@ -2086,6 +2102,11 @@ func (r *tabRegistry) sweepOrphanTabsForMethod(ctx context.Context, keepIDs map[
 	for _, oid := range orphans {
 		r.mu.Lock()
 		_, nowManaged := r.tabs[oid]
+		if pending, ok := r.pendingOpen[oid]; ok && time.Now().Before(pending.expiresAt) {
+			delete(r.recentlyClosed, oid)
+			r.mu.Unlock()
+			continue
+		}
 		if !nowManaged {
 			r.recentlyClosed[oid] = time.Now()
 			delete(r.knownUnassigned, oid)
@@ -2132,23 +2153,15 @@ func (r *tabRegistry) closeTabEnsuringPlaceholderForMethodLocked(ctx context.Con
 	if strings.TrimSpace(method) == "" {
 		method = r.effectiveImmersiveMethod()
 	}
-	pages, err := r.ctrl.ListTabs(ctx)
-	if err == nil {
-		found := false
-		for _, p := range pages {
-			if p.ID == tabID {
-				found = true
-				break
-			}
+	// Chrome may close the parent independently while a popup is being
+	// dismissed. Recheck a lone surviving peer before relying on it.
+	var surviving int
+	for attempt := 0; attempt < 2; attempt++ {
+		pages, err := r.ctrl.ListTabs(ctx)
+		if err != nil {
+			surviving = 0
+			break
 		}
-		if !found {
-			r.mu.Lock()
-			delete(r.appWindowTabIDs, tabID)
-			r.mu.Unlock()
-			return false
-		}
-		// Count genuinely surviving peer tabs, excluding tabs already marked in r.recentlyClosed whose
-		// asynchronous Chrome /json/close teardown is still visible in /json/list for 10-50ms.
 		now := time.Now()
 		r.mu.Lock()
 		for id, ts := range r.recentlyClosed {
@@ -2156,31 +2169,40 @@ func (r *tabRegistry) closeTabEnsuringPlaceholderForMethodLocked(ctx context.Con
 				delete(r.recentlyClosed, id)
 			}
 		}
-		surviving := 0
+		found := false
+		surviving = 0
 		for _, p := range pages {
-			if p.ID == tabID || p.ID == "" {
+			if p.ID == tabID {
+				found = true
 				continue
 			}
-			if _, closing := r.recentlyClosed[p.ID]; closing {
-				continue
+			// Asynchronous Chrome teardown can leave closing tabs in /json/list.
+			if _, closing := r.recentlyClosed[p.ID]; !closing && p.ID != "" {
+				surviving++
 			}
-			surviving++
+		}
+		if !found {
+			delete(r.appWindowTabIDs, tabID)
+			r.mu.Unlock()
+			return false
 		}
 		r.mu.Unlock()
-
-		// Never leave Chrome with 0 surviving tabs (which would exit Chrome); spawn a placeholder tab first.
-		if surviving == 0 {
-			if ph, createErr := r.ensurePlaceholderTabForMethodLocked(ctx, "", method); createErr != nil || ph.ID == "" {
-				_ = r.ctrl.NavigateTab(ctx, tabID, "about:blank")
-				r.mu.Lock()
-				delete(r.recentlyClosed, tabID)
-				r.knownUnassigned[tabID] = struct{}{}
-				r.mu.Unlock()
-				return false
-			}
+		if surviving != 1 {
+			break
 		}
-	} else {
-		_, _ = r.ensurePlaceholderTabForMethodLocked(ctx, "", method)
+	}
+	if surviving == 0 {
+		if ph, err := r.ensurePlaceholderTabForMethodLocked(ctx, "", method); err != nil || ph.ID == "" {
+			// Even if listing failed, never close the possible last tab without a replacement.
+			navErr := r.ctrl.NavigateTab(ctx, tabID, "about:blank")
+			r.mu.Lock()
+			delete(r.recentlyClosed, tabID)
+			if navErr == nil {
+				r.knownUnassigned[tabID] = struct{}{}
+			}
+			r.mu.Unlock()
+			return false
+		}
 	}
 	r.cleanupTabMediaGate(ctx, tabID)
 	r.clearPendingOpen(tabID)

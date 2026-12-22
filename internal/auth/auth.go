@@ -138,6 +138,7 @@ func NormalizeTheme(raw string) string {
 type Ticket struct {
 	Token         string
 	TargetURL     string
+	TabID         string // Internal CDP target retained for a probe handoff.
 	OperatorID    string
 	WorkspaceKey  string
 	Namespace     string
@@ -156,6 +157,7 @@ type Ticket struct {
 // TicketOptions carries full parameters for IssueTicket.
 type TicketOptions struct {
 	TargetURL     string
+	TabID         string // Internal CDP target retained for a probe handoff.
 	OperatorID    string
 	WorkspaceKey  string
 	Namespace     string
@@ -245,6 +247,7 @@ func (s *TicketStore) IssueTicket(opts TicketOptions) (Ticket, error) {
 	t := Ticket{
 		Token:         token,
 		TargetURL:     opts.TargetURL,
+		TabID:         opts.TabID,
 		OperatorID:    opts.OperatorID,
 		WorkspaceKey:  strings.TrimSpace(opts.WorkspaceKey),
 		Namespace:     strings.TrimSpace(opts.Namespace),

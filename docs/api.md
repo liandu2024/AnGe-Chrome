@@ -192,6 +192,7 @@ Content-Type: application/json
   ```
   - **字段解读**：
     - `ok`：主文档导航无底层网络错误（如 `net::ERR_PROXY_CONNECTION_FAILED`）且主文档 HTTP 状态码位于 `200..399` 时为 `true`；若目标站点返回 `403`（如 WAF 拦截页）或连接重置，HTTP 接口本身仍返回 `200 OK`，同时 `ok` 为 `false`，并完整附带拦截页的 `status`、`title`、`textSnippet`、`failedRequests` 与可选 `screenshotBase64`。
+    - 主文档在等待期限内没有 HTTP 响应时，返回 `ok=false` 和 `status=0`，诊断信息见 `failedRequests`。
     - `finalUrl`：经历 301/302 跳转及前端 `history` / `location` 跳转后的真实地址（可用于识别是否被重定向至 `/sorry/index`、`/cdn-cgi/challenge` 或地区不支持落地页）。
     - `remoteIp`：Chrome 实际建连的远端 IP（走透明代理/FakeIP 或 SOCKS5 远端解析时反映连接出口特征）。
     - `textSnippet`：渲染后 `document.body.innerText` 去首尾空白的前 600 字符摘要。
@@ -232,11 +233,13 @@ Content-Type: application/json
 
 ### 2.7 `POST /api/v1/wake`、`POST /api/v1/sleep`、`POST /api/v1/keepalive`
 
-- **`POST /api/v1/wake`**（无请求体）→ `200 OK`: `{"state": "WAKING"}`（已就绪则返 `"READY"`）。
-- **`POST /api/v1/sleep`**（无请求体）→ `200 OK`: `{"state": "SLEEPING"}`（自动切断远程流、调用 CDP `Browser.close` 刷盘 SQLite/Cookie 后停止容器）。
-- **`POST /api/v1/keepalive`**：
-  - 请求：`{"minutes": 60}`（传 `0` 清除保活锁）
-  - 响应 `200 OK`：`{"keepAliveUntil": 1766051700}`（清除后为 `null`）。
+唤醒和休眠均接受空请求体或 JSON 对象。传入 `{"userId":"alice"}` 可选择工作区。省略 `userId` 时沿用 `operatorId`，两者均未指定时使用当前命名空间的 `_shared`。JSON 格式错误或 ID 类型错误会返回 `400 invalid_json`，不会改变任何工作区状态。
+
+- `POST /api/v1/wake` 成功返回 `200 OK`，状态为 `WAKING` 或 `READY`。
+- `POST /api/v1/sleep` 会主动断开远程流，调用 CDP `Browser.close` 刷盘后停止容器并清除保活锁。成功返回 `200 OK`，状态为 `SLEEPING`。
+- `POST /api/v1/keepalive` 接受 `{"minutes":60}`，返回 `{"keepAliveUntil":1766051700}`。传入 `{"minutes":0}` 清除保活，响应字段为 `null`。
+
+容量达到上限时，容器池仅回收没有活跃桌面连接、没有在途探针、也没有有效保活锁的空闲工作区。没有可回收工作区时，新唤醒请求会收到容量不足错误。
 
 ---
 

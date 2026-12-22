@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"ange-chrome/internal/testpipe"
 )
@@ -285,5 +286,61 @@ func TestProbeIsolatedBrowserContextCleanupDiagnosticsAndScreenshot(t *testing.T
 	}
 	if len(disposedContexts) != 1 || disposedContexts[0] != "ctx-iso-1" {
 		t.Errorf("disposedContexts = %v, want [ctx-iso-1]", disposedContexts)
+	}
+}
+
+// The injected CDP endpoint accepts navigation but sends neither a document
+// response nor a load event. Keep the HTTP deadline inside the documented range.
+func TestProbeRequiresDocumentResponse(t *testing.T) {
+	var srv *testpipe.Server
+	srv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			_ = json.NewEncoder(w).Encode([]cdpTarget{{ID: "tab", Type: "page", URL: "about:blank", WebSocketDebuggerURL: "ws://" + srv.HostPort + "/devtools/page/tab"}})
+		case "/devtools/page/tab":
+			upgradeTestWS(t, w, r, func(readMsg func() ([]byte, error), writeMsg func([]byte) error) {
+				for {
+					msg, err := readMsg()
+					if err != nil {
+						return
+					}
+					var req struct {
+						ID     int
+						Method string
+					}
+					if json.Unmarshal(msg, &req) != nil {
+						return
+					}
+					result := map[string]any{}
+					switch req.Method {
+					case "Page.navigate":
+						result["frameId"] = "main"
+					case "Runtime.evaluate":
+						result["result"] = map[string]any{"value": map[string]any{"finalUrl": "about:blank"}}
+					}
+					reply, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+					if writeMsg(reply) != nil {
+						return
+					}
+				}
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cli := NewClientWithDialer(srv.HostPort, false, srv.Listener.DialContext)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var kept string
+	got, err := cli.Probe(ctx, ProbeOptions{URL: "https://example.com/", KeepTab: true, OnKeepTab: func(id string) { kept = id }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept != "tab" || len(got.FailedRequests) == 0 {
+		t.Fatalf("missing target or diagnostic: target=%q result=%+v", kept, got)
+	}
+	if got.OK {
+		t.Errorf("no document response, no load event, got ok=true status=%d elapsedMs=%d", got.Status, got.ElapsedMs)
 	}
 }

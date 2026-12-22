@@ -44,8 +44,10 @@ func (s *Server) handleAdminFonts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fontsDir := s.effectiveFontsDir()
+	s.fontsMu.Lock()
 	inv := fonts.ScanInventory(fontsDir)
 	rt := s.store.GetSettings()
+	s.fontsMu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
@@ -103,6 +105,12 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	batch, err := fonts.NewUploadBatch(fontsDir)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "font_save_failed", "message": err.Error()})
+		return
+	}
+	defer batch.Close()
 	uploaded := make([]fonts.CustomFontFile, 0, 2)
 	for {
 		part, partErr := mr.NextPart()
@@ -140,7 +148,7 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		savedFile, saveErr := fonts.SaveCustomFont(fontsDir, rawFileName, part, fonts.MaxFontFileBytes)
+		savedFile, saveErr := batch.Add(rawFileName, part)
 		_ = part.Close()
 		if saveErr != nil {
 			var maxBytesErr *http.MaxBytesError
@@ -184,7 +192,7 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	inv := fonts.ScanInventory(fontsDir)
+	var inv fonts.Inventory
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
 
 	fileNames := make([]string, 0, len(uploaded))
@@ -201,10 +209,24 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	detail := fmt.Sprintf("上传自备字体 %s（识别族名: %s）", strings.Join(fileNames, ", "), strings.Join(familyNames, ", "))
-	savedSettings, err := s.store.BumpFontRevision(store.DefaultFontFallback, inv.AvailableFallbacks, "font_uploaded", ip, detail)
+	var savedSettings store.RuntimeSettings
+	errorCode := "font_save_failed"
+	s.fontsMu.Lock()
+	err = batch.Commit(func() error {
+		errorCode = "font_revision_update_failed"
+		inv = fonts.ScanInventory(fontsDir)
+		var saveErr error
+		savedSettings, saveErr = s.store.BumpFontRevision(store.DefaultFontFallback, inv.AvailableFallbacks, "font_uploaded", ip, detail)
+		return saveErr
+	})
+	s.fontsMu.Unlock()
 	if err != nil {
+		if errors.Is(err, fonts.ErrInvalidFontFilename) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_font_filename", "message": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"error":   "font_revision_update_failed",
+			"error":   errorCode,
 			"message": err.Error(),
 		})
 		return
@@ -277,7 +299,9 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	s.fontsMu.Lock()
 	if err := fonts.DeleteCustomFont(fontsDir, targetName); err != nil {
+		s.fontsMu.Unlock()
 		switch {
 		case errors.Is(err, fonts.ErrInvalidFontFilename):
 			writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -313,6 +337,7 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 		ip,
 		fmt.Sprintf("删除自备字体 %s", cleanName),
 	)
+	s.fontsMu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error":   "font_revision_update_failed",

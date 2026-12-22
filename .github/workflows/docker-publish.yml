@@ -38,12 +38,18 @@ jobs:
 
       - name: Validate shell scripts syntax
         run: |
-          bash -n \
-            scripts/install.sh \
-            scripts/upgrade.sh \
-            deploy/scripts/download-fonts.sh \
-            deploy/init/10-clean-chrome-locks.sh \
-            deploy/init/20-chrome-keepalive.sh
+          for file in scripts/*.sh deploy/scripts/*.sh deploy/init/*.sh internal/initscripts/*.sh; do
+            bash -n "$file"
+          done
+
+      - name: Test deployment scripts with a mock Docker CLI
+        run: bash scripts/test-deploy.sh
+
+      - name: Validate Admin Console ESM syntax
+        run: |
+          for f in internal/web/admin/*.js internal/web/admin/views/*.js; do
+            node --check "$f"
+          done
 
       - name: Run go vet & race tests
         run: |

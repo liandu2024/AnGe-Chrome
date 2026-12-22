@@ -40,7 +40,7 @@ Usage: ./scripts/upgrade.sh [options]
 
 Upgrade Options:
   --dir <path>                    Target AnGe-Chrome root directory (default: auto-detect or /opt/ange-chrome)
-  --if-changed                    Only recreate gateway/socket-proxy when pulled image IDs or compose changed
+  --if-changed                    Skip services already running the desired images when compose is unchanged
   --skip-compose-sync             Keep current deploy/docker-compose.yml without syncing upstream template
   --quiet                         Suppress non-essential info output (used by scheduled jobs)
 
@@ -346,6 +346,10 @@ image_id_for_ref() {
   docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null || true
 }
 
+running_image_id() {
+  docker inspect -f '{{if .State.Running}}{{.Image}}{{end}}' "$1" 2>/dev/null || true
+}
+
 sync_compose_template() {
   if (( SKIP_COMPOSE_SYNC == 1 )); then
     log_info "Skipping compose template sync (--skip-compose-sync)."
@@ -429,10 +433,6 @@ do_upgrade() {
     is_local_gw=1
   fi
 
-  local old_gw_id old_sp_id
-  old_gw_id="$(image_id_for_ref "$gw_ref")"
-  old_sp_id="$(image_id_for_ref "$sp_ref")"
-
   if (( is_local_gw == 1 )); then
     log_info "Local development gateway image detected (${gw_ref}); pulling socket-proxy only..."
     (
@@ -447,13 +447,17 @@ do_upgrade() {
     )
   fi
 
-  local new_gw_id new_sp_id
-  new_gw_id="$(image_id_for_ref "$gw_ref")"
-  new_sp_id="$(image_id_for_ref "$sp_ref")"
-
-  if (( IF_CHANGED == 1 && compose_changed == 0 )) && [[ "$old_gw_id" == "$new_gw_id" && "$old_sp_id" == "$new_sp_id" ]]; then
-    log_info "Gateway and socket-proxy are already up to date (no restart needed)."
-    return 0
+  # A previous pull may have succeeded even though compose up failed.
+  if (( IF_CHANGED == 1 && compose_changed == 0 )); then
+    local gw_id sp_id
+    gw_id="$(image_id_for_ref "$gw_ref")"
+    sp_id="$(image_id_for_ref "$sp_ref")"
+    if [[ -n "$gw_id" && -n "$sp_id" &&
+          "$(running_image_id ange-chrome-gateway)" == "$gw_id" &&
+          "$(running_image_id ange-chrome-socket-proxy)" == "$sp_id" ]]; then
+      log_info "Gateway and socket-proxy are already up to date (no restart needed)."
+      return 0
+    fi
   fi
 
   log_info "Applying smooth update to socket-proxy and gateway (preserving .env, ./data/, and active browser containers)..."

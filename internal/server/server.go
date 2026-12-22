@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,7 +28,7 @@ import (
 )
 
 const (
-	Version = "0.3.0"
+	Version = "0.3.1"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -98,6 +99,8 @@ type Server struct {
 	revealLimiter *auth.QuotaLimiter
 	aboutIcons    *aboutSiteIconResolver
 	extIcons      *extensionIconResolver
+
+	fontsMu sync.Mutex
 
 	wsTabsMu sync.Mutex
 	wsTabs   map[string]*tabRegistry
@@ -411,7 +414,7 @@ func (s *Server) resolveWorkspaceRuntime(id store.WorkspaceIdentity, requestedUI
 		return nil, err
 	}
 	if s.pool != nil {
-		inst, err := s.pool.GetOrCreate(id, cleanMode)
+		inst, err := s.pool.GetOrCreate(id, requestedUIMode)
 		if err != nil {
 			return nil, err
 		}
@@ -1171,11 +1174,24 @@ func (s *Server) primaryStatusForCaller(vk *store.VerifiedKey, rawUserID string)
 	if err != nil {
 		return nil, lifecycle.StatusSnapshot{}, err
 	}
-	rt, err := s.resolveWorkspaceRuntime(id, "")
-	if err != nil {
-		return nil, lifecycle.StatusSnapshot{}, err
+	if s.pool == nil {
+		return &workspaceRuntime{id: id, mgr: s.mgr, cdp: s.cdp, px: s.px, drv: s.drv, tabs: s.tabs}, s.mgr.Status(), nil
 	}
-	return rt, rt.mgr.Status(), nil
+	// Status, health and tabs must not create a manager or reset a live UI mode.
+	inst, ok := s.pool.Get(id.WorkspaceKey)
+	if !ok {
+		pol := s.effectivePolicy(id.Namespace)
+		return &workspaceRuntime{id: id}, lifecycle.StatusSnapshot{
+			State:              lifecycle.StateSleeping,
+			IdleTimeoutSec:     int64(pol.IdleTimeoutMin) * 60,
+			DisconnectGraceSec: int64(s.store.GetSettings().DisconnectGraceSec),
+		}, nil
+	}
+	s.wsTabsMu.Lock()
+	tabs := s.wsTabs[id.WorkspaceKey]
+	s.wsTabsMu.Unlock()
+	rt := &workspaceRuntime{id: id, uiMode: inst.UIMode(), mgr: inst.Manager, drv: inst.Driver, px: inst.Proxy, cdp: inst.CDP, tabs: tabs}
+	return rt, inst.Manager.Status(), nil
 }
 
 func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
@@ -1473,7 +1489,10 @@ func (s *Server) handleAPIWake(w http.ResponseWriter, r *http.Request) {
 		OperatorID string `json:"operatorId"`
 		UIMode     string `json:"uiMode"`
 	}
-	_ = decodeJSONBody(r, &body)
+	if err := decodeOptionalControlBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": err.Error()})
+		return
+	}
 
 	vk := verifiedCallerFromCtx(r.Context())
 	if s.pool == nil && strings.TrimSpace(body.UserID) == "" && strings.TrimSpace(body.OperatorID) == "" {
@@ -1515,7 +1534,10 @@ func (s *Server) handleAPISleep(w http.ResponseWriter, r *http.Request) {
 		UserID     string `json:"userId"`
 		OperatorID string `json:"operatorId"`
 	}
-	_ = decodeJSONBody(r, &body)
+	if err := decodeOptionalControlBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": err.Error()})
+		return
+	}
 
 	vk := verifiedCallerFromCtx(r.Context())
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
@@ -1845,6 +1867,19 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 	}
 	_ = s.syncNamespaceChromePolicy(wsID.Namespace)
 
+	// Hold the workspace before waking to close the gap between READY and Probe.
+	taskMgr := s.mgr
+	if s.pool != nil {
+		inst, err := s.pool.GetOrCreate(wsID, "")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_init_failed", "message": err.Error()})
+			return
+		}
+		taskMgr = inst.Manager
+	}
+	release := taskMgr.BeginTask()
+	defer release()
+
 	wakeCtx, wakeCancel := context.WithTimeout(r.Context(), s.cfg.WakingTimeout+10*time.Second)
 	rt, err := s.ensureWorkspaceAwake(wakeCtx, wsID, uiMode, "", "")
 	wakeCancel()
@@ -1870,6 +1905,7 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 	probeCtx, probeCancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
 	defer probeCancel()
 
+	var keptTabID string
 	res, err := rt.cdp.Probe(probeCtx, cdp.ProbeOptions{
 		URL:            cleanURL,
 		WaitMs:         waitMs,
@@ -1877,9 +1913,17 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 		ProxyServer:    cleanProxy,
 		AllowedProxies: allowedProxies,
 		KeepTab:        body.KeepTab,
+		OnKeepTab: func(id string) {
+			keptTabID = id
+			if rt.tabs != nil && uiMode == store.UIModeImmersive {
+				rt.tabs.reserveHandoff(id, time.Now().Add(time.Duration(timeoutMs)*time.Millisecond+auth.DefaultTicketTTL))
+			}
+		},
 	})
-	rt.mgr.TouchHTTP()
 	if err != nil {
+		if keptTabID != "" && rt.tabs != nil {
+			rt.tabs.clearPendingOpen(keptTabID)
+		}
 		s.store.RecordAudit("PROBE", store.AuditCategoryControl, actor, ip, fmt.Sprintf("诊断失败 %s (%v)", sanitizeAuditURL(cleanURL), err), false)
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error":   "probe_failed",
@@ -1893,16 +1937,32 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 		if caller == "" {
 			caller = "probe"
 		}
-		if tk, tkErr := s.tickets.IssueTicket(auth.TicketOptions{
+		var fallbackURL string
+		if keptTabID == "" && uiMode == store.UIModeImmersive {
+			// Inspectors without target notifications can still match the requested URL.
+			fallbackURL = cleanURL
+		}
+		tk, tkErr := s.tickets.IssueTicket(auth.TicketOptions{
+			TabID:        keptTabID,
+			TargetURL:    fallbackURL,
 			OperatorID:   caller,
 			WorkspaceKey: wsID.WorkspaceKey,
 			Namespace:    wsID.Namespace,
 			UserID:       wsID.UserID,
 			UIMode:       uiMode,
 			ReqID:        lifecycle.NewReqID(),
-		}); tkErr == nil {
-			res.LaunchPath = "/launch?ticket=" + url.QueryEscape(tk.Token)
+		})
+		if tkErr != nil {
+			if keptTabID != "" && rt.tabs != nil {
+				rt.tabs.clearPendingOpen(keptTabID)
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket_issue_failed"})
+			return
 		}
+		if rt.tabs != nil && uiMode == store.UIModeImmersive {
+			rt.tabs.reserveHandoff(keptTabID, tk.ExpiresAt)
+		}
+		res.LaunchPath = "/launch?ticket=" + url.QueryEscape(tk.Token)
 	}
 
 	s.store.RecordAudit(
@@ -1950,7 +2010,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	targetURL := tk.TargetURL
 	var extraQueryURL bool
-	if targetURL == "" {
+	if targetURL == "" && tk.TabID == "" {
 		if qURL := strings.TrimSpace(r.URL.Query().Get("url")); qURL != "" {
 			clean, err := cdp.ValidateTargetURL(qURL, pol.AllowPrivateURLs)
 			if err != nil {
@@ -1994,7 +2054,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	reqID := tk.ReqID
 	if uiMode == store.UIModeImmersive && s.immersiveEnabledFor(rt.tabs) {
-		shellNext := buildShellRedirectURL(targetURL, "")
+		shellNext := buildShellRedirectURL(targetURL, tk.TabID)
 		if tk.WakeTriggered && !extraQueryURL {
 			snap, _, unsub := rt.mgr.SubscribeWake(reqID)
 			unsub()
@@ -2350,6 +2410,41 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	taggedReq := r.WithContext(proxy.WithWorkspaceKey(r.Context(), rt.id.WorkspaceKey))
 	rt.px.ServeHTTP(w, taggedReq)
+}
+
+// Legacy wake/sleep calls may omit the body. Reject malformed input before
+// an empty or partially decoded user ID can select the shared workspace.
+func decodeOptionalControlBody(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	defer r.Body.Close()
+	const maxBody = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxBody {
+		return errors.New("control body exceeds 64 KiB")
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] != '{' {
+		return errors.New("expected a JSON object")
+	}
+	// encoding/json accepts null for a string, leaving its zero value.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for name, value := range fields {
+		if (strings.EqualFold(name, "userId") || strings.EqualFold(name, "operatorId")) && string(value) == "null" {
+			return fmt.Errorf("%s must be a string", name)
+		}
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 func decodeJSONBody(r *http.Request, dst any) error {

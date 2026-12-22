@@ -512,3 +512,43 @@ func TestProprietaryFontCatalogSourceLinksNoFileScheme(t *testing.T) {
 		}
 	}
 }
+
+func TestUploadBatchRollsBackReplacementsAndInserts(t *testing.T) {
+	dir := t.TempDir()
+	makeFont := func(name string) []byte {
+		return buildMinimalSFNT(sfntMagicTrueType, []syntheticNameRec{
+			{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 1, value: name},
+		})
+	}
+	original := makeFont("Original")
+	if _, err := SaveCustomFont(dir, "a.ttf", bytes.NewReader(original), MaxFontFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	next := makeFont("Changed")
+	batch, err := NewUploadBatch(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.Close()
+	for _, name := range []string{"a.ttf", "b.ttf"} {
+		if _, err := batch.Add(name, bytes.NewReader(next)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveErr := errors.New("simulated revision write failure")
+	err = batch.Commit(func() error {
+		if n := len(ScanInventory(dir).CustomFiles); n != 2 {
+			t.Errorf("expected both files during commit, got %d", n)
+		}
+		return saveErr
+	})
+	if !errors.Is(err, saveErr) {
+		t.Fatalf("expected persistence failure, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, CustomSubdir, "a.ttf")); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("original file was not restored: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, CustomSubdir, "b.ttf")); !os.IsNotExist(err) {
+		t.Fatalf("new file was not rolled back: %v", err)
+	}
+}

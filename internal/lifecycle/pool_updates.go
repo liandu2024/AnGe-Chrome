@@ -80,6 +80,10 @@ func (p *PoolManager) RefreshTargetBrowserImageID(ctx context.Context) string {
 		return p.TargetBrowserImageID()
 	}
 	info, err := imgCtrl.InspectImage(ctx, p.BrowserImageRef())
+	if errors.Is(err, dockerctl.ErrImageNotFound) {
+		p.SetTargetBrowserImageID("")
+		return ""
+	}
 	if err != nil || strings.TrimSpace(info.ID) == "" {
 		return p.TargetBrowserImageID()
 	}
@@ -194,7 +198,7 @@ func (p *PoolManager) WorkspaceImageSyncSummary(ctx context.Context, targetImage
 			_, inst := p.resolveManagedContainerWorkspace(mc)
 			if inst != nil {
 				isRunning := running || inst.Manager.State() != StateSleeping
-				if isRunning && inst.Manager.ActiveWS() > 0 {
+				if isRunning && inst.Manager.inUse() {
 					sum.ActiveUsingOld++
 				}
 			}
@@ -223,7 +227,7 @@ func (p *PoolManager) WorkspaceImageSyncSummary(ctx context.Context, targetImage
 			continue
 		}
 		sum.PendingSleep++
-		if inst.Manager.ActiveWS() > 0 {
+		if inst.Manager.inUse() {
 			sum.ActiveUsingOld++
 		}
 	}
@@ -231,8 +235,8 @@ func (p *PoolManager) WorkspaceImageSyncSummary(ctx context.Context, targetImage
 }
 
 // ReconcileImageUpdate smoothly upgrades idle and sleeping workspace containers to targetImageID:
-//   - Running containers with ActiveWS > 0 are NEVER stopped or removed (counted in ActiveUsingOld & PendingSleep).
-//   - Running containers with ActiveWS == 0 flush cookies via CDP.CloseBrowser, stop gracefully, and remove the old
+//   - Streams, tasks and keepalive protect running containers (counted in ActiveUsingOld & PendingSleep).
+//   - Idle, unprotected containers flush cookies via CDP.CloseBrowser, stop gracefully, and remove the old
 //     container shell while preserving the host /config directory intact.
 //   - Exited sleeping containers on an older ImageID have their stale container shell removed (preserving /config)
 //     so their next wake immediately provisions from targetImageID.
@@ -271,16 +275,16 @@ func (p *PoolManager) ReconcileImageUpdate(ctx context.Context, targetImageID st
 			}
 
 			wsID, inst := p.resolveManagedContainerWorkspace(mc)
-			var activeWS int64
+			var busy bool
 			mgrRunning := false
 			if inst != nil {
-				activeWS = inst.Manager.ActiveWS()
+				busy = inst.Manager.inUse()
 				mgrRunning = inst.Manager.State() != StateSleeping
 			}
 			isRunning := st.Running || mgrRunning
 
 			// Strictly never interrupt active user sessions!
-			if isRunning && activeWS > 0 {
+			if isRunning && busy {
 				sum.Total++
 				sum.ActiveUsingOld++
 				sum.PendingSleep++
@@ -288,7 +292,7 @@ func (p *PoolManager) ReconcileImageUpdate(ctx context.Context, targetImageID st
 			}
 
 			if isRunning && wsID.WorkspaceKey != "" {
-				if cleanErr := p.CleanupWorkspaceContainer(ctx, wsID); cleanErr == nil {
+				if cleanErr := p.cleanupWorkspaceContainer(ctx, wsID, true); cleanErr == nil {
 					sum.ReconciledIdle++
 				} else {
 					sum.Total++
@@ -336,15 +340,15 @@ func (p *PoolManager) ReconcileImageUpdate(ctx context.Context, targetImageID st
 		}
 
 		inst, hasInst := p.Get(id.WorkspaceKey)
-		var activeWS int64
+		var busy bool
 		mgrRunning := false
 		if hasInst {
-			activeWS = inst.Manager.ActiveWS()
+			busy = inst.Manager.inUse()
 			mgrRunning = inst.Manager.State() != StateSleeping
 		}
 		isRunning := st.Running || mgrRunning
 
-		if isRunning && activeWS > 0 {
+		if isRunning && busy {
 			sum.Total++
 			sum.ActiveUsingOld++
 			sum.PendingSleep++
@@ -352,7 +356,7 @@ func (p *PoolManager) ReconcileImageUpdate(ctx context.Context, targetImageID st
 		}
 
 		if isRunning {
-			if cleanErr := p.CleanupWorkspaceContainer(ctx, id); cleanErr == nil {
+			if cleanErr := p.cleanupWorkspaceContainer(ctx, id, true); cleanErr == nil {
 				sum.ReconciledIdle++
 			} else {
 				sum.Total++

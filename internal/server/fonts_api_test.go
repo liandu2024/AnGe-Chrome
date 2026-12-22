@@ -807,3 +807,40 @@ func TestAdminFontsFrontendSubtabKeysDrawerAndStitchMetadataContract(t *testing.
 		}
 	}
 }
+
+func TestFontBatchRejectsInvalidPartBeforeCommit(t *testing.T) {
+	s, _, _, _, _ := newFontsTestServer(t, false)
+	before := s.store.GetSettings().FontRevision
+	good := buildTestSFNT("OTTO", []syntheticNameRec{{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 1, text: "Batch Sans", utf16BE: true}})
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{{"good.otf", good}, {"empty.otf", nil}} {
+		part, err := writer.CreateFormFile("file", file.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(file.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/admin/api/fonts/upload", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	w := httptest.NewRecorder()
+	s.handleAdminFontsUpload(w, req)
+	if w.Code != 400 {
+		t.Fatalf("unexpected response %d %s", w.Code, w.Body.String())
+	}
+	_, err := os.Stat(filepath.Join(s.cfg.FontsDir, "custom", "good.otf"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err == nil || before != s.store.GetSettings().FontRevision {
+		t.Errorf("failed batch changed disk or font revision: %v", s.store.GetSettings().FontRevision)
+	}
+}

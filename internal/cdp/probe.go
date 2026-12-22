@@ -26,6 +26,7 @@ type ProbeOptions struct {
 	ProxyServer    string
 	AllowedProxies []string
 	KeepTab        bool
+	OnKeepTab      func(string) `json:"-"` // Synchronous notification before navigating the persistent target.
 }
 
 // FailedRequest records a failed network subresource or HTTP >= 400 response during probing.
@@ -180,6 +181,9 @@ func (c *Client) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, er
 		targetID = createTargetRes.TargetID
 	}
 
+	if opts.KeepTab && opts.OnKeepTab != nil {
+		opts.OnKeepTab(targetID)
+	}
 	if pageWSURL == "" {
 		pageWSURL = c.resolvePageWSURL(ctx, targetID)
 	}
@@ -364,7 +368,10 @@ func (c *Client) runPageProbe(
 		screenshotB64 = shotRes.Data
 	}
 
-	ok := col.navError == "" && ((col.status >= 200 && col.status < 400) || (col.status == 0 && len(col.failedRequests) == 0))
+	ok := col.navError == "" && col.status >= 200 && col.status < 400
+	if col.status == 0 && col.navError == "" {
+		col.addFailedRequest(FailedRequest{URL: cleanURL, Type: "Document", ErrorText: "no main document HTTP response received"})
+	}
 
 	return &ProbeResult{
 		OK:               ok,

@@ -2130,6 +2130,7 @@ func (s *Store) BumpFontRevision(fallbackReset string, allowedFallbacks []string
 		return RuntimeSettings{}, ErrStatelessReadOnly
 	}
 	prev := s.state.Settings
+	prevAudit := s.state.Audit
 	if s.state.Settings.FontRevision < 0 {
 		s.state.Settings.FontRevision = 0
 	}
@@ -2155,6 +2156,7 @@ func (s *Store) BumpFontRevision(fallbackReset string, allowedFallbacks []string
 	}
 	if err := s.saveLocked(); err != nil {
 		s.state.Settings = prev
+		s.state.Audit = prevAudit
 		return RuntimeSettings{}, err
 	}
 	out := s.state.Settings

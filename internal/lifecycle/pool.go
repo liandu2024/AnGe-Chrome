@@ -26,7 +26,7 @@ import (
 )
 
 // CapacityReachedError is returned when active browser containers reach maxActiveBrowsers
-// and all active containers currently hold live WebSocket connections (activeWs > 0).
+// and all occupied slots are protected or still transitioning.
 type CapacityReachedError struct {
 	Active    int `json:"active"`
 	MaxActive int `json:"maxActive"`
@@ -342,14 +342,14 @@ func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 		return nil
 	}
 
-	candidates := make([]string, 0, 2)
-	if gw := strings.TrimSpace(p.cfg.GatewayContainer); gw != "" {
-		candidates = append(candidates, gw)
-	}
-	if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
-		hn = strings.TrimSpace(hn)
-		if len(candidates) == 0 || candidates[0] != hn {
-			candidates = append(candidates, hn)
+	gateway := strings.TrimSpace(p.cfg.GatewayContainer)
+	var candidates []string
+	if gateway != "" {
+		candidates = append(candidates, gateway)
+		if hn, err := os.Hostname(); err == nil {
+			if hn = strings.TrimSpace(hn); hn != "" && hn != gateway {
+				candidates = append(candidates, hn)
+			}
 		}
 	}
 
@@ -367,6 +367,9 @@ func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if inspected == nil && lastErr != nil {
+		return fmt.Errorf("inspect gateway mounts: %w", lastErr)
+	}
 	if inspected != nil {
 		cleanDataDst := filepath.Clean(strings.TrimSpace(p.cfg.DataDir))
 		cleanInitDst := filepath.Clean(strings.TrimSpace(p.cfg.InitScriptsDir))
@@ -409,6 +412,12 @@ func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 		}
 	}
 
+	// A gateway path such as /data is not a Docker host path. Do not cache
+	// local fallbacks after failed discovery in a container deployment.
+	if p.hostDataDir == "" && gateway != "" {
+		return fmt.Errorf("gateway data mount %q not found, set ANGE_CHROME_HOST_DATA_DIR", p.cfg.DataDir)
+	}
+
 	// Local/non-container fallback when DataDir is a local filesystem path
 	if strings.TrimSpace(p.cfg.DataDir) != "" {
 		cleanLocal := filepath.Clean(p.cfg.DataDir)
@@ -431,15 +440,14 @@ func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 		p.hostFontsDir = filepath.Join(p.hostDataDir, "fonts")
 	}
 	p.refreshEmbeddedHostInitLocked()
-	if inspected == nil && lastErr != nil {
-		return lastErr
-	}
 	return nil
 }
 
 // Reconcile discovers existing managed containers (ange.chrome.managed=true) and persisted workspace records on startup.
 func (p *PoolManager) Reconcile(ctx context.Context) error {
-	_ = p.ResolveHostMounts(ctx)
+	if err := p.ResolveHostMounts(ctx); err != nil {
+		return err
+	}
 	_ = p.RefreshTargetBrowserImageID(ctx)
 
 	// 1. Restore persisted workspace records so /admin overview immediately lists known workspaces.
@@ -743,13 +751,16 @@ func (p *PoolManager) EnsureAwake(ctx context.Context, id store.WorkspaceIdentit
 		p.slotMu.Unlock()
 		return nil, err
 	}
-	// Pre-trigger wake under slotMu so State transitions to WAKING immediately before releasing slotMu.
+	if reqID == "" {
+		reqID = NewReqID()
+	}
+	var fl *wakeFlight
 	if inst.Manager.State() != StateReady {
-		reqID, _ = inst.Manager.TriggerWake(reqID, "")
+		fl = inst.Manager.reserveWake(reqID)
 	}
 	p.slotMu.Unlock()
 
-	if err := inst.Manager.EnsureAwake(ctx, reqID, targetURL); err != nil {
+	if err := inst.Manager.finishWakeRequest(ctx, reqID, targetURL, fl); err != nil {
 		return inst, err
 	}
 	return inst, nil
@@ -771,21 +782,23 @@ func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceI
 	}
 	inst.setTargetUIMode(cleanMode)
 
-	_ = p.ResolveHostMounts(ctx)
+	if err := p.ResolveHostMounts(ctx); err != nil {
+		return nil, err
+	}
 
 	// If this workspace is already running/READY, check if its policy_dir mount, kiosk_mode, scrollbar_style, font_config, and app launcher token match.
 	// Switching between standard, immersive+fullscreen, immersive+crop, and immersive+app keeps kiosk_mode=false (zero recreate
 	// on modern containers with APP_LAUNCHER_TOKEN); spec mismatches gracefully flush cookies via SleepNow and recreate preserving /config.
 	if inst.Manager.State() != StateSleeping {
-		needRecreate := false
+		needRecreate, modeChange := false, false
 		if st, inspErr := p.docker.InspectContainer(ctx, id.ContainerName); inspErr == nil {
 			lPort, lTok := extractAppLauncherEnv(st.Env, p.configuredAppLauncherPort())
 			inst.setContainerMeta(true, cleanMode)
-			checkImageID := st.ImageID
-			if inst.Manager.ActiveWS() > 0 {
-				checkImageID = ""
-			}
-			if !p.ensureContainerMatchesSpec(id, cleanMode, st.Labels, st.Env, checkImageID, true) {
+			// Apply explicit kiosk transitions, but defer image and style updates
+			// until the active session has ended.
+			modeChange = normalizeKioskLabel(st.Labels[dockerctl.LabelKioskMode]) != p.expectedKioskLabel(id.Namespace, cleanMode) ||
+				(p.wantAppLauncherForMode(id.Namespace, cleanMode) && lTok == "")
+			if modeChange || (!inst.Manager.inUse() && !p.ensureContainerMatchesSpec(id, cleanMode, st.Labels, st.Env, st.ImageID, true)) {
 				needRecreate = true
 			} else {
 				inst.setAppLauncher(lPort, lTok)
@@ -801,7 +814,9 @@ func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceI
 			}
 		}
 		if needRecreate {
-			_, _ = inst.Manager.SleepNow(ctx)
+			if _, err := inst.Manager.sleep(ctx, !modeChange); err != nil && !errors.Is(err, errWorkspaceBusy) {
+				return nil, err
+			}
 		}
 	}
 
@@ -839,7 +854,7 @@ func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceI
 				}
 			}
 			activeList = append(activeList, other)
-			if st == StateReady && other.Manager.ActiveWS() == 0 {
+			if st == StateReady && !other.Manager.inUse() {
 				idleCandidates = append(idleCandidates, other)
 			}
 		}
@@ -855,7 +870,7 @@ func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceI
 			}
 		}
 
-		// Pick LRU victim: activeWs == 0 with earliest LastActiveTime
+		// Pick the oldest unprotected workspace.
 		sort.Slice(idleCandidates, func(i, j int) bool {
 			ti := idleCandidates[i].Manager.LastActiveTime()
 			tj := idleCandidates[j].Manager.LastActiveTime()
@@ -865,7 +880,10 @@ func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceI
 			return idleCandidates[i].Identity.WorkspaceKey < idleCandidates[j].Identity.WorkspaceKey
 		})
 		victim := idleCandidates[0]
-		if _, err := victim.Manager.SleepNow(ctx); err != nil {
+		if _, err := victim.Manager.sleep(ctx, true); err != nil {
+			if errors.Is(err, errWorkspaceBusy) {
+				continue
+			}
 			return nil, fmt.Errorf("LRU evict idle workspace %s failed: %w", victim.Identity.WorkspaceKey, err)
 		}
 	}
@@ -1091,9 +1109,9 @@ func (p *PoolManager) ensureContainerMatchesSpec(id store.WorkspaceIdentity, tar
 
 // ReconcileRuntimeContainersForNamespaces checks initialized workspaces belonging to namespaces
 // (or all namespaces if empty) against current scrollbarStyle / fontFallback / fontRevision specs:
-//   - Idle running containers (ActiveWS == 0) whose spec changed are gracefully stopped & removed
+//   - Idle, unprotected running containers whose spec changed are gracefully stopped & removed
 //     (flushing cookies via CDP.CloseBrowser and preserving /config) so next launch provisions fresh.
-//   - Active running containers (ActiveWS > 0) are never interrupted; activeAffected counts them.
+//   - Browsers in use by streams, tasks or keepalive are counted in activeAffected and deferred.
 //   - Sleeping exited containers will automatically recreate on next wake via ensureWorkspaceContainerProvisioned.
 func (p *PoolManager) ReconcileRuntimeContainersForNamespaces(ctx context.Context, namespaces ...string) (reconciledIdle int, activeAffected int) {
 	allowAll := len(namespaces) == 0
@@ -1126,19 +1144,23 @@ func (p *PoolManager) ReconcileRuntimeContainersForNamespaces(ctx context.Contex
 		if !isRunning {
 			continue
 		}
-		if inst.Manager.ActiveWS() > 0 {
+		if inst.Manager.inUse() {
 			activeAffected++
 			continue
 		}
-		if err := p.CleanupWorkspaceContainer(ctx, inst.Identity); err == nil {
+		if err := p.cleanupWorkspaceContainer(ctx, inst.Identity, true); err == nil {
 			reconciledIdle++
+		} else if errors.Is(err, errWorkspaceBusy) {
+			activeAffected++
 		}
 	}
 	return reconciledIdle, activeAffected
 }
 
 func (p *PoolManager) ensureWorkspaceContainerProvisioned(ctx context.Context, inst *WorkspaceInstance) error {
-	_ = p.ResolveHostMounts(ctx)
+	if err := p.ResolveHostMounts(ctx); err != nil {
+		return err
+	}
 	p.ensureNamespacePolicyFileBestEffort(inst.Identity.Namespace)
 
 	targetMode := inst.UIMode()
@@ -1375,8 +1397,16 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 // CleanupWorkspaceContainer stops and removes the Docker container for workspaceKey without touching
 // the user's persistent /config host directory; next launch will recreate the container on demand.
 func (p *PoolManager) CleanupWorkspaceContainer(ctx context.Context, id store.WorkspaceIdentity) error {
+	return p.cleanupWorkspaceContainer(ctx, id, false)
+}
+
+// Keep removal serialized with allocation so a wake cannot reuse a container
+// between StopContainer and RemoveContainer.
+func (p *PoolManager) cleanupWorkspaceContainer(ctx context.Context, id store.WorkspaceIdentity, onlyIdle bool) error {
+	p.slotMu.Lock()
+	defer p.slotMu.Unlock()
 	if inst, ok := p.Get(id.WorkspaceKey); ok {
-		if _, err := inst.Manager.SleepNow(ctx); err != nil {
+		if _, err := inst.Manager.sleep(ctx, onlyIdle); err != nil {
 			return err
 		}
 		inst.Manager.ResetSleeping()

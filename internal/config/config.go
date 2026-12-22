@@ -237,6 +237,12 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		tpl.NanoCPUs = nanoCPUs
 	}
 
+	// An explicit empty value opts a native gateway out of Docker mount
+	// discovery. An unset value keeps the normal Compose gateway name.
+	gatewayContainer, set := lookup("ANGE_CHROME_GATEWAY_CONTAINER")
+	if !set {
+		gatewayContainer = "ange-chrome-gateway"
+	}
 	cfg := &Config{
 		Listen:              getStr("LISTEN", ":8080"),
 		TLSListen:           getStr("TLS_LISTEN", ""),
@@ -254,7 +260,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		DockerAddr:          getStr("DOCKER_ADDR", "socket-proxy:2375"),
 		DockerAPIVersion:    getStr("DOCKER_API_VERSION", "v1.45"),
 		TargetContainer:     getStr("TARGET_CONTAINER", "ange-chrome-browser"),
-		GatewayContainer:    getStr("GATEWAY_CONTAINER", "ange-chrome-gateway"),
+		GatewayContainer:    strings.TrimSpace(gatewayContainer),
 		UpstreamAddr:        getStr("UPSTREAM_ADDR", defaultUpstream),
 		UpstreamUser:        getStr("UPSTREAM_USER", "ange"),
 		CDPAddr:             getStr("CDP_ADDR", "127.0.0.1:9222"),

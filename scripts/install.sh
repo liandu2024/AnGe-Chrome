@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AnGe-Chrome v0.3.0 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
+# AnGe-Chrome v0.3.1 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
 # ==============================================================================
 set -euo pipefail
 
@@ -654,6 +654,8 @@ fi
 log_info "Starting AnGe-Chrome stack in ${DEPLOY_DIR}..."
 (
   cd "${DEPLOY_DIR}"
+  # Pool mode creates containers through the Engine API, which needs a local image.
+  docker compose --profile legacy-single pull --policy missing browser
   docker compose up -d
 )
 
@@ -663,7 +665,7 @@ FINAL_TLS_HOST="$(grep -E '^ANGE_CHROME_TLS_HOSTS=' "$ENV_FILE" | tail -n1 | cut
 DISPLAY_HOST="${FINAL_TLS_HOST:-127.0.0.1}"
 HTTPS_SCHEME="https"
 
-log_info "AnGe-Chrome v0.3.0 deployment complete!"
+log_info "AnGe-Chrome v0.3.1 deployment complete!"
 printf '  - Deploy directory : %s\n' "${DEPLOY_DIR}"
 printf '  - Gateway Data Dir : %s/data/gateway\n' "${DEPLOY_DIR}"
 printf '  - Fonts Dir        : %s/data/fonts\n' "${DEPLOY_DIR}"

@@ -329,12 +329,17 @@ func (m *Manager) refreshLocalDockerState(ctx context.Context) {
 
 	// 2. Inspect local BROWSER_IMAGE metadata and sync PoolManager's targetImageID
 	if m.imgCtrl != nil {
-		if info, err := m.imgCtrl.InspectImage(ctx, m.browserImageRef); err == nil && strings.TrimSpace(info.ID) != "" {
+		info, err := m.imgCtrl.InspectImage(ctx, m.browserImageRef)
+		missing := errors.Is(err, dockerctl.ErrImageNotFound)
+		if missing || (err == nil && strings.TrimSpace(info.ID) != "") {
+			if missing {
+				info = dockerctl.ImageInfo{}
+			}
 			m.mu.Lock()
 			m.localImage = info
-			m.hasLocalImage = true
+			m.hasLocalImage = !missing
 			if m.hasRemoteChrome {
-				m.chromeUpdateAvail = !CompareLocalAndRemote(info, m.remoteChrome)
+				m.chromeUpdateAvail = missing || !CompareLocalAndRemote(info, m.remoteChrome)
 			}
 			m.mu.Unlock()
 			if m.pool != nil {
@@ -542,7 +547,6 @@ func (m *Manager) StartChromeUpdateWithActor(trigger, actor, ip string) error {
 	m.mu.RLock()
 	alreadyUpdating := m.chromeUpdating
 	hasRemote := m.hasRemoteChrome
-	hasLocal := m.hasLocalImage
 	m.mu.RUnlock()
 	if alreadyUpdating {
 		return ErrUpdateInProgress
@@ -552,7 +556,8 @@ func (m *Manager) StartChromeUpdateWithActor(trigger, actor, ip string) error {
 		checkCtx, cancel := context.WithTimeout(m.bgCtx, 20*time.Second)
 		_, _ = m.checkInternal(checkCtx, TargetChrome, actor, ip, true)
 		cancel()
-	} else if !hasLocal {
+	} else {
+		// The cached tag may have been removed since the last check.
 		refreshCtx, cancel := context.WithTimeout(m.bgCtx, 5*time.Second)
 		m.refreshLocalDockerState(refreshCtx)
 		cancel()

@@ -217,7 +217,7 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		Version       string `json:"version"`
 	}
 	_ = json.Unmarshal(bootBytes, &bootData)
-	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.3.0" {
+	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.3.1" {
 		t.Fatalf("unexpected initial bootstrap: %+v", bootData)
 	}
 
