@@ -808,3 +808,69 @@ func TestReloadWorkspace_RecoversFromNotAttachedToActivePage(t *testing.T) {
 		t.Fatalf("expected detached tab tab-detached closed after replacement, got %q", closedID)
 	}
 }
+
+func TestTelemetryCollector_BootstrapFailureNoDeadlockAndCanceledIgnored(t *testing.T) {
+	// 1. Bootstrap failure (server closes WS immediately after upgrade) must NOT deadlock EnsureStarted / StopAndRelease.
+	var failSrv *testpipe.Server
+	failSrv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/version":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"Browser":              "Chrome/136.0.0.0",
+				"webSocketDebuggerUrl": buildCDPTelTestURL("ws", failSrv.HostPort, "/devtools/browser/drop"),
+			})
+		case "/devtools/browser/drop":
+			sc, err := upgradeMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			_ = sc.Close()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer failSrv.Close()
+
+	cliFail := NewClientWithDialer(failSrv.HostPort, true, failSrv.Listener.DialContext)
+	defer cliFail.Close()
+	tcFail := cliFail.Telemetry()
+
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := tcFail.EnsureStarted(ctx)
+		tcFail.StopAndRelease()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected EnsureStarted to fail when browser WS closes during bootstrap")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("EnsureStarted / StopAndRelease deadlocked on bootstrap WS failure")
+	}
+
+	// 2. Normal browser cancellation (canceled=true, empty blockedReason) must NOT inflate FailCount.
+	tc := NewTelemetryCollector(cliFail)
+	reqRaw, _ := json.Marshal(map[string]any{
+		"requestId": "req-cancel",
+		"timestamp": 10.0,
+		"type":      "Fetch",
+		"request":   map[string]any{"url": "https://cancel.example.com/api"},
+	})
+	failRaw, _ := json.Marshal(map[string]any{
+		"requestId": "req-cancel",
+		"timestamp": 10.05,
+		"type":      "Fetch",
+		"errorText": "net::ERR_ABORTED",
+		"canceled":  true,
+	})
+	tc.handleRequestWillBeSent("sess-1", json.RawMessage(reqRaw))
+	tc.handleLoadingFailed("sess-1", json.RawMessage(failRaw))
+	snap := tc.Snapshot(0)
+	if len(snap.Domains) != 1 || snap.Domains[0].FailCount != 0 {
+		t.Fatalf("expected user/navigation canceled request to keep FailCount=0, got %+v", snap.Domains)
+	}
+}

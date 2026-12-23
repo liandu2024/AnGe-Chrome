@@ -87,6 +87,8 @@ type telemetryRPCResp struct {
 	err    error
 }
 
+const maxTelemetryEventQueueSize = 4096
+
 type telemetryEvent struct {
 	sessionID string
 	method    string
@@ -96,12 +98,16 @@ type telemetryEvent struct {
 type telemetryEventQueue struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
-	items  []telemetryEvent
+	ring   []telemetryEvent
+	head   int
+	count  int
 	closed bool
 }
 
 func newTelemetryEventQueue() *telemetryEventQueue {
-	q := &telemetryEventQueue{}
+	q := &telemetryEventQueue{
+		ring: make([]telemetryEvent, maxTelemetryEventQueueSize),
+	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
 }
@@ -109,7 +115,15 @@ func newTelemetryEventQueue() *telemetryEventQueue {
 func (q *telemetryEventQueue) push(ev telemetryEvent) {
 	q.mu.Lock()
 	if !q.closed {
-		q.items = append(q.items, ev)
+		if q.count == len(q.ring) {
+			// Bounded ring: evict oldest event so high-traffic pages never OOM.
+			q.ring[q.head] = ev
+			q.head = (q.head + 1) % len(q.ring)
+		} else {
+			tail := (q.head + q.count) % len(q.ring)
+			q.ring[tail] = ev
+			q.count++
+		}
 		q.cond.Signal()
 	}
 	q.mu.Unlock()
@@ -118,18 +132,16 @@ func (q *telemetryEventQueue) push(ev telemetryEvent) {
 func (q *telemetryEventQueue) pop() (telemetryEvent, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for len(q.items) == 0 && !q.closed {
+	for q.count == 0 && !q.closed {
 		q.cond.Wait()
 	}
-	if len(q.items) == 0 {
+	if q.count == 0 {
 		return telemetryEvent{}, false
 	}
-	ev := q.items[0]
-	q.items[0] = telemetryEvent{}
-	q.items = q.items[1:]
-	if len(q.items) == 0 {
-		q.items = nil
-	}
+	ev := q.ring[q.head]
+	q.ring[q.head] = telemetryEvent{}
+	q.head = (q.head + 1) % len(q.ring)
+	q.count--
 	return ev, true
 }
 
@@ -137,6 +149,11 @@ func (q *telemetryEventQueue) close() {
 	q.mu.Lock()
 	if !q.closed {
 		q.closed = true
+		for i := range q.ring {
+			q.ring[i] = telemetryEvent{}
+		}
+		q.head = 0
+		q.count = 0
 		q.cond.Broadcast()
 	}
 	q.mu.Unlock()
@@ -146,6 +163,7 @@ type telemetryConn struct {
 	collector *TelemetryCollector
 	ws        *wsConn
 
+	published atomic.Bool
 	nextID    atomic.Int64
 	pendingMu sync.Mutex
 	pending   map[int]chan telemetryRPCResp
@@ -193,6 +211,7 @@ func (tc *telemetryConn) closeWithError(cause error, notifyCollector bool) {
 			cause = errors.New("cdp telemetry connection closed")
 		}
 		tc.events.close()
+		_ = tc.ws.setDeadline(time.Now().Add(100 * time.Millisecond))
 		_ = tc.ws.writeFrame(0x8, nil)
 		_ = tc.ws.Close()
 
@@ -205,7 +224,7 @@ func (tc *telemetryConn) closeWithError(cause error, notifyCollector bool) {
 		tc.pendingMu.Unlock()
 
 		close(tc.done)
-		if notifyCollector && tc.collector != nil {
+		if notifyCollector && tc.published.Load() && tc.collector != nil {
 			tc.collector.onConnDropped(tc)
 		}
 	})
@@ -462,11 +481,15 @@ func (tc *telemetryConn) eventLoop() {
 type TelemetryCollector struct {
 	client *Client
 
-	connMu sync.Mutex
-	conn   *telemetryConn
+	startMu sync.Mutex // serializes EnsureStarted bootstrap outside connMu to prevent re-entrant deadlocks
+
+	connMu  sync.Mutex
+	conn    *telemetryConn
+	stopGen uint64
 
 	mu          sync.RWMutex
 	seq         uint64
+	clearGen    uint64
 	domains     map[string]*DomainTelemetry
 	inFlight    map[string]inFlightTelemetryReq // key: sessionID + "\x00" + requestID
 	pageTargets map[string]*trackedPageTarget
@@ -493,12 +516,17 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 	if c == nil || c.client == nil {
 		return errors.New("cdp telemetry client is nil")
 	}
-	c.connMu.Lock()
-	defer c.connMu.Unlock()
 
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+
+	c.connMu.Lock()
 	if c.conn != nil && !c.conn.isClosed() {
+		c.connMu.Unlock()
 		return nil
 	}
+	gen := c.stopGen
+	c.connMu.Unlock()
 
 	wsURL, err := c.client.browserWSURL(ctx)
 	if err != nil {
@@ -510,6 +538,8 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 	}
 	_ = ws.setDeadline(time.Time{})
 
+	// Bootstrap all initial CDP RPCs completely outside connMu (tc.published is false so closeWithError
+	// can never re-enter connMu via onConnDropped).
 	tc := newTelemetryConn(c, ws)
 	if err := tc.callRPC(ctx, "", "Target.setAutoAttach", map[string]any{
 		"autoAttach":             true,
@@ -520,9 +550,12 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 		return err
 	}
 
-	_ = tc.callRPC(ctx, "", "Target.setDiscoverTargets", map[string]any{
+	if err := tc.callRPC(ctx, "", "Target.setDiscoverTargets", map[string]any{
 		"discover": true,
-	}, nil)
+	}, nil); err != nil && ctx.Err() != nil {
+		tc.closeWithError(err, false)
+		return err
+	}
 
 	var targetsRes struct {
 		TargetInfos []struct {
@@ -532,33 +565,56 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 			URL      string `json:"url"`
 		} `json:"targetInfos"`
 	}
-	if err := tc.callRPC(ctx, "", "Target.getTargets", nil, &targetsRes); err == nil {
-		for _, t := range targetsRes.TargetInfos {
-			if t.Type == "page" {
-				c.upsertPageTarget(t.TargetID, t.URL, t.Title)
-			}
-			if !isTelemetryEligibleTargetType(t.Type) || strings.TrimSpace(t.TargetID) == "" {
-				continue
-			}
-			if tc.hasTargetAttached(t.TargetID) {
-				continue
-			}
-			var attachRes struct {
-				SessionID string `json:"sessionId"`
-			}
-			if aErr := tc.callRPC(ctx, "", "Target.attachToTarget", map[string]any{
-				"targetId": t.TargetID,
-				"flatten":  true,
-			}, &attachRes); aErr == nil && strings.TrimSpace(attachRes.SessionID) != "" {
-				tc.enableSessionNetwork(ctx, attachRes.SessionID, t.TargetID, t.Type)
-			}
+	if err := tc.callRPC(ctx, "", "Target.getTargets", nil, &targetsRes); err != nil {
+		tc.closeWithError(err, false)
+		return err
+	}
+	for _, t := range targetsRes.TargetInfos {
+		if ctx.Err() != nil {
+			tc.closeWithError(ctx.Err(), false)
+			return ctx.Err()
+		}
+		if t.Type == "page" {
+			c.upsertPageTarget(t.TargetID, t.URL, t.Title)
+		}
+		if !isTelemetryEligibleTargetType(t.Type) || strings.TrimSpace(t.TargetID) == "" {
+			continue
+		}
+		if tc.hasTargetAttached(t.TargetID) {
+			continue
+		}
+		var attachRes struct {
+			SessionID string `json:"sessionId"`
+		}
+		if aErr := tc.callRPC(ctx, "", "Target.attachToTarget", map[string]any{
+			"targetId": t.TargetID,
+			"flatten":  true,
+		}, &attachRes); aErr == nil && strings.TrimSpace(attachRes.SessionID) != "" {
+			tc.enableSessionNetwork(ctx, attachRes.SessionID, t.TargetID, t.Type)
+		} else if ctx.Err() != nil {
+			tc.closeWithError(ctx.Err(), false)
+			return ctx.Err()
 		}
 	}
 
 	if tc.isClosed() {
 		return errors.New("cdp telemetry websocket closed during startup")
 	}
+
+	c.connMu.Lock()
+	if c.stopGen != gen || tc.isClosed() {
+		c.connMu.Unlock()
+		tc.closeWithError(errors.New("cdp telemetry stopped during startup"), false)
+		return errors.New("cdp telemetry stopped during startup")
+	}
 	c.conn = tc
+	tc.published.Store(true)
+	c.connMu.Unlock()
+
+	if tc.isClosed() {
+		c.onConnDropped(tc)
+		return errors.New("cdp telemetry websocket closed right after publish")
+	}
 	return nil
 }
 
@@ -585,6 +641,7 @@ func (c *TelemetryCollector) StopAndRelease() {
 		return
 	}
 	c.connMu.Lock()
+	c.stopGen++
 	tc := c.conn
 	c.conn = nil
 	c.connMu.Unlock()
@@ -599,6 +656,7 @@ func (c *TelemetryCollector) StopAndRelease() {
 	c.pageTargets = make(map[string]*trackedPageTarget)
 	c.pageOrder = 0
 	c.seq = 0
+	c.clearGen++
 	c.mu.Unlock()
 
 	c.notifySubscribers()
@@ -614,11 +672,23 @@ func (c *TelemetryCollector) Clear() uint64 {
 	c.domains = make(map[string]*DomainTelemetry)
 	c.inFlight = make(map[string]inFlightTelemetryReq)
 	c.seq++
+	c.clearGen++
 	newSeq := c.seq
 	c.mu.Unlock()
 
 	c.notifySubscribers()
 	return newSeq
+}
+
+// ClearGen returns the monotonically increasing generation bumped on every Clear or StopAndRelease.
+func (c *TelemetryCollector) ClearGen() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	gen := c.clearGen
+	c.mu.RUnlock()
+	return gen
 }
 
 // Subscribe registers an event notification channel signaled whenever telemetry state mutates.
@@ -1174,6 +1244,12 @@ func (c *TelemetryCollector) handleLoadingFailed(sessionID string, rawParams jso
 		return
 	}
 	delete(c.inFlight, key)
+
+	// Routine browser cancellations (SPA route swaps, AbortController, video ABR switch) are not network failures.
+	if ev.Canceled && strings.TrimSpace(ev.BlockedReason) == "" {
+		c.mu.Unlock()
+		return
+	}
 
 	dom := c.getOrCreateDomainLocked(req.domain, nowMs)
 	dom.FailCount++

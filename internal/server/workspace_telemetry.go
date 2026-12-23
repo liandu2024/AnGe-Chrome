@@ -25,6 +25,8 @@ const (
 type workspaceTelemetryResponse struct {
 	State       lifecycle.State       `json:"state"`
 	Seq         uint64                `json:"seq"`
+	Reset       bool                  `json:"reset,omitempty"`
+	SleepInSec  *int64                `json:"sleepInSec,omitempty"`
 	ActiveURL   string                `json:"activeUrl"`
 	ActiveTitle string                `json:"activeTitle"`
 	Domains     []cdp.DomainTelemetry `json:"domains"`
@@ -56,17 +58,20 @@ func sanitizeFallbackTabURL(raw string) string {
 func (s *Server) buildWorkspaceTelemetryPayload(
 	ctx context.Context,
 	rt *workspaceRuntime,
-	state lifecycle.State,
+	snap lifecycle.StatusSnapshot,
 	sinceSeq uint64,
-) workspaceTelemetryResponse {
+	forceReset bool,
+) (workspaceTelemetryResponse, uint64) {
 	empty := workspaceTelemetryResponse{
-		State:       state,
+		State:       snap.State,
 		Seq:         0,
+		Reset:       forceReset || sinceSeq == 0,
+		SleepInSec:  snap.SleepInSec,
 		ActiveURL:   "",
 		ActiveTitle: "",
 		Domains:     []cdp.DomainTelemetry{},
 	}
-	if state != lifecycle.StateReady || rt == nil || rt.cdp == nil {
+	if snap.State != lifecycle.StateReady || rt == nil || rt.cdp == nil {
 		if rt != nil && rt.cdp != nil {
 			if ts, ok := rt.cdp.(cdp.WorkspaceTroubleshooter); ok {
 				if tc := ts.ExistingTelemetry(); tc != nil {
@@ -74,16 +79,18 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 				}
 			}
 		}
-		return empty
+		return empty, 0
 	}
 
 	var tel cdp.TelemetrySnapshot
+	var clearGen uint64
 	tel.Domains = []cdp.DomainTelemetry{}
 	if ts, ok := rt.cdp.(cdp.WorkspaceTroubleshooter); ok {
 		tc := ts.Telemetry()
 		startCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		_ = tc.EnsureStarted(startCtx)
 		cancel()
+		clearGen = tc.ClearGen()
 		tel = tc.Snapshot(sinceSeq)
 	}
 
@@ -108,12 +115,14 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 	}
 
 	return workspaceTelemetryResponse{
-		State:       state,
+		State:       snap.State,
 		Seq:         tel.Seq,
+		Reset:       forceReset || sinceSeq == 0,
+		SleepInSec:  snap.SleepInSec,
 		ActiveURL:   tel.ActiveURL,
 		ActiveTitle: tel.ActiveTitle,
 		Domains:     tel.Domains,
-	}
+	}, clearGen
 }
 
 func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +158,7 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 
 	if !isSSE {
-		payload := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap.State, sinceSeq)
+		payload, _ := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap, sinceSeq, sinceSeq == 0)
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
@@ -174,7 +183,7 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 		s.proxyBridge.Touch(ns)
 	}
 
-	initial := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap.State, sinceSeq)
+	initial, lastClearGen := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap, sinceSeq, true)
 	if err := writeTelemetrySSEFrame(w, initial); err != nil {
 		return
 	}
@@ -212,13 +221,14 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 			}
 			if curSnap.State != lifecycle.StateReady {
 				if curSnap.State != lastState {
-					frame := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap.State, 0)
+					frame, cg := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, 0, true)
 					if err := writeTelemetrySSEFrame(w, frame); err != nil {
 						return
 					}
 					flusher.Flush()
 					lastState = curSnap.State
 					cursorSeq = 0
+					lastClearGen = cg
 					lastURL = ""
 					lastTitle = ""
 				}
@@ -226,11 +236,21 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 			}
 
 			querySince := cursorSeq
+			forceReset := false
 			if lastState != lifecycle.StateReady {
 				querySince = 0
+				forceReset = true
+			} else if curRT != nil && curRT.cdp != nil {
+				if ts, ok := curRT.cdp.(cdp.WorkspaceTroubleshooter); ok {
+					if tc := ts.ExistingTelemetry(); tc != nil && tc.ClearGen() != lastClearGen {
+						querySince = 0
+						forceReset = true
+					}
+				}
 			}
-			cur := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap.State, querySince)
+			cur, curClearGen := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, querySince, forceReset)
 			if curSnap.State != lastState ||
+				curClearGen != lastClearGen ||
 				cur.Seq != cursorSeq ||
 				cur.ActiveURL != lastURL ||
 				cur.ActiveTitle != lastTitle ||
@@ -244,6 +264,7 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 				flusher.Flush()
 				lastState = curSnap.State
 				cursorSeq = cur.Seq
+				lastClearGen = curClearGen
 				lastURL = cur.ActiveURL
 				lastTitle = cur.ActiveTitle
 			}

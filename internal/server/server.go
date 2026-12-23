@@ -103,7 +103,8 @@ type Server struct {
 	aboutIcons    *aboutSiteIconResolver
 	extIcons      *extensionIconResolver
 
-	fontsMu sync.Mutex
+	fontsMu      sync.Mutex
+	policySyncMu sync.Mutex
 
 	wsTabsMu sync.Mutex
 	wsTabs   map[string]*tabRegistry
@@ -659,7 +660,7 @@ func (s *Server) buildSelkiesHeadSnippet(r *http.Request) string {
 	pol := s.effectivePolicy(ns)
 	theme := resolveEffectiveShellTheme(r, "")
 	streamCfg := rt.Stream
-	if embedIsTroubleshootProfile(r) {
+	if s.embedIsTroubleshootProfile(r) {
 		streamCfg = applyTroubleshootStreamSettings(streamCfg)
 	}
 	payload := struct {
@@ -1299,6 +1300,7 @@ func (s *Server) handleAPITickets(w http.ResponseWriter, r *http.Request) {
 		OperatorID       string `json:"operatorId"`
 		Caller           string `json:"caller"`
 		UIMode           string `json:"uiMode"`
+		Profile          string `json:"profile"`
 		Lang             string `json:"lang"`
 		Theme            string `json:"theme"`
 		WakeNow          *bool  `json:"wakeNow"`
@@ -1440,6 +1442,7 @@ func (s *Server) handleAPITickets(w http.ResponseWriter, r *http.Request) {
 		Namespace:     wsID.Namespace,
 		UserID:        wsID.UserID,
 		UIMode:        uiMode,
+		Profile:       normalizeSessionProfile(body.Profile),
 		ReqID:         reqID,
 		Lang:          cleanLang,
 		Theme:         cleanTheme,
@@ -2055,7 +2058,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
 	if blocked, _ := s.limiter.IsBlocked(ip); blocked {
-		http.Redirect(w, r, "/error?code=rate_limited", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=rate_limited", http.StatusFound)
 		return
 	}
 
@@ -2063,7 +2066,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	tk, ok := s.tickets.Consume(rawTicket)
 	if !ok {
 		s.limiter.RecordFailure(ip)
-		http.Redirect(w, r, "/error?code=ticket_invalid", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=ticket_invalid", http.StatusFound)
 		return
 	}
 	s.limiter.Reset(ip)
@@ -2102,6 +2105,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		Namespace:      wsID.Namespace,
 		UserID:         wsID.UserID,
 		UIMode:         uiMode,
+		Profile:        normalizeSessionProfile(tk.Profile),
 		CrossSiteEmbed: crossSiteEmbed,
 	}); err != nil {
 		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
@@ -2117,7 +2121,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	rt, err := s.resolveWorkspaceRuntime(wsID, uiMode)
 	if err != nil {
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
 	}
 	if cleanLaunchLang != "" {
@@ -2131,27 +2135,25 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			snap, _, unsub := rt.mgr.SubscribeWake(reqID)
 			unsub()
 			if snap.Stage == lifecycle.StageReady && rt.mgr.State() == lifecycle.StateReady {
-				w.Header().Set("Location", shellNext)
-				w.WriteHeader(http.StatusFound)
+				s.redirectBrowser(w, r, shellNext, http.StatusFound)
 				return
 			}
-			http.Redirect(w, r, "/waking?req="+url.QueryEscape(reqID)+"&next="+url.QueryEscape(shellNext), http.StatusFound)
+			s.redirectBrowser(w, r, "/waking?req="+url.QueryEscape(reqID)+"&next="+url.QueryEscape(shellNext), http.StatusFound)
 			return
 		}
 		if rt.mgr.State() == lifecycle.StateReady {
-			w.Header().Set("Location", shellNext)
-			w.WriteHeader(http.StatusFound)
+			s.redirectBrowser(w, r, shellNext, http.StatusFound)
 			return
 		}
 		_, reqID, _, wakeErr := s.triggerWorkspaceWake(r.Context(), wsID, uiMode, reqID, "")
 		if wakeErr != nil {
 			var capErr *lifecycle.CapacityReachedError
 			if errors.As(wakeErr, &capErr) {
-				http.Redirect(w, r, "/error?code=capacity_reached", http.StatusFound)
+				s.redirectBrowser(w, r, "/error?code=capacity_reached", http.StatusFound)
 				return
 			}
 		}
-		http.Redirect(w, r, "/waking?req="+url.QueryEscape(reqID)+"&next="+url.QueryEscape(shellNext), http.StatusFound)
+		s.redirectBrowser(w, r, "/waking?req="+url.QueryEscape(reqID)+"&next="+url.QueryEscape(shellNext), http.StatusFound)
 		return
 	}
 
@@ -2160,20 +2162,20 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		snap, _, unsub := rt.mgr.SubscribeWake(reqID)
 		unsub()
 		if snap.Stage == lifecycle.StageReady && rt.mgr.State() == lifecycle.StateReady {
-			http.Redirect(w, r, "/", http.StatusFound)
+			s.redirectBrowser(w, r, "/", http.StatusFound)
 			return
 		}
-		http.Redirect(w, r, "/waking?req="+url.QueryEscape(reqID), http.StatusFound)
+		s.redirectBrowser(w, r, "/waking?req="+url.QueryEscape(reqID), http.StatusFound)
 		return
 	}
 
 	if rt.mgr.State() == lifecycle.StateReady {
 		if targetURL == "" {
-			http.Redirect(w, r, "/", http.StatusFound)
+			s.redirectBrowser(w, r, "/", http.StatusFound)
 			return
 		}
 		if _, err := s.ensureWorkspaceAwake(r.Context(), wsID, uiMode, reqID, targetURL); err == nil {
-			http.Redirect(w, r, "/", http.StatusFound)
+			s.redirectBrowser(w, r, "/", http.StatusFound)
 			return
 		}
 	}
@@ -2182,11 +2184,11 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if wakeErr != nil {
 		var capErr *lifecycle.CapacityReachedError
 		if errors.As(wakeErr, &capErr) {
-			http.Redirect(w, r, "/error?code=capacity_reached", http.StatusFound)
+			s.redirectBrowser(w, r, "/error?code=capacity_reached", http.StatusFound)
 			return
 		}
 	}
-	http.Redirect(w, r, "/waking?req="+url.QueryEscape(reqID), http.StatusFound)
+	s.redirectBrowser(w, r, "/waking?req="+url.QueryEscape(reqID), http.StatusFound)
 }
 
 func (s *Server) handleWakingPage(w http.ResponseWriter, r *http.Request) {

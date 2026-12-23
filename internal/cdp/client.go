@@ -638,9 +638,20 @@ func (c *Client) navigateWithOptionsViaWS(ctx context.Context, wsURL, targetURL 
 		_ = ws.Close()
 	}()
 
-	_ = ws.callRPC(1, "Page.bringToFront", nil)
 	if !opts.Async {
+		_ = ws.callRPC(1, "Page.bringToFront", nil)
 		return ws.callRPC(2, "Page.navigate", map[string]string{"url": targetURL})
+	}
+
+	// Keep Page.bringToFront strictly bounded so a hanging renderer never blocks Async navigation
+	// or leaves the WebSocket stream desynchronized after a read timeout.
+	bringDL := time.Now().Add(500 * time.Millisecond)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(bringDL) {
+		bringDL = ctxDL
+	}
+	_ = ws.setDeadline(bringDL)
+	if bErr := ws.callRPC(1, "Page.bringToFront", nil); bErr != nil && !strings.HasPrefix(bErr.Error(), "cdp Page.bringToFront error (") {
+		return bErr
 	}
 
 	commitWait := opts.CommitWait

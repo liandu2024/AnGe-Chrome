@@ -353,10 +353,14 @@ func WriteChromeManagedPolicyFileWithProxy(targetDir, filename string, syncCfg C
 	}
 	payload = append(payload, '\n')
 
+	finalPath := filepath.Join(dir, filename)
+	if existing, err := os.ReadFile(finalPath); err == nil && len(existing) == len(payload) && string(existing) == string(payload) {
+		return nil
+	}
+
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmpPath := filepath.Join(dir, "."+filename+".tmp."+hex.EncodeToString(rnd[:]))
-	finalPath := filepath.Join(dir, filename)
 
 	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {

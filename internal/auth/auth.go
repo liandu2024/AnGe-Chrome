@@ -144,6 +144,7 @@ type Ticket struct {
 	Namespace     string
 	UserID        string
 	UIMode        string
+	Profile       string
 	ReqID         string
 	Lang          string
 	Theme         string
@@ -163,6 +164,7 @@ type TicketOptions struct {
 	Namespace     string
 	UserID        string
 	UIMode        string
+	Profile       string
 	ReqID         string
 	Lang          string
 	Theme         string
@@ -253,6 +255,7 @@ func (s *TicketStore) IssueTicket(opts TicketOptions) (Ticket, error) {
 		Namespace:     strings.TrimSpace(opts.Namespace),
 		UserID:        strings.TrimSpace(opts.UserID),
 		UIMode:        strings.ToLower(strings.TrimSpace(opts.UIMode)),
+		Profile:       strings.ToLower(strings.TrimSpace(opts.Profile)),
 		ReqID:         reqID,
 		Lang:          strings.TrimSpace(opts.Lang),
 		Theme:         NormalizeTheme(opts.Theme),
@@ -311,6 +314,7 @@ type SessionClaims struct {
 	Namespace    string `json:"ns,omitempty"`
 	UserID       string `json:"uid,omitempty"`
 	UIMode       string `json:"uim,omitempty"`
+	Profile      string `json:"prof,omitempty"`
 	IssuedAt     int64  `json:"iat"`
 	IssuedAtNano int64  `json:"iatn,omitempty"`
 	ExpiresAt    int64  `json:"exp"`
@@ -323,6 +327,7 @@ type SessionOptions struct {
 	Namespace      string
 	UserID         string
 	UIMode         string
+	Profile        string
 	CrossSiteEmbed bool
 }
 
@@ -383,6 +388,7 @@ func (m *SessionManager) IssueWorkspaceCookie(w http.ResponseWriter, r *http.Req
 		Namespace:    strings.TrimSpace(opts.Namespace),
 		UserID:       strings.TrimSpace(opts.UserID),
 		UIMode:       strings.ToLower(strings.TrimSpace(opts.UIMode)),
+		Profile:      strings.ToLower(strings.TrimSpace(opts.Profile)),
 		IssuedAt:     now.Unix(),
 		IssuedAtNano: now.UnixNano(),
 		ExpiresAt:    now.Add(m.ttl).Unix(),

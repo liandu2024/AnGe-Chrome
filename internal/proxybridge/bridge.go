@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"ange-chrome/internal/cdp"
@@ -88,9 +89,10 @@ type Manager struct {
 	hasActiveWS func(namespace string) bool
 	onExpire    func(namespace string)
 
-	selfPorts map[int]struct{}
-	selfHosts map[string]struct{}
-	selfIPs   map[netip.Addr]struct{}
+	selfPorts     map[int]struct{}
+	selfHosts     map[string]struct{}
+	selfIPs       map[netip.Addr]struct{}
+	allowedClient []netip.Prefix
 
 	mu      sync.RWMutex
 	bridges map[string]*namespaceBridge
@@ -126,12 +128,6 @@ func NewManager(opts Options) *Manager {
 	if listenFn == nil {
 		listenFn = net.Listen
 	}
-	dialFn := opts.DialContext
-	if dialFn == nil {
-		d := &net.Dialer{Timeout: dialTimeout}
-		dialFn = d.DialContext
-	}
-
 	selfPorts := make(map[int]struct{}, len(opts.SelfPorts))
 	for _, p := range opts.SelfPorts {
 		if p >= 1 && p <= 65535 {
@@ -155,30 +151,74 @@ func NewManager(opts Options) *Manager {
 	}
 
 	selfIPs := make(map[netip.Addr]struct{})
+	var allowedClient []netip.Prefix
 	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
 				if parsed, ok := netip.AddrFromSlice(ipNet.IP); ok {
-					selfIPs[parsed.Unmap()] = struct{}{}
+					unmapped := parsed.Unmap()
+					selfIPs[unmapped] = struct{}{}
+					ones, _ := ipNet.Mask.Size()
+					if ipNet.IP.To4() != nil && len(ipNet.Mask) == 16 {
+						ones -= 96
+					}
+					if ones >= 0 {
+						allowedClient = append(allowedClient, netip.PrefixFrom(unmapped, ones).Masked())
+					}
 				}
 			}
 		}
 	}
 
+	dialFn := opts.DialContext
+	if dialFn == nil {
+		d := &net.Dialer{
+			Timeout: dialTimeout,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				h, portStr, err := net.SplitHostPort(address)
+				if err != nil {
+					return err
+				}
+				ip, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(h), "[]"))
+				if err != nil {
+					return err
+				}
+				ip = ip.Unmap()
+				if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+					ip == netip.MustParseAddr("100.100.100.200") || ip == netip.MustParseAddr("fd00:ec2::254") {
+					return errors.New("resolved upstream proxy IP is blocked (metadata/link-local)")
+				}
+				if p, pErr := strconv.Atoi(portStr); pErr == nil {
+					if _, isSelfPort := selfPorts[p]; isSelfPort {
+						if ip.IsLoopback() {
+							return errors.New("resolved upstream proxy targets gateway self port")
+						}
+						if _, isSelfIP := selfIPs[ip]; isSelfIP {
+							return errors.New("resolved upstream proxy targets gateway self port")
+						}
+					}
+				}
+				return nil
+			},
+		}
+		dialFn = d.DialContext
+	}
+
 	m := &Manager{
-		gatewayHost: gwHost,
-		listenAddr:  listenAddr,
-		dialTimeout: dialTimeout,
-		now:         nowFn,
-		listenFn:    listenFn,
-		dialFn:      dialFn,
-		hasActiveWS: opts.HasActiveWS,
-		onExpire:    opts.OnExpire,
-		selfPorts:   selfPorts,
-		selfHosts:   selfHosts,
-		selfIPs:     selfIPs,
-		bridges:     make(map[string]*namespaceBridge),
-		stopCh:      make(chan struct{}),
+		gatewayHost:   gwHost,
+		listenAddr:    listenAddr,
+		dialTimeout:   dialTimeout,
+		now:           nowFn,
+		listenFn:      listenFn,
+		dialFn:        dialFn,
+		hasActiveWS:   opts.HasActiveWS,
+		onExpire:      opts.OnExpire,
+		selfPorts:     selfPorts,
+		selfHosts:     selfHosts,
+		selfIPs:       selfIPs,
+		allowedClient: allowedClient,
+		bridges:       make(map[string]*namespaceBridge),
+		stopCh:        make(chan struct{}),
 	}
 
 	go m.sweepLoop(sweepInterval)
@@ -229,15 +269,23 @@ func (m *Manager) Close() {
 	}
 }
 
-// Bind creates or atomically hot-updates the local SOCKS5 proxy bridge for namespace,
-// immediately severing any in-flight connections so Chrome drops pooled HTTP/2 sockets.
+// Bind creates or atomically updates the local SOCKS5 proxy bridge for namespace.
+// When the upstream URL and allowPrivate flag are unchanged, it renews the TTL in place without
+// dropping active TCP/WebSocket connections.
 func (m *Manager) Bind(namespace string, upstream *url.URL, ttl time.Duration, allowPrivate bool) (localProxyURL string, expiresInSec int, err error) {
+	localProxyURL, expiresInSec, _, err = m.BindOrRenew(namespace, upstream, ttl, allowPrivate)
+	return localProxyURL, expiresInSec, err
+}
+
+// BindOrRenew behaves like Bind and additionally reports changed=true only when a new bridge was created
+// or the upstream target/policy actually changed (false on idempotent TTL lease renewals).
+func (m *Manager) BindOrRenew(namespace string, upstream *url.URL, ttl time.Duration, allowPrivate bool) (localProxyURL string, expiresInSec int, changed bool, err error) {
 	if upstream == nil || upstream.Host == "" {
-		return "", 0, errors.New("upstream proxy URL must not be nil")
+		return "", 0, false, errors.New("upstream proxy URL must not be nil")
 	}
 	scheme := strings.ToLower(upstream.Scheme)
 	if scheme != "socks5" && scheme != "http" {
-		return "", 0, fmt.Errorf("unsupported upstream proxy scheme %q", upstream.Scheme)
+		return "", 0, false, fmt.Errorf("unsupported upstream proxy scheme %q", upstream.Scheme)
 	}
 
 	ns := normalizeNamespaceKey(namespace)
@@ -248,31 +296,37 @@ func (m *Manager) Bind(namespace string, upstream *url.URL, ttl time.Duration, a
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return "", 0, errors.New("proxy bridge manager is closed")
+		return "", 0, false, errors.New("proxy bridge manager is closed")
 	}
 
 	if existing, ok := m.bridges[ns]; ok {
-		m.mu.Unlock()
-		existing.hotSwap(cloneURL(upstream), cleanTTL, now.Add(cleanTTL), allowPrivate)
-		return existing.localURL, expSec, nil
+		swapped, didChange, staleConns := existing.hotSwapOrRenewLocked(cloneURL(upstream), cleanTTL, now.Add(cleanTTL), allowPrivate)
+		if swapped {
+			m.mu.Unlock()
+			for _, c := range staleConns {
+				_ = c.Close()
+			}
+			return existing.localURL, expSec, didChange, nil
+		}
+		delete(m.bridges, ns)
 	}
 
 	ln, err := m.listenFn("tcp", m.listenAddr)
 	if err != nil {
 		m.mu.Unlock()
-		return "", 0, fmt.Errorf("listen local workspace proxy bridge: %w", err)
+		return "", 0, false, fmt.Errorf("listen local workspace proxy bridge: %w", err)
 	}
 	_, portStr, err := net.SplitHostPort(ln.Addr().String())
 	if err != nil {
 		_ = ln.Close()
 		m.mu.Unlock()
-		return "", 0, fmt.Errorf("parse local proxy bridge port: %w", err)
+		return "", 0, false, fmt.Errorf("parse local proxy bridge port: %w", err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 {
 		_ = ln.Close()
 		m.mu.Unlock()
-		return "", 0, fmt.Errorf("invalid local proxy bridge port %q", portStr)
+		return "", 0, false, fmt.Errorf("invalid local proxy bridge port %q", portStr)
 	}
 
 	localURL := "socks5" + "://" + net.JoinHostPort(m.gatewayHost, strconv.Itoa(port))
@@ -295,7 +349,7 @@ func (m *Manager) Bind(namespace string, upstream *url.URL, ttl time.Duration, a
 	m.mu.Unlock()
 
 	go m.acceptLoop(br)
-	return localURL, expSec, nil
+	return localURL, expSec, true, nil
 }
 
 // Unbind tears down the proxy bridge for namespace (if any) and severs all active connections immediately.
@@ -474,11 +528,18 @@ func (m *Manager) sweepExpired() {
 	}
 }
 
-func (b *namespaceBridge) hotSwap(nextURL *url.URL, ttl time.Duration, expiresAt time.Time, allowPrivate bool) {
+func (b *namespaceBridge) hotSwapOrRenewLocked(nextURL *url.URL, ttl time.Duration, expiresAt time.Time, allowPrivate bool) (ok bool, changed bool, staleConns []net.Conn) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.closed {
-		b.mu.Unlock()
-		return
+		return false, false, nil
+	}
+	cur := b.upstream.Load()
+	if cur != nil && cur.url != nil && cur.url.String() == nextURL.String() && cur.allowPrivate == allowPrivate {
+		// Idempotent heartbeat lease renewal: refresh TTL without interrupting active TCP/WS streams.
+		b.ttl = ttl
+		b.expiresAt = expiresAt
+		return true, false, nil
 	}
 	b.gen++
 	nextGen := b.gen
@@ -494,11 +555,7 @@ func (b *namespaceBridge) hotSwap(nextURL *url.URL, ttl time.Duration, expiresAt
 		conns = append(conns, c)
 	}
 	b.activeConns = make(map[net.Conn]struct{})
-	b.mu.Unlock()
-
-	for _, c := range conns {
-		_ = c.Close()
-	}
+	return true, true, conns
 }
 
 func (b *namespaceBridge) shutdown() {
@@ -553,8 +610,36 @@ func (m *Manager) acceptLoop(br *namespaceBridge) {
 	}
 }
 
+func (m *Manager) isAllowedClientConn(c net.Conn) bool {
+	if c == nil || c.RemoteAddr() == nil {
+		return true
+	}
+	tcpAddr, ok := c.RemoteAddr().(*net.TCPAddr)
+	if !ok || tcpAddr == nil || tcpAddr.IP == nil {
+		return true
+	}
+	ip, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, pref := range m.allowedClient {
+		if pref.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) handleClientConn(br *namespaceBridge, clientConn net.Conn) {
 	defer clientConn.Close()
+
+	if !m.isAllowedClientConn(clientConn) {
+		return
+	}
 
 	cfg := br.upstream.Load()
 	if cfg == nil || cfg.url == nil {

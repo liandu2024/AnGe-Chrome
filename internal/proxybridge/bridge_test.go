@@ -738,3 +738,48 @@ func TestManager_TargetSSRFAndAntiLoopGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestManager_BindOrRenewIdempotentPreservesInFlightConnections(t *testing.T) {
+	pn := newPipeNetwork()
+	socksPrefix := "socks5" + "://"
+	upA := startMockSOCKS5Upstream(t, pn, "u1", "p1", "NODE-A", true)
+
+	mgr := NewManager(Options{
+		GatewayHost: "127.0.0.1",
+		ListenFunc:  pn.listen,
+		DialContext: pn.dialContext,
+	})
+	defer mgr.Close()
+
+	ctx := context.Background()
+	uA := mustParseProxyURL(t, socksPrefix+"u1:p1@"+upA.addr)
+	localURL, expSec, changed, err := mgr.BindOrRenew("open-box", uA, 60*time.Second, false)
+	if err != nil || !changed || expSec != 60 {
+		t.Fatalf("initial BindOrRenew: url=%q exp=%d changed=%v err=%v", localURL, expSec, changed, err)
+	}
+
+	// Open a long-lived connection through NODE-A.
+	conn, _, err := dialViaLocalSOCKS5(ctx, pn, localURL, 0x03, "stream.example.invalid", 443)
+	if err != nil {
+		t.Fatalf("dial A: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("PING"))
+	reply := make([]byte, len("NODE-A:stream.example.invalid:443:PING"))
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("read initial reply: %v", err)
+	}
+
+	// Renew with identical upstream and allowPrivate: MUST return changed=false and keep conn alive!
+	localURL2, expSec2, changed2, err := mgr.BindOrRenew("open-box", mustParseProxyURL(t, socksPrefix+"u1:p1@"+upA.addr), 120*time.Second, false)
+	if err != nil || changed2 || localURL2 != localURL || expSec2 != 120 {
+		t.Fatalf("idempotent BindOrRenew: url=%q exp=%d changed=%v err=%v", localURL2, expSec2, changed2, err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	var probe [4]byte
+	_, rErr := conn.Read(probe[:])
+	if ne, ok := rErr.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("expected active connection to remain open after idempotent renewal, got read err=%v", rErr)
+	}
+}

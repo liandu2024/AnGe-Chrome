@@ -46,15 +46,24 @@ func embedPrefixFromRequest(r *http.Request) string {
 	return ""
 }
 
-func embedIsTroubleshootProfile(r *http.Request) bool {
+func normalizeSessionProfile(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "troubleshoot") {
+		return "troubleshoot"
+	}
+	return ""
+}
+
+func (s *Server) embedIsTroubleshootProfile(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-AnGe-Embed-Profile")), "troubleshoot") {
-		return true
-	}
 	if ec := embedContextFromRequest(r); ec != nil {
 		return ec.Prefix != "" || strings.EqualFold(ec.Profile, "troubleshoot")
+	}
+	if s != nil && s.sess != nil {
+		if claims, err := s.sess.VerifyRequest(r); err == nil && claims != nil {
+			return strings.EqualFold(claims.Profile, "troubleshoot")
+		}
 	}
 	return false
 }
@@ -121,7 +130,14 @@ func (s *Server) prefixInternalRedirectPath(r *http.Request, target string) stri
 }
 
 func (s *Server) redirectBrowser(w http.ResponseWriter, r *http.Request, target string, status int) {
-	http.Redirect(w, r, s.prefixInternalRedirectPath(r, target), status)
+	loc := s.prefixInternalRedirectPath(r, target)
+	if strings.Contains(loc, "/@") {
+		// Preserve exact "/@https://..." double-slash shell routes without http.Redirect's path.Clean collapsing.
+		w.Header().Set("Location", loc)
+		w.WriteHeader(status)
+		return
+	}
+	http.Redirect(w, r, loc, status)
 }
 
 func isAdminOrControlAPIPath(urlPath string) bool {
@@ -231,10 +247,10 @@ func (s *Server) prepareEmbedAndFrameHeaders(w http.ResponseWriter, r *http.Requ
 			return nil, false
 		}
 
-		_ = s.syncNamespaceChromePolicy(wsID.Namespace)
 		_, _ = s.store.EnsureWorkspace(wsID, uiMode)
 
 		now := time.Now()
+		embedProf := normalizeSessionProfile(r.Header.Get("X-AnGe-Embed-Profile"))
 		claims := &auth.SessionClaims{
 			SID:          "embed:" + vk.ID + ":" + wsID.WorkspaceKey,
 			OperatorID:   wsID.UserID,
@@ -242,6 +258,7 @@ func (s *Server) prepareEmbedAndFrameHeaders(w http.ResponseWriter, r *http.Requ
 			Namespace:    wsID.Namespace,
 			UserID:       wsID.UserID,
 			UIMode:       uiMode,
+			Profile:      embedProf,
 			IssuedAt:     now.Unix(),
 			IssuedAtNano: now.UnixNano(),
 			ExpiresAt:    now.Add(time.Hour).Unix(),
@@ -252,7 +269,7 @@ func (s *Server) prepareEmbedAndFrameHeaders(w http.ResponseWriter, r *http.Requ
 
 		ec := &embedSessionContext{
 			Prefix:      cleanPrefix,
-			Profile:     strings.ToLower(strings.TrimSpace(r.Header.Get("X-AnGe-Embed-Profile"))),
+			Profile:     embedProf,
 			Namespace:   wsID.Namespace,
 			Claims:      claims,
 			VerifiedKey: vk,

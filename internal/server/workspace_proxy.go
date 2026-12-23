@@ -37,13 +37,32 @@ func extractListenPort(addr string) int {
 	return p
 }
 
+func detectPoolBridgeListenAddr() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1:0"
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() {
+			continue
+		}
+		if v4 := ipNet.IP.To4(); v4 != nil && v4.IsPrivate() {
+			return net.JoinHostPort(v4.String(), "0")
+		}
+	}
+	return "127.0.0.1:0"
+}
+
 func (s *Server) initProxyBridge(deps Dependencies) {
 	gatewayHost := "127.0.0.1"
+	listenAddr := "127.0.0.1:0"
 	if s.pool != nil {
 		gatewayHost = strings.TrimSpace(s.cfg.GatewayContainer)
 		if gatewayHost == "" {
 			gatewayHost = "ange-chrome-gateway"
 		}
+		listenAddr = detectPoolBridgeListenAddr()
 	}
 
 	var selfPorts []int
@@ -56,6 +75,7 @@ func (s *Server) initProxyBridge(deps Dependencies) {
 
 	s.proxyBridge = proxybridge.NewManager(proxybridge.Options{
 		GatewayHost: gatewayHost,
+		ListenAddr:  listenAddr,
 		SelfPorts:   selfPorts,
 		ListenFunc:  deps.ProxyBridgeListenFn,
 		DialContext: deps.ProxyBridgeDialFn,
@@ -241,7 +261,7 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 	if body.TTLSec > 0 {
 		ttl = time.Duration(body.TTLSec) * time.Second
 	}
-	localProxy, expSec, err := s.proxyBridge.Bind(ns, upstreamURL, ttl, body.AllowPrivate)
+	localProxy, expSec, changed, err := s.proxyBridge.BindOrRenew(ns, upstreamURL, ttl, body.AllowPrivate)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"ok":      false,
@@ -251,30 +271,33 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	_ = s.syncNamespaceChromePolicy(ns)
+	if changed {
+		_ = s.syncNamespaceChromePolicy(ns)
 
-	// Best-effort flush browser network cache if the target workspace is currently READY (never triggers wake).
-	if rt, snap, rtErr := s.primaryStatusForCaller(vk, firstNonEmptyString(body.UserID, body.OperatorID)); rtErr == nil && snap.State == lifecycle.StateReady && rt != nil && rt.cdp != nil {
-		if flusher, ok := rt.cdp.(cdpNetworkCacheFlusher); ok {
-			flushCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			_ = flusher.FlushNetworkCacheBestEffort(flushCtx)
-			cancel()
+		// Best-effort flush browser network cache if the target workspace is currently READY (never triggers wake).
+		if rt, snap, rtErr := s.primaryStatusForCaller(vk, firstNonEmptyString(body.UserID, body.OperatorID)); rtErr == nil && snap.State == lifecycle.StateReady && rt != nil && rt.cdp != nil {
+			if flusher, ok := rt.cdp.(cdpNetworkCacheFlusher); ok {
+				flushCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				_ = flusher.FlushNetworkCacheBestEffort(flushCtx)
+				cancel()
+			}
 		}
-	}
 
-	ip := auth.ClientIP(r, s.cfg.TrustProxy)
-	s.store.RecordAudit(
-		"WORKSPACE_PROXY_BIND",
-		store.AuditCategoryControl,
-		callerActorName(vk, ""),
-		ip,
-		fmt.Sprintf("热切工作区代理 [%s] -> %s (TTL=%ds)", ns, redactedUpstream, expSec),
-		false,
-	)
+		ip := auth.ClientIP(r, s.cfg.TrustProxy)
+		s.store.RecordAudit(
+			"WORKSPACE_PROXY_BIND",
+			store.AuditCategoryControl,
+			callerActorName(vk, ""),
+			ip,
+			fmt.Sprintf("热切工作区代理 [%s] -> %s (TTL=%ds)", ns, redactedUpstream, expSec),
+			false,
+		)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"verified":     true,
+		"changed":      changed,
 		"upstream":     redactedUpstream,
 		"localProxy":   localProxy,
 		"expiresInSec": expSec,

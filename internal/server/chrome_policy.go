@@ -50,6 +50,9 @@ func (s *Server) syncNamespaceChromePolicy(namespace string) error {
 	if baseDir == "" {
 		return nil
 	}
+	s.policySyncMu.Lock()
+	defer s.policySyncMu.Unlock()
+
 	eff := s.store.ResolveEffectivePolicy(namespace)
 	localProxy := s.activeNamespaceLocalProxy(namespace)
 	subDir := filepath.Join(baseDir, store.PolicyDirName(namespace))
