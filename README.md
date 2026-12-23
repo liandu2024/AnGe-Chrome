@@ -121,40 +121,75 @@
 
 ### 1. 一键脚本部署（推荐）
 
-`scripts/install.sh` 会自动检查 Docker 与 Compose v2 环境、探测 `/var/run/docker.sock` 所属组 GID、创建并设置 `${INSTALL_DIR}/deploy/data/{gateway,chrome-policy,fonts,users,browser-config}` 权限（`65534:65534`）、同步复制 `scripts/upgrade.sh`、选择空闲端口（默认 `127.0.0.1:8088` 与 `0.0.0.0:8443`）、生成 `0600` 权限 `.env` 并启动服务：
+宿主机需预先安装 Docker Engine 与 Docker Compose v2 插件（在线单行方式需 `curl`，克隆源码方式需 `git`）。`scripts/install.sh` 会自动检查运行环境、探测 `/var/run/docker.sock` 所属组 GID、创建并设置 `${INSTALL_DIR}/deploy/data/{gateway,chrome-policy,fonts,users,browser-config}` 目录权限（`65534:65534`）、生成完整编排与 `0600` 权限 `.env`（默认 HTTP 开放 API 绑定 `127.0.0.1:8088`，内置自签 HTTPS 绑定 `0.0.0.0:8443`）、按需同步 `scripts/upgrade.sh` 并启动服务。
+
+**方式一：免克隆单行在线部署（推荐）**
+
+默认部署（HTTP 开放 API 仅绑定本机 `127.0.0.1:8088`，HTTPS 管理后台与桌面绑定 `0.0.0.0:8443`）：
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/liandu2024/AnGe-Chrome/main/scripts/install.sh | sudo bash
+```
+
+自定义监听地址与端口（例如向局域网其他机器直接开放 HTTP 开放 API `0.0.0.0:8088` 与 HTTPS `0.0.0.0:8443`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liandu2024/AnGe-Chrome/main/scripts/install.sh | sudo bash -s -- --http-bind 0.0.0.0:8088 --https-bind 0.0.0.0:8443
+```
+
+**方式二：克隆仓库部署（适合阅读源码或本地构建镜像）**
+
+```bash
+git clone https://github.com/liandu2024/AnGe-Chrome.git
+cd AnGe-Chrome
 chmod +x scripts/install.sh
 sudo ./scripts/install.sh
+```
 
-# 可选参数示例：
-# 1) 指定安装目录并使用本地源码构建网关镜像：
+指定安装目录并使用本地源码构建网关镜像：
+
+```bash
 sudo ./scripts/install.sh --dir /opt/ange-chrome --build
+```
 
-# 2) 使用开源 Chromium 镜像并指定监听端口：
+使用开源 Chromium 镜像并指定宿主机监听端口：
+
+```bash
 sudo ./scripts/install.sh --chromium --http-port 8088 --https-port 8443
 ```
 
-部署完成后，打开终端输出的 `/admin` 地址即可设置管理员口令并在后台创建细粒度 API Key。
+部署完成后，打开终端输出的 `/admin` 地址即可初始化管理员口令并签发细粒度 API Key。已部署环境下也可再次执行 `install.sh` 传入 `--http-bind`、`--https-bind`、`--tls-hosts` 或 `--public-url` 增量更新监听配置（自动保留原有会话密钥与容器密码）。
 
 ### 2. 手动 Docker Compose 部署
 
+步骤 1：克隆仓库、准备目录权限，并自动探测写入宿主机 `DOCKER_GID` 与随机 `UPSTREAM_BASIC_PASS`：
+
 ```bash
-cd deploy
+git clone https://github.com/liandu2024/AnGe-Chrome.git
+cd AnGe-Chrome/deploy
 cp .env.example .env
+chmod 600 .env
+
+# 自动将宿主机 docker.sock 真实 GID 与 24 字节随机密码写入 .env
+DOCKER_SOCK_GID="$(stat -c '%g' /var/run/docker.sock)"
+RANDOM_PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+sed -i "s/^DOCKER_GID=.*/DOCKER_GID=${DOCKER_SOCK_GID}/" .env
+sed -i "s/^UPSTREAM_BASIC_PASS=.*/UPSTREAM_BASIC_PASS=${RANDOM_PASS}/" .env
 
 # 为无特权 gateway (UID 65534) 准备持久化状态、托管策略、共享字体与多用户工作区目录
 mkdir -p ./data/gateway ./data/chrome-policy ./data/fonts/builtin ./data/fonts/custom ./data/users ./data/browser-config
 sudo chown -R 65534:65534 ./data/gateway ./data/chrome-policy ./data/fonts
 sudo chmod 700 ./data/gateway
 sudo chmod 755 ./data/chrome-policy ./data/fonts ./data/fonts/builtin ./data/fonts/custom
+```
 
-# 查询宿主机 docker.sock 所属组 GID 并填入 .env 的 DOCKER_GID，同时替换 UPSTREAM_BASIC_PASS 为随机字符串
-stat -c '%g' /var/run/docker.sock
+如需调整监听地址或端口（`GATEWAY_BIND` / `GATEWAY_TLS_BIND`），可在此时编辑 `.env`；确认无误后执行步骤 2。
 
-# 预拉取动态容器池所需的浏览器镜像，无需启动旧版单容器服务
-docker compose --profile legacy-single pull --policy missing browser
-docker compose up -d
+步骤 2：预拉取动态容器池所需的浏览器镜像并启动服务（不启动旧版单容器服务）：
+
+```bash
+sudo docker compose --profile legacy-single pull --policy missing browser
+sudo docker compose up -d
 ```
 
 ### 3. 内置开源中文字体说明（开箱即用）
@@ -171,17 +206,29 @@ docker compose up -d
 ### 4. 升级与定时自动更新
 
 - **云端 Chrome 镜像升级**：直接登录 `/admin#/about?updates`（关于 → 更新），点击「检查更新」与「立即更新」，或在页面内开启每日/每周低峰自动更新与旧镜像自动清理（独立保存至 `PUT /admin/api/updates/settings`）。
-- **网关与 Socket-Proxy 升级**：在宿主机执行 `scripts/upgrade.sh`，脚本会自动同步 `deploy/docker-compose.yml`（原文件备份为 `.bak`）、拉取最新 `gateway` 与 `socket-proxy` 镜像并平滑重建，不影响 `./data/*`、`.env` 及运行中的浏览器容器：
+- **网关与 Socket-Proxy 升级**：在宿主机执行 `scripts/upgrade.sh`，脚本会自动同步 `deploy/docker-compose.yml`（原文件备份为 `.bak`）、拉取最新 `gateway` 与 `socket-proxy` 镜像并平滑重建，不影响 `./data/*`、`.env` 及运行中的浏览器容器。
+
+手动平滑升级网关与 `socket-proxy`（可按需追加 `--if-changed`）：
 
 ```bash
-# 手动立即执行一次网关升级（仅在镜像或编排有变更时重建可加 --if-changed）：
-cd /opt/ange-chrome && ./scripts/upgrade.sh
+cd /opt/ange-chrome && sudo ./scripts/upgrade.sh
+```
 
-# 开启宿主机每周日 04:00 定时自动升级（优先注册 systemd timer，无 systemd 环境自动回退 /etc/cron.d）：
+开启每周日 `04:00` 宿主机定时自动升级（优先注册 `systemd timer`，无 `systemd` 环境自动回退 `/etc/cron.d`）：
+
+```bash
 cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --enable-auto-update --weekly --weekday 0 --time 04:00
+```
 
-# 查看当前网关版本与宿主机定时升级状态 / 关闭定时自动升级：
+查看当前版本与自动升级状态：
+
+```bash
 cd /opt/ange-chrome && ./scripts/upgrade.sh --status
+```
+
+关闭并移除宿主机定时自动升级：
+
+```bash
 cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 ```
 

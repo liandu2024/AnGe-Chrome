@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # AnGe-Chrome v0.3.1 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
+# 支持本地克隆仓库执行，或通过 curl -fsSL .../install.sh | sudo bash 单脚本在线部署
 # ==============================================================================
 set -euo pipefail
 
 INSTALL_DIR="/opt/ange-chrome"
+HTTP_BIND=""
+HTTP_BIND_EXPLICIT=0
+HTTPS_BIND=""
+HTTPS_BIND_EXPLICIT=0
+HTTP_HOST="127.0.0.1"
+HTTP_HOST_EXPLICIT=0
+HTTPS_HOST="0.0.0.0"
+HTTPS_HOST_EXPLICIT=0
 HTTP_PORT=""
+HTTP_PORT_EXPLICIT=0
 HTTPS_PORT=""
+HTTPS_PORT_EXPLICIT=0
+TLS_HOSTS=""
+TLS_HOSTS_EXPLICIT=0
+PUBLIC_URL=""
+PUBLIC_URL_EXPLICIT=0
 GATEWAY_IMAGE="ghcr.io/liandu2024/ange-chrome:latest"
 IMAGE_EXPLICIT=0
 LOCAL_BUILD=0
@@ -14,19 +29,39 @@ USE_CHROMIUM=0
 STANDALONE_PASSWORD=""
 FORCE_ENV=0
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
+UPGRADE_RAW_URL="https://raw.githubusercontent.com/liandu2024/AnGe-Chrome/main/scripts/upgrade.sh"
+
+# Safely detect repository context only when executed from an actual on-disk file inside a full checkout.
+# When piped via `curl ... | bash` or `cat install.sh | bash -s --`, BASH_SOURCE[0] is empty -> IN_REPO=0.
+SCRIPT_DIR=""
+REPO_ROOT=""
+IN_REPO=0
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  CANDIDATE_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || true)"
+  if [[ -n "$CANDIDATE_ROOT" && -f "${CANDIDATE_ROOT}/deploy/docker-compose.yml" ]]; then
+    IN_REPO=1
+    REPO_ROOT="$CANDIDATE_ROOT"
+  fi
+fi
 
 usage() {
   cat <<'USAGE'
 Usage: ./scripts/install.sh [options]
+   or: curl -fsSL https://raw.githubusercontent.com/liandu2024/AnGe-Chrome/main/scripts/install.sh | sudo bash -s -- [options]
 
 Options:
   --dir <path>                    Target install root directory (default: /opt/ange-chrome)
-  --http-port <port>              Host HTTP port bound to 127.0.0.1 (default: auto-detect from 8088)
-  --https-port <port>             Host HTTPS port bound to 0.0.0.0 (default: auto-detect from 8443)
+  --http-bind <host:port>         Full host HTTP bind address and port (e.g. 0.0.0.0:8088, 127.0.0.1:8090, [::]:8088)
+  --https-bind <host:port>        Full host HTTPS bind address and port (e.g. 0.0.0.0:8443, 127.0.0.1:8443)
+  --http-host <ip>                Host HTTP bind IP when --http-bind is not set (default: 127.0.0.1)
+  --https-host <ip>               Host HTTPS bind IP when --https-bind is not set (default: 0.0.0.0)
+  --http-port <port>              Host HTTP port (default: auto-detect free port starting from 8088)
+  --https-port <port>             Host HTTPS port (default: auto-detect free port starting from 8443)
+  --tls-hosts <csv>               Additional self-signed TLS SAN hosts/IPs (comma-separated, e.g. 192.168.1.20,chrome.local)
+  --public-url <url>              External reverse-proxy HTTPS root URL (written to ANGE_CHROME_PUBLIC_URL)
   --image <image>                 Gateway image (default: ghcr.io/liandu2024/ange-chrome:latest)
-  --build                         Build gateway image locally from Dockerfile instead of pulling
+  --build                         Build gateway image locally from Dockerfile (requires cloned source repository)
   --chromium                      Use open-source lscr.io/linuxserver/chromium:latest instead of Chrome
   --standalone-password <pass>    Pre-seed admin & /login PBKDF2-SHA256 hash safely single-quoted in .env
   --force-env                     Regenerate .env secrets even if .env already exists
@@ -54,6 +89,49 @@ validate_port() {
   fi
 }
 
+normalize_host_for_bind() {
+  local raw_host="$1"
+  local flag_name="$2"
+  if [[ -z "$raw_host" || "$raw_host" =~ [[:space:]] || "$raw_host" == "[]" ]]; then
+    log_err "Invalid host for ${flag_name}: '${raw_host}' (must be non-empty without whitespace)"
+    exit 1
+  fi
+  if [[ "$raw_host" == *:* && "$raw_host" != \[*\] ]]; then
+    printf '[%s]' "$raw_host"
+    return 0
+  fi
+  printf '%s' "$raw_host"
+}
+
+validate_bind_addr() {
+  local raw="$1"
+  local flag_name="$2"
+  if [[ "$raw" != *:* ]]; then
+    log_err "Invalid ${flag_name}: '${raw}' (expected <host:port>, e.g. 0.0.0.0:8088 or [::]:8088)"
+    exit 1
+  fi
+  local host_part="${raw%:*}"
+  local port_part="${raw##*:}"
+  if [[ -z "$host_part" || "$host_part" =~ [[:space:]] || "$host_part" == "[]" ]]; then
+    log_err "Invalid host in ${flag_name}: '${raw}' (host before :port must not be empty)"
+    exit 1
+  fi
+  if [[ "$host_part" == *:* && "$host_part" != \[*\] ]]; then
+    log_err "Invalid IPv6 host in ${flag_name}: '${raw}' (wrap IPv6 host in brackets, e.g. [${host_part}]:${port_part})"
+    exit 1
+  fi
+  validate_port "$port_part"
+}
+
+validate_no_newlines_or_spaces() {
+  local val="$1"
+  local flag_name="$2"
+  if [[ "$val" =~ [[:space:]] ]]; then
+    log_err "${flag_name} must not contain whitespace"
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dir)
@@ -61,16 +139,58 @@ while [[ $# -gt 0 ]]; do
       INSTALL_DIR="$2"
       shift 2
       ;;
+    --http-bind)
+      [[ $# -ge 2 ]] || { log_err "--http-bind requires a <host:port> argument"; exit 1; }
+      validate_bind_addr "$2" "--http-bind"
+      HTTP_BIND="$2"
+      HTTP_BIND_EXPLICIT=1
+      shift 2
+      ;;
+    --https-bind)
+      [[ $# -ge 2 ]] || { log_err "--https-bind requires a <host:port> argument"; exit 1; }
+      validate_bind_addr "$2" "--https-bind"
+      HTTPS_BIND="$2"
+      HTTPS_BIND_EXPLICIT=1
+      shift 2
+      ;;
+    --http-host)
+      [[ $# -ge 2 ]] || { log_err "--http-host requires an IP or host argument"; exit 1; }
+      HTTP_HOST="$(normalize_host_for_bind "$2" "--http-host")"
+      HTTP_HOST_EXPLICIT=1
+      shift 2
+      ;;
+    --https-host)
+      [[ $# -ge 2 ]] || { log_err "--https-host requires an IP or host argument"; exit 1; }
+      HTTPS_HOST="$(normalize_host_for_bind "$2" "--https-host")"
+      HTTPS_HOST_EXPLICIT=1
+      shift 2
+      ;;
     --http-port)
       [[ $# -ge 2 ]] || { log_err "--http-port requires a port number"; exit 1; }
       validate_port "$2"
       HTTP_PORT="$2"
+      HTTP_PORT_EXPLICIT=1
       shift 2
       ;;
     --https-port)
       [[ $# -ge 2 ]] || { log_err "--https-port requires a port number"; exit 1; }
       validate_port "$2"
       HTTPS_PORT="$2"
+      HTTPS_PORT_EXPLICIT=1
+      shift 2
+      ;;
+    --tls-hosts)
+      [[ $# -ge 2 ]] || { log_err "--tls-hosts requires a comma-separated host/IP list"; exit 1; }
+      validate_no_newlines_or_spaces "$2" "--tls-hosts"
+      TLS_HOSTS="$2"
+      TLS_HOSTS_EXPLICIT=1
+      shift 2
+      ;;
+    --public-url)
+      [[ $# -ge 2 ]] || { log_err "--public-url requires a URL argument"; exit 1; }
+      validate_no_newlines_or_spaces "$2" "--public-url"
+      PUBLIC_URL="$2"
+      PUBLIC_URL_EXPLICIT=1
       shift 2
       ;;
     --image)
@@ -117,11 +237,11 @@ check_docker() {
     log_err "docker CLI not found. Please install Docker Engine first."
     exit 1
   fi
-  if ! docker info >/dev/null 2>&1; then
+  if ! docker info >/dev/null 2>&1 < /dev/null; then
     log_err "Cannot connect to Docker daemon (check service status or run with sudo)."
     exit 1
   fi
-  if ! docker compose version >/dev/null 2>&1; then
+  if ! docker compose version >/dev/null 2>&1 < /dev/null; then
     log_err "docker compose v2 plugin not found (run 'docker compose version' to verify)."
     exit 1
   fi
@@ -281,7 +401,7 @@ INIT_EOF
 
 prepare_compose_file() {
   local target_compose="$1"
-  if [[ -f "${REPO_ROOT}/deploy/docker-compose.yml" ]]; then
+  if (( IN_REPO == 1 )) && [[ -f "${REPO_ROOT}/deploy/docker-compose.yml" ]]; then
     if [[ "$(cd "$(dirname "${REPO_ROOT}/deploy/docker-compose.yml")" && pwd)/docker-compose.yml" != "$(cd "$(dirname "$target_compose")" && pwd)/docker-compose.yml" ]]; then
       cp "${REPO_ROOT}/deploy/docker-compose.yml" "$target_compose"
     fi
@@ -290,12 +410,17 @@ prepare_compose_file() {
 
   cat > "$target_compose" <<'COMPOSE_EOF'
 services:
+  # 1. 最小权限 Docker Socket Proxy（纯 Go 零依赖、network_mode: none + 私有 tmpfs Unix Socket 隔离）
+  #    仅放行网关自检、受控用户浏览器容器 ange-chrome-u-*（及兼容旧单容器）的生命周期接口，
+  #    以及云端 Chrome 镜像查询/拉取/按 sha256(force=false) 清理未引用旧镜像的极窄接口；
+  #    严禁放行 exec、volumes、networks 或 force=true 镜像删除等其他接口。
   socket-proxy:
     image: ghcr.io/wollomatic/socket-proxy:1
     container_name: ange-chrome-socket-proxy
     restart: unless-stopped
     network_mode: "none"
     read_only: true
+    # 65534 为 nobody UID；GID 需匹配宿主机 /var/run/docker.sock 所属 docker 组 GID（Linux 可用 stat -c '%g' /var/run/docker.sock 查询）
     user: "65534:${DOCKER_GID:-999}"
     mem_limit: 32m
     security_opt:
@@ -315,6 +440,7 @@ services:
       - "-watchdoginterval=3600"
       - "-stoponwatchdog"
 
+  # 2. AnGe-Chrome 极薄纯 Go 网关（内建 /admin 管理控制台与多应用/多用户按需动态容器池，常驻 < 25MB）
   gateway:
     image: ${GATEWAY_IMAGE:-ghcr.io/liandu2024/ange-chrome:latest}
     container_name: ange-chrome-gateway
@@ -330,14 +456,22 @@ services:
     networks:
       - ange-chrome-net
     ports:
+      # HTTP 端口供外部 Nginx / Caddy / Cloudflare Tunnel 反代终结 HTTPS，或同机/内网服务端调用开放 API
       - "${GATEWAY_BIND:-127.0.0.1:8088}:8080"
+      # 内置自签 HTTPS 端口供局域网/IP 直连（满足 Selkies WebCodecs/剪贴板/音频的 HTTPS 安全上下文要求，含 /admin）
       - "${GATEWAY_TLS_BIND:-0.0.0.0:8443}:8443"
     volumes:
+      # Linux connect(2) 连接 Unix Domain Socket 需写权限，不可加 :ro（tmpfs 自身已限制 64KB + noexec/nosuid/nodev）
       - socket-proxy-run:/var/run/docker-proxy
+      # 网关专属持久化卷（存放 0600 权限的 seal.key 与 state.json，宿主机需 chown 65534:65534 ./data/gateway && chmod 700 ./data/gateway）
       - ./data/gateway:/data
+      # Chrome 官方托管策略共享卷（gateway 原子写入 0644 JSON，各用户 browser 容器只读挂载并由 Chrome inotify 实时热加载）
       - ./data/chrome-policy:/chrome-policy
+      # 共享字体目录（builtin 开源内置字体 + custom 后台上传自备版权字体，各用户 browser 容器只读挂载到 /usr/local/share/fonts/ange）
       - ./data/fonts:/fonts
+      # 只读挂载 init 脚本目录，供网关自动推导宿主机 <deployDir>/init 绝对路径（无需手工填写宿主机路径）
       - ./init:/init-scripts:ro
+      # 只读挂载各用户工作区及单容器配置目录，供网关 /shell/api/cursor-map 读取容器自动生成的 .ange-cursor-map.json
       - ./data/users:/host-data/users:ro
       - ./data/browser-config:/host-data/browser-config:ro
     environment:
@@ -383,6 +517,7 @@ services:
       - ANGE_CHROME_API_SECRET=${ANGE_CHROME_API_SECRET:-}
       - ANGE_CHROME_SESSION_SECRET=${ANGE_CHROME_SESSION_SECRET:-}
       - ANGE_CHROME_STANDALONE_PASSWORD_HASH=${ANGE_CHROME_STANDALONE_PASSWORD_HASH:-}
+      # 动态容器池浏览器模板参数透传
       - BROWSER_IMAGE=${BROWSER_IMAGE:-lscr.io/linuxserver/chrome:latest}
       - BROWSER_SHM_SIZE=${BROWSER_SHM_SIZE:-1gb}
       - BROWSER_MEM_LIMIT=${BROWSER_MEM_LIMIT:-2g}
@@ -411,6 +546,8 @@ services:
     depends_on:
       - socket-proxy
 
+  # 3. 旧单容器兼容模式（默认不随 docker compose up -d 拉起；仅当显式设置 ANGE_CHROME_POOL_ENABLED=false
+  #    并指定 --profile legacy-single 时启用）
   browser:
     profiles: ["legacy-single"]
     image: ${BROWSER_IMAGE:-lscr.io/linuxserver/chrome:latest}
@@ -467,6 +604,8 @@ services:
       - gateway
 
 networks:
+  # 自定义桥接网络供 gateway 与各动态用户容器 ange-chrome-u-* 按容器名互通；
+  # 严禁设置 internal: true（云浏览器需访问公网与局域网目标站点），且浏览器容器不配置宿主机 ports 映射。
   ange-chrome-net:
     name: ${ANGE_CHROME_POOL_NETWORK:-ange-chrome-net}
     driver: bridge
@@ -481,18 +620,54 @@ volumes:
 COMPOSE_EOF
 }
 
+sync_upgrade_helper() {
+  local target_upgrade="${INSTALL_DIR%/}/scripts/upgrade.sh"
+  if (( IN_REPO == 1 )) && [[ -f "${REPO_ROOT}/scripts/upgrade.sh" ]]; then
+    chmod 755 "${REPO_ROOT}/scripts/upgrade.sh"
+    mkdir -p "${INSTALL_DIR%/}/scripts"
+    if [[ "$(cd "$(dirname "${REPO_ROOT}/scripts/upgrade.sh")" && pwd)/upgrade.sh" != "$(cd "${INSTALL_DIR%/}/scripts" && pwd)/upgrade.sh" ]]; then
+      cp "${REPO_ROOT}/scripts/upgrade.sh" "$target_upgrade"
+    fi
+    chmod 755 "$target_upgrade"
+    return 0
+  fi
+
+  if (( IN_REPO == 0 )) && [[ "${ANGE_CHROME_SKIP_REMOTE_FETCH:-0}" != "1" ]] && [[ ! -f "$target_upgrade" ]]; then
+    mkdir -p "${INSTALL_DIR%/}/scripts"
+    local tmp_upg="${target_upgrade}.tmp.$$"
+    local fetched=0
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL --connect-timeout 8 --max-time 20 "$UPGRADE_RAW_URL" -o "$tmp_upg" < /dev/null 2>/dev/null; then
+        fetched=1
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO "$tmp_upg" --timeout=15 "$UPGRADE_RAW_URL" < /dev/null 2>/dev/null; then
+        fetched=1
+      fi
+    fi
+    if (( fetched == 1 )) && [[ -s "$tmp_upg" ]] && grep -Fq "AnGe-Chrome" "$tmp_upg" 2>/dev/null; then
+      mv "$tmp_upg" "$target_upgrade"
+      chmod 755 "$target_upgrade"
+      log_info "Downloaded host upgrade helper to ${target_upgrade}."
+    else
+      rm -f "$tmp_upg"
+      log_warn "Could not fetch optional host upgrade helper (${UPGRADE_RAW_URL}); continuing installation."
+    fi
+  fi
+}
+
 check_docker
 
 if (( LOCAL_BUILD == 1 )); then
-  if [[ ! -f "${REPO_ROOT}/Dockerfile" ]]; then
-    log_err "--build requires Dockerfile in ${REPO_ROOT}"
+  if (( IN_REPO == 0 )) || [[ -z "$REPO_ROOT" || ! -f "${REPO_ROOT}/Dockerfile" ]]; then
+    log_err "--build requires a cloned AnGe-Chrome source repository containing Dockerfile (run 'git clone' first, or omit --build to pull the official GHCR image)."
     exit 1
   fi
   if (( IMAGE_EXPLICIT == 0 )); then
     GATEWAY_IMAGE="ange-chrome:local"
   fi
   log_info "Building gateway image locally (${GATEWAY_IMAGE})..."
-  docker build -t "${GATEWAY_IMAGE}" "${REPO_ROOT}"
+  docker build -t "${GATEWAY_IMAGE}" "${REPO_ROOT}" < /dev/null
 fi
 
 DEPLOY_DIR="${INSTALL_DIR%/}/deploy"
@@ -501,36 +676,30 @@ prepare_gateway_data_dir "${DEPLOY_DIR}/data/gateway"
 prepare_chrome_policy_dir "${DEPLOY_DIR}/data/chrome-policy"
 prepare_fonts_dir "${DEPLOY_DIR}/data/fonts"
 
-if [[ -f "${REPO_ROOT}/deploy/init/10-clean-chrome-locks.sh" ]]; then
-  chmod 755 "${REPO_ROOT}/deploy/init/10-clean-chrome-locks.sh"
-fi
-if [[ -f "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh" ]]; then
-  chmod 755 "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh"
-  if [[ "$(cd "$(dirname "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh")" && pwd)/20-chrome-keepalive.sh" != "$(cd "${DEPLOY_DIR}/init" && pwd)/20-chrome-keepalive.sh" ]]; then
-    cp "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh" "${DEPLOY_DIR}/init/20-chrome-keepalive.sh"
-    chmod 755 "${DEPLOY_DIR}/init/20-chrome-keepalive.sh"
+if (( IN_REPO == 1 )); then
+  if [[ -f "${REPO_ROOT}/deploy/init/10-clean-chrome-locks.sh" ]]; then
+    chmod 755 "${REPO_ROOT}/deploy/init/10-clean-chrome-locks.sh"
+  fi
+  if [[ -f "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh" ]]; then
+    chmod 755 "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh"
+    if [[ "$(cd "$(dirname "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh")" && pwd)/20-chrome-keepalive.sh" != "$(cd "${DEPLOY_DIR}/init" && pwd)/20-chrome-keepalive.sh" ]]; then
+      cp "${REPO_ROOT}/deploy/init/20-chrome-keepalive.sh" "${DEPLOY_DIR}/init/20-chrome-keepalive.sh"
+      chmod 755 "${DEPLOY_DIR}/init/20-chrome-keepalive.sh"
+    fi
+  fi
+  if [[ -f "${REPO_ROOT}/deploy/scripts/download-fonts.sh" ]]; then
+    chmod 755 "${REPO_ROOT}/deploy/scripts/download-fonts.sh"
+    mkdir -p "${DEPLOY_DIR}/scripts"
+    if [[ "$(cd "$(dirname "${REPO_ROOT}/deploy/scripts/download-fonts.sh")" && pwd)/download-fonts.sh" != "$(cd "${DEPLOY_DIR}/scripts" && pwd)/download-fonts.sh" ]]; then
+      cp "${REPO_ROOT}/deploy/scripts/download-fonts.sh" "${DEPLOY_DIR}/scripts/download-fonts.sh"
+    fi
+    chmod 755 "${DEPLOY_DIR}/scripts/download-fonts.sh"
   fi
 fi
+
 prepare_init_script "${DEPLOY_DIR}/init/10-clean-chrome-locks.sh"
 prepare_compose_file "${DEPLOY_DIR}/docker-compose.yml"
-
-if [[ -f "${REPO_ROOT}/deploy/scripts/download-fonts.sh" ]]; then
-  chmod 755 "${REPO_ROOT}/deploy/scripts/download-fonts.sh"
-  mkdir -p "${DEPLOY_DIR}/scripts"
-  if [[ "$(cd "$(dirname "${REPO_ROOT}/deploy/scripts/download-fonts.sh")" && pwd)/download-fonts.sh" != "$(cd "${DEPLOY_DIR}/scripts" && pwd)/download-fonts.sh" ]]; then
-    cp "${REPO_ROOT}/deploy/scripts/download-fonts.sh" "${DEPLOY_DIR}/scripts/download-fonts.sh"
-  fi
-  chmod 755 "${DEPLOY_DIR}/scripts/download-fonts.sh"
-fi
-
-if [[ -f "${REPO_ROOT}/scripts/upgrade.sh" ]]; then
-  chmod 755 "${REPO_ROOT}/scripts/upgrade.sh"
-  mkdir -p "${INSTALL_DIR%/}/scripts"
-  if [[ "$(cd "$(dirname "${REPO_ROOT}/scripts/upgrade.sh")" && pwd)/upgrade.sh" != "$(cd "${INSTALL_DIR%/}/scripts" && pwd)/upgrade.sh" ]]; then
-    cp "${REPO_ROOT}/scripts/upgrade.sh" "${INSTALL_DIR%/}/scripts/upgrade.sh"
-  fi
-  chmod 755 "${INSTALL_DIR%/}/scripts/upgrade.sh"
-fi
+sync_upgrade_helper
 
 BROWSER_IMG="lscr.io/linuxserver/chrome:latest"
 if (( USE_CHROMIUM == 1 )); then
@@ -557,25 +726,78 @@ if [[ -f "$ENV_FILE" && "$FORCE_ENV" -eq 0 ]]; then
   if (( USE_CHROMIUM == 1 )); then
     upsert_env_kv "$ENV_FILE" "BROWSER_IMAGE" "BROWSER_IMAGE=${BROWSER_IMG}"
   fi
-  if [[ -n "$HTTP_PORT" ]]; then
-    upsert_env_kv "$ENV_FILE" "GATEWAY_BIND" "GATEWAY_BIND=127.0.0.1:${HTTP_PORT}"
+
+  if (( HTTP_BIND_EXPLICIT == 1 )); then
+    upsert_env_kv "$ENV_FILE" "GATEWAY_BIND" "GATEWAY_BIND=${HTTP_BIND}"
+  elif (( HTTP_HOST_EXPLICIT == 1 || HTTP_PORT_EXPLICIT == 1 )); then
+    cur_http_bind="$(grep -E '^GATEWAY_BIND=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+    [[ -n "$cur_http_bind" && "$cur_http_bind" == *:* ]] || cur_http_bind="127.0.0.1:8088"
+    next_http_host="${cur_http_bind%:*}"
+    next_http_port="${cur_http_bind##*:}"
+    if (( HTTP_HOST_EXPLICIT == 1 )); then
+      next_http_host="$HTTP_HOST"
+    fi
+    if (( HTTP_PORT_EXPLICIT == 1 )); then
+      next_http_port="$HTTP_PORT"
+    fi
+    upsert_env_kv "$ENV_FILE" "GATEWAY_BIND" "GATEWAY_BIND=${next_http_host}:${next_http_port}"
   fi
-  if [[ -n "$HTTPS_PORT" ]]; then
-    upsert_env_kv "$ENV_FILE" "GATEWAY_TLS_BIND" "GATEWAY_TLS_BIND=0.0.0.0:${HTTPS_PORT}"
+
+  if (( HTTPS_BIND_EXPLICIT == 1 )); then
+    upsert_env_kv "$ENV_FILE" "GATEWAY_TLS_BIND" "GATEWAY_TLS_BIND=${HTTPS_BIND}"
+  elif (( HTTPS_HOST_EXPLICIT == 1 || HTTPS_PORT_EXPLICIT == 1 )); then
+    cur_https_bind="$(grep -E '^GATEWAY_TLS_BIND=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+    [[ -n "$cur_https_bind" && "$cur_https_bind" == *:* ]] || cur_https_bind="0.0.0.0:8443"
+    next_https_host="${cur_https_bind%:*}"
+    next_https_port="${cur_https_bind##*:}"
+    if (( HTTPS_HOST_EXPLICIT == 1 )); then
+      next_https_host="$HTTPS_HOST"
+    fi
+    if (( HTTPS_PORT_EXPLICIT == 1 )); then
+      next_https_port="$HTTPS_PORT"
+    fi
+    upsert_env_kv "$ENV_FILE" "GATEWAY_TLS_BIND" "GATEWAY_TLS_BIND=${next_https_host}:${next_https_port}"
+  fi
+
+  if (( TLS_HOSTS_EXPLICIT == 1 )); then
+    upsert_env_kv "$ENV_FILE" "ANGE_CHROME_TLS_HOSTS" "ANGE_CHROME_TLS_HOSTS=${TLS_HOSTS}"
+  fi
+  if (( PUBLIC_URL_EXPLICIT == 1 )); then
+    upsert_env_kv "$ENV_FILE" "ANGE_CHROME_PUBLIC_URL" "ANGE_CHROME_PUBLIC_URL=${PUBLIC_URL}"
   fi
   if [[ -n "$STANDALONE_HASH" ]]; then
     upsert_env_kv "$ENV_FILE" "ANGE_CHROME_STANDALONE_PASSWORD_HASH" "ANGE_CHROME_STANDALONE_PASSWORD_HASH='${STANDALONE_HASH}'"
   fi
 else
-  if [[ -z "$HTTP_PORT" ]]; then
-    HTTP_PORT="$(find_free_port 8088 0)"
+  if (( HTTP_BIND_EXPLICIT == 1 )); then
+    EFFECTIVE_HTTP_BIND="$HTTP_BIND"
+    EFFECTIVE_HTTP_PORT="${HTTP_BIND##*:}"
+  else
+    if [[ -z "$HTTP_PORT" ]]; then
+      HTTP_PORT="$(find_free_port 8088 0)"
+    fi
+    EFFECTIVE_HTTP_PORT="$HTTP_PORT"
+    EFFECTIVE_HTTP_BIND="${HTTP_HOST}:${EFFECTIVE_HTTP_PORT}"
   fi
-  if [[ -z "$HTTPS_PORT" ]]; then
-    HTTPS_PORT="$(find_free_port 8443 "$HTTP_PORT")"
+
+  if (( HTTPS_BIND_EXPLICIT == 1 )); then
+    EFFECTIVE_HTTPS_BIND="$HTTPS_BIND"
+    EFFECTIVE_HTTPS_PORT="${HTTPS_BIND##*:}"
+  else
+    if [[ -z "$HTTPS_PORT" ]]; then
+      HTTPS_PORT="$(find_free_port 8443 "$EFFECTIVE_HTTP_PORT")"
+    fi
+    EFFECTIVE_HTTPS_PORT="$HTTPS_PORT"
+    EFFECTIVE_HTTPS_BIND="${HTTPS_HOST}:${EFFECTIVE_HTTPS_PORT}"
   fi
 
   DOCKER_GID="$(detect_docker_gid)"
-  LAN_IP="$(detect_lan_ip)"
+  if (( TLS_HOSTS_EXPLICIT == 1 )); then
+    EFFECTIVE_TLS_HOSTS="$TLS_HOSTS"
+  else
+    EFFECTIVE_TLS_HOSTS="$(detect_lan_ip)"
+  fi
+  EFFECTIVE_PUBLIC_URL="$PUBLIC_URL"
   SESSION_SECRET="$(gen_random_36b_secret "ags_")"
   UPSTREAM_PASS="$(gen_random_36b_secret "")"
 
@@ -599,11 +821,11 @@ UPSTREAM_BASIC_PASS=${UPSTREAM_PASS}
 
 DOCKER_GID=${DOCKER_GID}
 GATEWAY_IMAGE=${GATEWAY_IMAGE}
-GATEWAY_BIND=127.0.0.1:${HTTP_PORT}
-GATEWAY_TLS_BIND=0.0.0.0:${HTTPS_PORT}
+GATEWAY_BIND=${EFFECTIVE_HTTP_BIND}
+GATEWAY_TLS_BIND=${EFFECTIVE_HTTPS_BIND}
 ANGE_CHROME_TLS_LISTEN=:8443
-ANGE_CHROME_TLS_HOSTS=${LAN_IP}
-ANGE_CHROME_PUBLIC_URL=
+ANGE_CHROME_TLS_HOSTS=${EFFECTIVE_TLS_HOSTS}
+ANGE_CHROME_PUBLIC_URL=${EFFECTIVE_PUBLIC_URL}
 
 BROWSER_IMAGE=${BROWSER_IMG}
 ANGE_CHROME_DRIVER=selkies
@@ -621,6 +843,8 @@ SELKIES_VIDEO_BITRATE=15000,100-1000000
 SELKIES_AUDIO_ON_START=true
 SELKIES_AUDIO_FRAME_DURATION_MS=10
 SELKIES_AUDIO_REDUNDANCY=false
+SELKIES_JPEG_QUALITY=90,1-100
+SELKIES_PAINT_OVER_JPEG_QUALITY=98,1-100
 SELKIES_CPU_ENCODE_THREADING=true
 SELKIES_UI_TITLE=AnGe-Chrome
 
@@ -648,21 +872,30 @@ PUID=1000
 PGID=1000
 ENV_EOF
   chmod 600 "$ENV_FILE"
-  log_info "Generated ${ENV_FILE} (mode 0600, HTTP=${HTTP_PORT}, HTTPS=${HTTPS_PORT}, DOCKER_GID=${DOCKER_GID})."
+  log_info "Generated ${ENV_FILE} (mode 0600, HTTP=${EFFECTIVE_HTTP_BIND}, HTTPS=${EFFECTIVE_HTTPS_BIND}, DOCKER_GID=${DOCKER_GID})."
 fi
 
 log_info "Starting AnGe-Chrome stack in ${DEPLOY_DIR}..."
 (
   cd "${DEPLOY_DIR}"
   # Pool mode creates containers through the Engine API, which needs a local image.
-  docker compose --profile legacy-single pull --policy missing browser
-  docker compose up -d
+  docker compose --profile legacy-single pull --policy missing browser < /dev/null
+  docker compose up -d < /dev/null
 )
 
 FINAL_HTTP="$(grep -E '^GATEWAY_BIND=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || printf '127.0.0.1:8088')"
-FINAL_HTTPS_PORT="$(grep -E '^GATEWAY_TLS_BIND=' "$ENV_FILE" | tail -n1 | awk -F: '{print $NF}' || printf '8443')"
+FINAL_HTTP_HOST="${FINAL_HTTP%:*}"
+FINAL_HTTP_PORT="${FINAL_HTTP##*:}"
+FINAL_HTTPS="$(grep -E '^GATEWAY_TLS_BIND=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || printf '0.0.0.0:8443')"
+FINAL_HTTPS_HOST="${FINAL_HTTPS%:*}"
+FINAL_HTTPS_PORT="${FINAL_HTTPS##*:}"
 FINAL_TLS_HOST="$(grep -E '^ANGE_CHROME_TLS_HOSTS=' "$ENV_FILE" | tail -n1 | cut -d= -f2- | cut -d, -f1 || true)"
 DISPLAY_HOST="${FINAL_TLS_HOST:-127.0.0.1}"
+ADMIN_HOST="$DISPLAY_HOST"
+if [[ -n "$FINAL_HTTPS_HOST" && "$FINAL_HTTPS_HOST" != "0.0.0.0" && "$FINAL_HTTPS_HOST" != "[::]" ]]; then
+  ADMIN_HOST="$FINAL_HTTPS_HOST"
+fi
+HTTP_SCHEME="http"
 HTTPS_SCHEME="https"
 
 log_info "AnGe-Chrome v0.3.1 deployment complete!"
@@ -670,5 +903,9 @@ printf '  - Deploy directory : %s\n' "${DEPLOY_DIR}"
 printf '  - Gateway Data Dir : %s/data/gateway\n' "${DEPLOY_DIR}"
 printf '  - Fonts Dir        : %s/data/fonts\n' "${DEPLOY_DIR}"
 printf '  - Config (.env)    : %s (mode 0600)\n' "${ENV_FILE}"
-printf '  - Admin Console    : %s://%s:%s/admin\n' "${HTTPS_SCHEME}" "${DISPLAY_HOST}" "${FINAL_HTTPS_PORT}"
-printf '  - Local Open API   : %s/api/v1/health\n' "${FINAL_HTTP}"
+printf '  - Admin Console    : %s://%s:%s/admin\n' "${HTTPS_SCHEME}" "${ADMIN_HOST}" "${FINAL_HTTPS_PORT}"
+if [[ "$FINAL_HTTP_HOST" == "0.0.0.0" || "$FINAL_HTTP_HOST" == "[::]" ]]; then
+  printf '  - Open API         : %s://%s:%s/api/v1/health (bound to %s)\n' "${HTTP_SCHEME}" "${DISPLAY_HOST}" "${FINAL_HTTP_PORT}" "${FINAL_HTTP}"
+else
+  printf '  - Open API         : %s://%s/api/v1/health\n' "${HTTP_SCHEME}" "${FINAL_HTTP}"
+fi
