@@ -621,3 +621,82 @@ func TestTelemetryCollector_MultiTargetSanitizationEvictionAndClearVsReset(t *te
 		t.Fatalf("expected extra tab page-extra closed during reset, got %v", gotClosed)
 	}
 }
+
+func TestReloadWorkspace_HangingTargetReturnsBoundedSuccess(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		gotCache   bool
+		gotReload  bool
+		reloadDone = make(chan struct{})
+	)
+	var srv *testpipe.Server
+	srv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[{"id":"page-hang","type":"page","title":"Hang","url":"https://hang.example/","webSocketDebuggerUrl":"ws://%s/devtools/page/hang"}]`, srv.HostPort)
+		case "/devtools/page/hang":
+			ws, err := upgradeMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			for {
+				req, err := ws.readJSON()
+				if err != nil {
+					return
+				}
+				method, _ := req["method"].(string)
+				switch method {
+				case "Network.clearBrowserCache":
+					mu.Lock()
+					gotCache = true
+					mu.Unlock()
+					_ = ws.writeJSON(map[string]any{"id": req["id"], "result": map[string]any{}})
+				case "Page.reload":
+					mu.Lock()
+					if !gotReload {
+						gotReload = true
+						close(reloadDone)
+					}
+					mu.Unlock()
+					// Intentionally do not respond to simulate a slow/hanging proxy target blocking commit.
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClientWithDialer(srv.HostPort, false, srv.Listener.DialContext)
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	if err := cli.ReloadWorkspace(ctx, ReloadOptions{
+		IgnoreCache:       true,
+		ClearBrowserCache: true,
+		Action:            "reload",
+	}); err != nil {
+		t.Fatalf("expected hanging Page.reload to return bounded nil, got %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected ReloadWorkspace to return within bounded commit wait, took %v", elapsed)
+	}
+
+	select {
+	case <-reloadDone:
+	case <-time.After(time.Second):
+		t.Fatal("expected Page.reload frame to reach browser")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !gotCache || !gotReload {
+		t.Fatalf("expected cache=%v reload=%v both true", gotCache, gotReload)
+	}
+}

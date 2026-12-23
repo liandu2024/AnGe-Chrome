@@ -1197,6 +1197,59 @@ func (c *TelemetryCollector) handleLoadingFailed(sessionID string, rawParams jso
 	c.notifySubscribers()
 }
 
+const defaultReloadCommitWait = 1500 * time.Millisecond
+
+func callAsyncNavigationRPC(ctx context.Context, ws *wsConn, id int, method string, params any, commitWait time.Duration) error {
+	if commitWait <= 0 {
+		commitWait = defaultReloadCommitWait
+	}
+	now := time.Now()
+	deadline := now.Add(commitWait)
+	if ctxDL, ok := ctx.Deadline(); ok {
+		safeDL := ctxDL.Add(-250 * time.Millisecond)
+		if safeDL.After(now.Add(100*time.Millisecond)) && safeDL.Before(deadline) {
+			deadline = safeDL
+		} else if ctxDL.Before(deadline) {
+			deadline = ctxDL
+		}
+	}
+	_ = ws.setDeadline(deadline)
+
+	raw, err := json.Marshal(rpcRequest{
+		ID:     id,
+		Method: method,
+		Params: params,
+	})
+	if err != nil {
+		return err
+	}
+	if err := ws.writeFrame(0x1, raw); err != nil {
+		return err
+	}
+
+	for {
+		msg, err := ws.readTextMessage()
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil {
+				return nil
+			}
+			return err
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal(msg, &env); err != nil {
+			continue
+		}
+		if env.ID != id {
+			continue
+		}
+		if env.Error != nil {
+			return fmt.Errorf("cdp %s error (%d): %s", method, env.Error.Code, env.Error.Message)
+		}
+		return nil
+	}
+}
+
 // ReloadWorkspace executes an optional browser cache flush and reloads or navigates back/forward on the active page target.
 func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error {
 	if c == nil {
@@ -1248,15 +1301,16 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		return err
 	}
 	defer func() {
+		_ = ws.setDeadline(time.Now().Add(100 * time.Millisecond))
 		_ = ws.writeFrame(0x8, nil)
 		_ = ws.Close()
 	}()
 
-	if dl, ok := ctx.Deadline(); ok {
-		_ = ws.setDeadline(dl)
-	} else {
-		_ = ws.setDeadline(time.Now().Add(4 * time.Second))
+	cacheDL := time.Now().Add(2 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(cacheDL) {
+		cacheDL = dl
 	}
+	_ = ws.setDeadline(cacheDL)
 
 	rpcID := 1
 	if opts.ClearBrowserCache {
@@ -1266,9 +1320,9 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 
 	switch action {
 	case "reload":
-		return ws.callRPC(rpcID, "Page.reload", map[string]bool{
+		return callAsyncNavigationRPC(ctx, ws, rpcID, "Page.reload", map[string]bool{
 			"ignoreCache": opts.IgnoreCache,
-		})
+		}, defaultReloadCommitWait)
 	case "back", "forward":
 		delta := -1
 		if action == "forward" {
@@ -1288,9 +1342,9 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		if targetIdx < 0 || targetIdx >= len(hist.Entries) {
 			return nil
 		}
-		return ws.callRPC(rpcID, "Page.navigateToHistoryEntry", map[string]int{
+		return callAsyncNavigationRPC(ctx, ws, rpcID, "Page.navigateToHistoryEntry", map[string]int{
 			"entryId": hist.Entries[targetIdx].ID,
-		})
+		}, defaultReloadCommitWait)
 	default:
 		return nil
 	}
