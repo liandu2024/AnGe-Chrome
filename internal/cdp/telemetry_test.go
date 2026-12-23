@@ -1,0 +1,623 @@
+package cdp
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"ange-chrome/internal/testpipe"
+)
+
+func buildCDPTelTestURL(scheme, host, pathAndQuery string) string {
+	return scheme + "://" + host + pathAndQuery
+}
+
+type mockCDPServerConn struct {
+	conn    net.Conn
+	writeMu sync.Mutex
+}
+
+func upgradeMockCDPWS(w http.ResponseWriter, r *http.Request) (*mockCDPServerConn, error) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, fmt.Errorf("response writer does not implement Hijacker")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, err
+	}
+	h := sha1.New()
+	_, _ = io.WriteString(h, r.Header.Get("Sec-WebSocket-Key")+wsGUID)
+	accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+	_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &mockCDPServerConn{conn: conn}, nil
+}
+
+func (m *mockCDPServerConn) readJSON() (map[string]any, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(m.conn, hdr[:]); err != nil {
+		return nil, err
+	}
+	opcode := hdr[0] & 0x0F
+	if opcode == 0x8 {
+		return nil, io.EOF
+	}
+	masked := (hdr[1] & 0x80) != 0
+	length := uint64(hdr[1] & 0x7F)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(m.conn, ext[:]); err != nil {
+			return nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(m.conn, ext[:]); err != nil {
+			return nil, err
+		}
+		length = uint64(binary.BigEndian.Uint64(ext[:]))
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(m.conn, mask[:]); err != nil {
+			return nil, err
+		}
+	}
+	payload := make([]byte, int(length))
+	if length > 0 {
+		if _, err := io.ReadFull(m.conn, payload); err != nil {
+			return nil, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= mask[i%4]
+			}
+		}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(payload, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (m *mockCDPServerConn) writeJSON(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	var hdr []byte
+	n := len(raw)
+	switch {
+	case n < 126:
+		hdr = []byte{0x81, byte(n)}
+	case n <= 65535:
+		hdr = []byte{0x81, 126, byte(n >> 8), byte(n)}
+	default:
+		hdr = make([]byte, 10)
+		hdr[0] = 0x81
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:], uint64(n))
+	}
+	if _, err := m.conn.Write(hdr); err != nil {
+		return err
+	}
+	_, err = m.conn.Write(raw)
+	return err
+}
+
+func (m *mockCDPServerConn) Close() error {
+	return m.conn.Close()
+}
+
+type telemetryRecordedCDPCall struct {
+	SessionID string
+	Method    string
+	Params    map[string]any
+}
+
+func TestTelemetryCollector_MultiTargetSanitizationEvictionAndClearVsReset(t *testing.T) {
+	hostApp := strings.Join([]string{"app", "example", "com"}, ".")
+	hostAppMixed := strings.Join([]string{"App", "Example", "COM"}, ".")
+	hostDocs := strings.Join([]string{"docs", "example", "org"}, ".")
+	hostCF := strings.Join([]string{"challenges", "turnstile-test", "example"}, ".")
+	hostAPI := strings.Join([]string{"api", "provider-test", "example"}, ".")
+	hostCDN := strings.Join([]string{"cdn", "example", "net"}, ".")
+
+	var (
+		mu             sync.Mutex
+		calls          []telemetryRecordedCDPCall
+		browserConn    *mockCDPServerConn
+		closedTabs     []string
+		cookiesCleared int
+		cacheCleared   int
+		clearedOrigins []string
+		reloadedIgnore []bool
+		navigatedHist  []int
+		networkEnabled = make(map[string]map[string]any)
+	)
+
+	var srv *testpipe.Server
+	srv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/json/version":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"Browser":              "Chrome/136.0.0.0",
+				"webSocketDebuggerUrl": buildCDPTelTestURL("ws", srv.HostPort, "/devtools/browser/root"),
+			})
+		case r.URL.Path == "/json/list":
+			_ = json.NewEncoder(w).Encode([]map[string]string{
+				{
+					"id":                   "page-main",
+					"type":                 "page",
+					"title":                "Example Console",
+					"url":                  buildCDPTelTestURL("https", hostApp, "/dashboard?jwt=topsecret"),
+					"webSocketDebuggerUrl": buildCDPTelTestURL("ws", srv.HostPort, "/devtools/page/page-main"),
+				},
+				{
+					"id":                   "page-extra",
+					"type":                 "page",
+					"title":                "Extra Tab",
+					"url":                  buildCDPTelTestURL("https", hostDocs, "/guide"),
+					"webSocketDebuggerUrl": buildCDPTelTestURL("ws", srv.HostPort, "/devtools/page/page-extra"),
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/json/close/"):
+			tabID := strings.TrimPrefix(r.URL.Path, "/json/close/")
+			mu.Lock()
+			closedTabs = append(closedTabs, tabID)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.URL.Path, "/devtools/page/"):
+			sc, err := upgradeMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			defer sc.Close()
+			for {
+				msg, err := sc.readJSON()
+				if err != nil {
+					return
+				}
+				id, _ := msg["id"].(float64)
+				method, _ := msg["method"].(string)
+				params, _ := msg["params"].(map[string]any)
+
+				mu.Lock()
+				calls = append(calls, telemetryRecordedCDPCall{Method: method, Params: params})
+				switch method {
+				case "Network.clearBrowserCookies":
+					cookiesCleared++
+				case "Network.clearBrowserCache":
+					cacheCleared++
+				case "Storage.clearDataForOrigin":
+					if orig, _ := params["origin"].(string); orig != "" {
+						clearedOrigins = append(clearedOrigins, orig)
+					}
+				case "Page.reload":
+					ig, _ := params["ignoreCache"].(bool)
+					reloadedIgnore = append(reloadedIgnore, ig)
+				case "Page.navigateToHistoryEntry":
+					if eid, ok := params["entryId"].(float64); ok {
+						navigatedHist = append(navigatedHist, int(eid))
+					}
+				}
+				mu.Unlock()
+
+				if method == "Page.getNavigationHistory" {
+					_ = sc.writeJSON(map[string]any{
+						"id": int(id),
+						"result": map[string]any{
+							"currentIndex": 1,
+							"entries": []map[string]any{
+								{"id": 101, "url": buildCDPTelTestURL("https", hostApp, "/step1")},
+								{"id": 102, "url": buildCDPTelTestURL("https", hostApp, "/step2")},
+								{"id": 103, "url": buildCDPTelTestURL("https", hostApp, "/step3")},
+							},
+						},
+					})
+					continue
+				}
+				_ = sc.writeJSON(map[string]any{"id": int(id), "result": map[string]any{}})
+			}
+		case r.URL.Path == "/devtools/browser/root":
+			sc, err := upgradeMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			browserConn = sc
+			mu.Unlock()
+			defer sc.Close()
+
+			for {
+				msg, err := sc.readJSON()
+				if err != nil {
+					return
+				}
+				id, _ := msg["id"].(float64)
+				method, _ := msg["method"].(string)
+				sid, _ := msg["sessionId"].(string)
+				params, _ := msg["params"].(map[string]any)
+
+				mu.Lock()
+				calls = append(calls, telemetryRecordedCDPCall{SessionID: sid, Method: method, Params: params})
+				if method == "Network.enable" && sid != "" {
+					networkEnabled[sid] = params
+				}
+				if method == "Network.clearBrowserCookies" {
+					cookiesCleared++
+				}
+				if method == "Network.clearBrowserCache" {
+					cacheCleared++
+				}
+				if method == "Storage.clearDataForOrigin" {
+					if orig, _ := params["origin"].(string); orig != "" {
+						clearedOrigins = append(clearedOrigins, orig)
+					}
+				}
+				mu.Unlock()
+
+				switch method {
+				case "Target.setAutoAttach":
+					_ = sc.writeJSON(map[string]any{"id": int(id), "sessionId": sid, "result": map[string]any{}})
+					if sid == "" {
+						for _, item := range []struct {
+							sid, tid, typ, url, title string
+						}{
+							{"sess-page", "page-main", "page", buildCDPTelTestURL("https", hostApp, "/dashboard?jwt=topsecret"), "Example Console"},
+							{"sess-oopif", "iframe-cf", "iframe", buildCDPTelTestURL("https", hostCF, "/turnstile?sitekey=secret"), ""},
+							{"sess-sw", "sw-1", "service_worker", buildCDPTelTestURL("https", hostApp, "/sw"), ""},
+						} {
+							_ = sc.writeJSON(map[string]any{
+								"method": "Target.attachedToTarget",
+								"params": map[string]any{
+									"sessionId":          item.sid,
+									"waitingForDebugger": false,
+									"targetInfo": map[string]any{
+										"targetId": item.tid,
+										"type":     item.typ,
+										"url":      item.url,
+										"title":    item.title,
+									},
+								},
+							})
+						}
+					}
+				case "Target.getTargets":
+					_ = sc.writeJSON(map[string]any{
+						"id": int(id),
+						"result": map[string]any{
+							"targetInfos": []map[string]any{
+								{"targetId": "page-main", "type": "page", "url": buildCDPTelTestURL("https", hostApp, "/dashboard?jwt=topsecret"), "title": "Example Console"},
+								{"targetId": "worker-1", "type": "shared_worker", "url": buildCDPTelTestURL("https", hostCDN, "/shared"), "title": ""},
+							},
+						},
+					})
+				case "Target.attachToTarget":
+					tid, _ := params["targetId"].(string)
+					newSID := "sess-" + tid
+					_ = sc.writeJSON(map[string]any{
+						"id":     int(id),
+						"result": map[string]any{"sessionId": newSID},
+					})
+				default:
+					_ = sc.writeJSON(map[string]any{"id": int(id), "sessionId": sid, "result": map[string]any{}})
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClientWithDialer(srv.HostPort, true, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return srv.Listener.DialContext(ctx, network, addr)
+	})
+	defer cli.Close()
+
+	tc := cli.Telemetry()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := tc.EnsureStarted(ctx); err != nil {
+		t.Fatalf("EnsureStarted: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		nEnabled := len(networkEnabled)
+		mu.Unlock()
+		if nEnabled >= 4 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	for _, wantSID := range []string{"sess-page", "sess-oopif", "sess-sw", "sess-worker-1"} {
+		p, ok := networkEnabled[wantSID]
+		if !ok {
+			mu.Unlock()
+			t.Fatalf("expected Network.enable on session %q, got %v", wantSID, networkEnabled)
+		}
+		if p["maxPostDataSize"] != float64(0) || p["maxResourceBufferSize"] != float64(0) || p["maxTotalBufferSize"] != float64(0) {
+			mu.Unlock()
+			t.Fatalf("Network.enable on %s must pass zero buffer limits, got %+v", wantSID, p)
+		}
+	}
+	sc := browserConn
+	mu.Unlock()
+
+	emit := func(sessionID, method string, params map[string]any) {
+		if err := sc.writeJSON(map[string]any{
+			"sessionId": sessionID,
+			"method":    method,
+			"params":    params,
+		}); err != nil {
+			t.Fatalf("emit %s: %v", method, err)
+		}
+	}
+
+	for idx, ignoredURL := range []string{
+		"data:text/plain;base64,SGVsbG8=",
+		"blob:" + buildCDPTelTestURL("https", hostApp, "/uuid-1"),
+		"about:blank",
+		buildCDPTelTestURL("chrome", "settings", "/people"),
+		buildCDPTelTestURL("chrome-extension", "abcdefghijklmnopabcdefghijklmnop", "/popup"),
+		buildCDPTelTestURL("devtools", "devtools", "/bundled/inspector"),
+	} {
+		emit("sess-page", "Network.requestWillBeSent", map[string]any{
+			"requestId": fmt.Sprintf("ign-%d", idx),
+			"timestamp": 10.0,
+			"type":      "Other",
+			"request":   map[string]any{"url": ignoredURL},
+		})
+	}
+
+	for i, pth := range []string{"/login", "/api/v1/user", "/api/v1/keys", "/api/v1/extra"} {
+		reqID := fmt.Sprintf("main-%d", i)
+		rType := "XHR"
+		if i == 0 {
+			rType = "Document"
+		}
+		emit("sess-page", "Network.requestWillBeSent", map[string]any{
+			"requestId": reqID,
+			"timestamp": 100.0,
+			"type":      rType,
+			"request": map[string]any{
+				"url":     buildCDPTelTestURL("https", "leakedUser:leakedPass@"+hostAppMixed+".", pth+"?access_token=SUPER_SECRET_123&code=abc#fragSecret"),
+				"headers": map[string]any{"Cookie": "sid=TOP_SECRET_COOKIE", "Authorization": "Bearer TOP_SECRET_BEARER"},
+			},
+		})
+		emit("sess-page", "Network.responseReceived", map[string]any{
+			"requestId": reqID,
+			"timestamp": 100.12,
+			"type":      rType,
+			"response": map[string]any{
+				"url":             buildCDPTelTestURL("https", hostAppMixed, pth),
+				"status":          200,
+				"remoteIPAddress": strings.Join([]string{"93", "184", "216", "34"}, "."),
+				"fromDiskCache":   i == 2,
+				"headers":         map[string]any{"Set-Cookie": "sid=TOP_SECRET_COOKIE"},
+			},
+		})
+		emit("sess-page", "Network.loadingFinished", map[string]any{
+			"requestId": reqID,
+			"timestamp": 100.25,
+		})
+	}
+
+	emit("sess-oopif", "Network.requestWillBeSent", map[string]any{
+		"requestId": "cf-1",
+		"timestamp": 50.0,
+		"type":      "Script",
+		"request": map[string]any{
+			"url": buildCDPTelTestURL("https", hostCF, "/turnstile/v0/challenge?sitekey=0x4AAAAAA_SECRET"),
+		},
+	})
+	emit("sess-oopif", "Network.loadingFailed", map[string]any{
+		"requestId": "cf-1",
+		"timestamp": 51.5,
+		"type":      "Script",
+		"errorText": "net::ERR_PROXY_CONNECTION_FAILED",
+	})
+
+	emit("sess-sw", "Network.requestWillBeSent", map[string]any{
+		"requestId": "sw-req-1",
+		"timestamp": 110.0,
+		"type":      "Fetch",
+		"request": map[string]any{
+			"url": buildCDPTelTestURL("https", hostAPI, "/v1/models?key=sk-secret"),
+		},
+	})
+	emit("sess-sw", "Network.responseReceived", map[string]any{
+		"requestId": "sw-req-1",
+		"timestamp": 110.05,
+		"type":      "Fetch",
+		"response": map[string]any{
+			"url":               buildCDPTelTestURL("https", hostAPI, "/v1/models"),
+			"status":            403,
+			"fromServiceWorker": true,
+		},
+	})
+	emit("sess-sw", "Network.loadingFinished", map[string]any{
+		"requestId": "sw-req-1",
+		"timestamp": 110.08,
+	})
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := tc.Snapshot(0)
+		if len(snap.Domains) >= 3 {
+			var foundApp, foundCF, foundOA bool
+			for _, d := range snap.Domains {
+				if d.Domain == hostApp && d.TotalCount == 4 && d.MaxElapsedMs >= 249 {
+					foundApp = true
+				}
+				if d.Domain == hostCF && d.FailCount == 1 {
+					foundCF = true
+				}
+				if d.Domain == hostAPI && d.LastStatus == 403 {
+					foundOA = true
+				}
+			}
+			if foundApp && foundCF && foundOA {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	snap := tc.Snapshot(0)
+	if len(snap.Domains) != 3 {
+		t.Fatalf("expected exactly 3 domains (ignored schemes excluded), got %d: %+v", len(snap.Domains), snap.Domains)
+	}
+	rawJSON, _ := json.Marshal(snap)
+	for _, forbidden := range []string{"leakedUser", "leakedPass", "SUPER_SECRET_123", "fragSecret", "TOP_SECRET_COOKIE", "TOP_SECRET_BEARER", "0x4AAAAAA_SECRET", "sk-secret", "jwt=topsecret"} {
+		if strings.Contains(string(rawJSON), forbidden) {
+			t.Fatalf("telemetry snapshot leaked sensitive substring %q: %s", forbidden, rawJSON)
+		}
+	}
+
+	byDom := make(map[string]DomainTelemetry, len(snap.Domains))
+	for _, d := range snap.Domains {
+		byDom[d.Domain] = d
+	}
+	appDom := byDom[hostApp]
+	wantIP := strings.Join([]string{"93", "184", "216", "34"}, ".")
+	if appDom.TotalCount != 4 || appDom.FromCacheCount != 1 || appDom.LastStatus != 200 || appDom.RemoteIP != wantIP {
+		t.Fatalf("unexpected app telemetry: %+v", appDom)
+	}
+	if len(appDom.SamplePaths) != 3 || appDom.SamplePaths[0] != "/login" || appDom.SamplePaths[2] != "/api/v1/keys" {
+		t.Fatalf("expected max 3 sanitized samplePaths, got %+v", appDom.SamplePaths)
+	}
+	cfDom := byDom[hostCF]
+	if cfDom.FailCount != 1 || cfDom.LastError != "net::ERR_PROXY_CONNECTION_FAILED" || cfDom.MaxElapsedMs < 1499 {
+		t.Fatalf("unexpected cf telemetry: %+v", cfDom)
+	}
+
+	for i := 0; i < 205; i++ {
+		reqID := fmt.Sprintf("bulk-%d", i)
+		host := fmt.Sprintf("static-%03d-cdn-test", i) + ".example"
+		emit("sess-page", "Network.requestWillBeSent", map[string]any{
+			"requestId": reqID,
+			"timestamp": 200.0 + float64(i),
+			"type":      "Image",
+			"request":   map[string]any{"url": buildCDPTelTestURL("https", host, "/img?sig=secret")},
+		})
+		emit("sess-page", "Network.loadingFinished", map[string]any{
+			"requestId": reqID,
+			"timestamp": 200.01 + float64(i),
+		})
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s2 := tc.Snapshot(0)
+		if s2.Seq >= snap.Seq+205 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	evictedSnap := tc.Snapshot(0)
+	if len(evictedSnap.Domains) != MaxTelemetryDomains {
+		t.Fatalf("expected ring bounded at %d domains, got %d", MaxTelemetryDomains, len(evictedSnap.Domains))
+	}
+	var cfSurvived bool
+	appEvicted := true
+	for _, d := range evictedSnap.Domains {
+		if d.Domain == hostCF {
+			cfSurvived = true
+		}
+		if d.Domain == hostApp {
+			appEvicted = false
+		}
+	}
+	if !cfSurvived {
+		t.Fatal("expected failed domain (FailCount=1) to survive 200-domain eviction")
+	}
+	if !appEvicted {
+		t.Fatal("expected oldest FailCount=0 domain to be evicted first")
+	}
+
+	prevSeq := evictedSnap.Seq
+	newSeq := tc.Clear()
+	if newSeq <= prevSeq {
+		t.Fatalf("Clear() seq = %d, want > %d", newSeq, prevSeq)
+	}
+	clearedSnap := tc.Snapshot(0)
+	if len(clearedSnap.Domains) != 0 {
+		t.Fatalf("expected 0 domains after Clear(), got %d", len(clearedSnap.Domains))
+	}
+	mu.Lock()
+	if cookiesCleared != 0 {
+		mu.Unlock()
+		t.Fatalf("Clear() must NOT clear browser cookies, got cookiesCleared=%d", cookiesCleared)
+	}
+	mu.Unlock()
+
+	if err := cli.ReloadWorkspace(ctx, ReloadOptions{
+		IgnoreCache:       true,
+		ClearBrowserCache: true,
+		Action:            "reload",
+	}); err != nil {
+		t.Fatalf("ReloadWorkspace(reload): %v", err)
+	}
+	if err := cli.ReloadWorkspace(ctx, ReloadOptions{Action: "back"}); err != nil {
+		t.Fatalf("ReloadWorkspace(back): %v", err)
+	}
+	if err := cli.ReloadWorkspace(ctx, ReloadOptions{Action: "forward"}); err != nil {
+		t.Fatalf("ReloadWorkspace(forward): %v", err)
+	}
+	mu.Lock()
+	if cacheCleared < 1 || len(reloadedIgnore) != 1 || !reloadedIgnore[0] {
+		mu.Unlock()
+		t.Fatalf("unexpected reload calls: cacheCleared=%d reloadedIgnore=%v", cacheCleared, reloadedIgnore)
+	}
+	if len(navigatedHist) != 2 || navigatedHist[0] != 101 || navigatedHist[1] != 103 {
+		mu.Unlock()
+		t.Fatalf("expected back->101 and forward->103, got %v", navigatedHist)
+	}
+	mu.Unlock()
+
+	if err := cli.ResetWorkspaceSession(ctx); err != nil {
+		t.Fatalf("ResetWorkspaceSession: %v", err)
+	}
+	mu.Lock()
+	gotCookies := cookiesCleared
+	gotCache := cacheCleared
+	gotOrigins := append([]string(nil), clearedOrigins...)
+	gotClosed := append([]string(nil), closedTabs...)
+	mu.Unlock()
+
+	if gotCookies < 1 || gotCache < 2 {
+		t.Fatalf("expected cookies and cache cleared on reset, got cookies=%d cache=%d", gotCookies, gotCache)
+	}
+	if len(gotOrigins) < 2 {
+		t.Fatalf("expected Storage.clearDataForOrigin for open tabs, got %v", gotOrigins)
+	}
+	if len(gotClosed) != 1 || gotClosed[0] != "page-extra" {
+		t.Fatalf("expected extra tab page-extra closed during reset, got %v", gotClosed)
+	}
+}

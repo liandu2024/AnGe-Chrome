@@ -77,6 +77,9 @@ func (s *Server) Close() {
 	if s.proxyBridge != nil {
 		s.proxyBridge.Close()
 	}
+	if s.cdp != nil {
+		stopTelemetryIfPresent(s.cdp)
+	}
 }
 
 func (s *Server) namespaceHasActiveWS(namespace string) bool {

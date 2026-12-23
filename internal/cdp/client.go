@@ -119,6 +119,9 @@ type Client struct {
 	appLinkMu sync.Mutex
 	appLinks  *AppLinkBridge
 
+	telemetryMu sync.Mutex
+	telemetry   *TelemetryCollector
+
 	launcherMu    sync.RWMutex
 	launcherAddr  string
 	launcherToken string
@@ -216,6 +219,24 @@ func (c *Client) existingAppLinks() *AppLinkBridge {
 	return ab
 }
 
+// Telemetry returns the workspace's persistent Browser-level TelemetryCollector, creating it lazily.
+func (c *Client) Telemetry() *TelemetryCollector {
+	c.telemetryMu.Lock()
+	defer c.telemetryMu.Unlock()
+	if c.telemetry == nil {
+		c.telemetry = NewTelemetryCollector(c)
+	}
+	return c.telemetry
+}
+
+// ExistingTelemetry returns the TelemetryCollector if one has already been initialized, without allocating.
+func (c *Client) ExistingTelemetry() *TelemetryCollector {
+	c.telemetryMu.Lock()
+	tc := c.telemetry
+	c.telemetryMu.Unlock()
+	return tc
+}
+
 // EnableAppLinkIntercept activates pure-navigation target="_blank" link interception in immersive app-window mode.
 func (c *Client) EnableAppLinkIntercept(ctx context.Context, onOpenURL func(sourceTabID, targetURL string)) error {
 	return c.AppLinks().Enable(ctx, onOpenURL)
@@ -267,6 +288,9 @@ func (c *Client) SetDesiredDeviceEmulationOffline(profile DeviceProfile, lang st
 // Close releases any cached persistent Browser-level CDP WebSocket connection, active tab media gates, AppLinkBridge, and EmulationController.
 func (c *Client) Close() error {
 	c.closeAllMediaGates()
+	if tc := c.ExistingTelemetry(); tc != nil {
+		tc.StopAndRelease()
+	}
 	if ab := c.existingAppLinks(); ab != nil {
 		ab.Close()
 	}
@@ -1327,6 +1351,9 @@ func (c *Client) doNewTabRequest(ctx context.Context, method, pathAndQuery strin
 // CloseBrowser suspends any persistent EmulationController and AppLinkBridge, closes active tab media gates, and sends Browser.close over the browser-level CDP WebSocket within <= 3s.
 func (c *Client) CloseBrowser(ctx context.Context) error {
 	c.closeAllMediaGates()
+	if tc := c.ExistingTelemetry(); tc != nil {
+		tc.StopAndRelease()
+	}
 	if ab := c.existingAppLinks(); ab != nil {
 		ab.Suspend()
 	}

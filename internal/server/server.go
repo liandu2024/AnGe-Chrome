@@ -1017,6 +1017,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/sleep", s.withAPIAuth(http.MethodPost, s.handleAPISleep, store.ScopeBrowserControl))
 	s.mux.HandleFunc("/api/v1/keepalive", s.withAPIAuth(http.MethodPost, s.handleAPIKeepAlive, store.ScopeBrowserControl))
 	s.mux.HandleFunc("/api/v1/workspaces/proxy", s.withAPIAuthMethods([]string{http.MethodPut, http.MethodDelete}, s.handleAPIWorkspacesProxy, store.ScopeBrowserControl))
+	s.mux.HandleFunc("/api/v1/workspaces/telemetry", s.withAPIAuth(http.MethodGet, s.handleAPIWorkspacesTelemetry, store.ScopeBrowserRead))
+	s.mux.HandleFunc("/api/v1/workspaces/telemetry/clear", s.withAPIAuth(http.MethodPost, s.handleAPIWorkspacesTelemetryClear, store.ScopeBrowserControl))
+	s.mux.HandleFunc("/api/v1/workspaces/reload", s.withAPIAuth(http.MethodPost, s.handleAPIWorkspacesReload, store.ScopeBrowserControl))
+	s.mux.HandleFunc("/api/v1/workspaces/reset", s.withAPIAuth(http.MethodPost, s.handleAPIWorkspacesReset, store.ScopeBrowserControl))
 
 	s.mux.HandleFunc("/api/v1/probe", s.withAPIAuth(http.MethodPost, s.handleAPIProbe, store.ScopeBrowserProbe))
 

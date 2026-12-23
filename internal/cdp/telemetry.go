@@ -1,0 +1,1383 @@
+package cdp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// MaxTelemetryDomains caps the per-workspace sanitized domain telemetry ring buffer.
+	MaxTelemetryDomains = 200
+
+	// MaxTelemetrySamplePaths caps the number of sanitized pathname samples retained per domain.
+	MaxTelemetrySamplePaths = 3
+
+	maxInFlightTelemetryReqs = 2048
+)
+
+// DomainTelemetry summarizes sanitized network activity aggregated by normalized domain across all browser targets.
+type DomainTelemetry struct {
+	Domain         string   `json:"domain"`
+	ResourceTypes  []string `json:"resourceTypes"`
+	TotalCount     int      `json:"totalCount"`
+	FailCount      int      `json:"failCount"`
+	FromCacheCount int      `json:"fromCacheCount"`
+	LastStatus     int      `json:"lastStatus"`
+	LastError      string   `json:"lastError"`
+	RemoteIP       string   `json:"remoteIp,omitempty"`
+	MaxElapsedMs   int64    `json:"maxElapsedMs"`
+	SamplePaths    []string `json:"samplePaths,omitempty"`
+	FirstSeenMs    int64    `json:"firstSeenMs"`
+	UpdatedAtMs    int64    `json:"updatedAtMs"`
+	Seq            uint64   `json:"seq"`
+}
+
+// TelemetrySnapshot represents a point-in-time or incremental (sinceSeq) workspace network telemetry view.
+type TelemetrySnapshot struct {
+	Seq         uint64            `json:"seq"`
+	ActiveURL   string            `json:"activeUrl"`
+	ActiveTitle string            `json:"activeTitle"`
+	Domains     []DomainTelemetry `json:"domains"`
+}
+
+// ReloadOptions configures workspace page reload, cache flush, or history back/forward navigation.
+type ReloadOptions struct {
+	TargetID          string
+	IgnoreCache       bool
+	ClearBrowserCache bool
+	Action            string // "reload" (default), "back", "forward"
+}
+
+// WorkspaceTroubleshooter is an optional capability implemented by *Client for browser-wide network telemetry,
+// cache-flushing reloads, and full session trace reset.
+type WorkspaceTroubleshooter interface {
+	Telemetry() *TelemetryCollector
+	ExistingTelemetry() *TelemetryCollector
+	ReloadWorkspace(ctx context.Context, opts ReloadOptions) error
+	ResetWorkspaceSession(ctx context.Context) error
+}
+
+type inFlightTelemetryReq struct {
+	domain    string
+	resType   string
+	startSec  float64
+	createdMs int64
+}
+
+type trackedPageTarget struct {
+	targetID string
+	url      string
+	title    string
+	order    uint64
+}
+
+type telemetryRPCResp struct {
+	result json.RawMessage
+	err    error
+}
+
+type telemetryEvent struct {
+	sessionID string
+	method    string
+	params    json.RawMessage
+}
+
+type telemetryEventQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []telemetryEvent
+	closed bool
+}
+
+func newTelemetryEventQueue() *telemetryEventQueue {
+	q := &telemetryEventQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *telemetryEventQueue) push(ev telemetryEvent) {
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, ev)
+		q.cond.Signal()
+	}
+	q.mu.Unlock()
+}
+
+func (q *telemetryEventQueue) pop() (telemetryEvent, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.items) == 0 && !q.closed {
+		q.cond.Wait()
+	}
+	if len(q.items) == 0 {
+		return telemetryEvent{}, false
+	}
+	ev := q.items[0]
+	q.items[0] = telemetryEvent{}
+	q.items = q.items[1:]
+	if len(q.items) == 0 {
+		q.items = nil
+	}
+	return ev, true
+}
+
+func (q *telemetryEventQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+type telemetryConn struct {
+	collector *TelemetryCollector
+	ws        *wsConn
+
+	nextID    atomic.Int64
+	pendingMu sync.Mutex
+	pending   map[int]chan telemetryRPCResp
+	closedErr error
+
+	events *telemetryEventQueue
+
+	sessMu          sync.Mutex
+	attachedSession map[string]string // sessionID -> targetID
+	attachedTarget  map[string]string // targetID -> sessionID
+	enabledSessions map[string]bool
+
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newTelemetryConn(collector *TelemetryCollector, ws *wsConn) *telemetryConn {
+	tc := &telemetryConn{
+		collector:       collector,
+		ws:              ws,
+		pending:         make(map[int]chan telemetryRPCResp),
+		events:          newTelemetryEventQueue(),
+		attachedSession: make(map[string]string),
+		attachedTarget:  make(map[string]string),
+		enabledSessions: make(map[string]bool),
+		done:            make(chan struct{}),
+	}
+	go tc.readLoop()
+	go tc.eventLoop()
+	return tc
+}
+
+func (tc *telemetryConn) isClosed() bool {
+	select {
+	case <-tc.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (tc *telemetryConn) closeWithError(cause error, notifyCollector bool) {
+	tc.closeOnce.Do(func() {
+		if cause == nil {
+			cause = errors.New("cdp telemetry connection closed")
+		}
+		tc.events.close()
+		_ = tc.ws.writeFrame(0x8, nil)
+		_ = tc.ws.Close()
+
+		tc.pendingMu.Lock()
+		tc.closedErr = cause
+		for id, ch := range tc.pending {
+			ch <- telemetryRPCResp{err: cause}
+			delete(tc.pending, id)
+		}
+		tc.pendingMu.Unlock()
+
+		close(tc.done)
+		if notifyCollector && tc.collector != nil {
+			tc.collector.onConnDropped(tc)
+		}
+	})
+}
+
+func (tc *telemetryConn) readLoop() {
+	for {
+		msg, err := tc.ws.readTextMessage()
+		if err != nil {
+			tc.closeWithError(err, true)
+			return
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal(msg, &env); err != nil {
+			continue
+		}
+		if env.ID == 0 && env.Method != "" {
+			tc.events.push(telemetryEvent{
+				sessionID: env.SessionID,
+				method:    env.Method,
+				params:    env.Params,
+			})
+			continue
+		}
+		if env.ID != 0 {
+			var resp telemetryRPCResp
+			if env.Error != nil {
+				resp.err = fmt.Errorf("cdp %d: %s", env.Error.Code, env.Error.Message)
+			} else {
+				resp.result = env.Result
+			}
+			tc.pendingMu.Lock()
+			ch, ok := tc.pending[env.ID]
+			if ok {
+				delete(tc.pending, env.ID)
+			}
+			tc.pendingMu.Unlock()
+			if ok {
+				ch <- resp
+			}
+		}
+	}
+}
+
+func (tc *telemetryConn) callRPC(ctx context.Context, sessionID, method string, params any, resultDst any) error {
+	id := int(tc.nextID.Add(1))
+	ch := make(chan telemetryRPCResp, 1)
+
+	tc.pendingMu.Lock()
+	if tc.closedErr != nil {
+		err := tc.closedErr
+		tc.pendingMu.Unlock()
+		return err
+	}
+	tc.pending[id] = ch
+	tc.pendingMu.Unlock()
+
+	raw, err := json.Marshal(rpcRequest{
+		ID:        id,
+		Method:    method,
+		Params:    params,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		tc.pendingMu.Lock()
+		delete(tc.pending, id)
+		tc.pendingMu.Unlock()
+		return err
+	}
+
+	if err := tc.ws.writeFrame(0x1, raw); err != nil {
+		tc.pendingMu.Lock()
+		delete(tc.pending, id)
+		tc.pendingMu.Unlock()
+		tc.closeWithError(err, true)
+		return err
+	}
+
+	select {
+	case resp := <-ch:
+		if resp.err != nil {
+			return fmt.Errorf("cdp %s error: %w", method, resp.err)
+		}
+		if resultDst != nil && len(resp.result) > 0 {
+			if err := json.Unmarshal(resp.result, resultDst); err != nil {
+				return fmt.Errorf("cdp %s decode: %w", method, err)
+			}
+		}
+		return nil
+	case <-tc.done:
+		return errors.New("cdp telemetry connection closed during rpc")
+	case <-ctx.Done():
+		tc.pendingMu.Lock()
+		delete(tc.pending, id)
+		tc.pendingMu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func isTelemetryEligibleTargetType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "page", "iframe", "worker", "service_worker", "shared_worker":
+		return true
+	default:
+		return false
+	}
+}
+
+func (tc *telemetryConn) markSessionAndShouldEnable(sessionID, targetID string) bool {
+	tc.sessMu.Lock()
+	defer tc.sessMu.Unlock()
+	if sessionID == "" {
+		return false
+	}
+	if targetID != "" {
+		tc.attachedSession[sessionID] = targetID
+		tc.attachedTarget[targetID] = sessionID
+	}
+	if tc.enabledSessions[sessionID] {
+		return false
+	}
+	tc.enabledSessions[sessionID] = true
+	return true
+}
+
+func (tc *telemetryConn) hasTargetAttached(targetID string) bool {
+	tc.sessMu.Lock()
+	_, ok := tc.attachedTarget[targetID]
+	tc.sessMu.Unlock()
+	return ok
+}
+
+func (tc *telemetryConn) forgetSession(sessionID, targetID string) {
+	tc.sessMu.Lock()
+	defer tc.sessMu.Unlock()
+	if sessionID != "" {
+		if tid := tc.attachedSession[sessionID]; tid != "" {
+			delete(tc.attachedTarget, tid)
+		}
+		delete(tc.attachedSession, sessionID)
+		delete(tc.enabledSessions, sessionID)
+	}
+	if targetID != "" {
+		if sid := tc.attachedTarget[targetID]; sid != "" {
+			delete(tc.attachedSession, sid)
+			delete(tc.enabledSessions, sid)
+		}
+		delete(tc.attachedTarget, targetID)
+	}
+}
+
+func (tc *telemetryConn) enableSessionNetwork(ctx context.Context, sessionID, targetID, targetType string) {
+	if !isTelemetryEligibleTargetType(targetType) {
+		return
+	}
+	if !tc.markSessionAndShouldEnable(sessionID, targetID) {
+		return
+	}
+	_ = tc.callRPC(ctx, sessionID, "Network.enable", map[string]any{
+		"maxPostDataSize":       0,
+		"maxResourceBufferSize": 0,
+		"maxTotalBufferSize":    0,
+	}, nil)
+	normType := strings.ToLower(strings.TrimSpace(targetType))
+	if normType == "page" || normType == "iframe" {
+		_ = tc.callRPC(ctx, sessionID, "Target.setAutoAttach", map[string]any{
+			"autoAttach":             true,
+			"waitForDebuggerOnStart": false,
+			"flatten":                true,
+		}, nil)
+	}
+}
+
+func (tc *telemetryConn) eventLoop() {
+	for {
+		ev, ok := tc.events.pop()
+		if !ok {
+			return
+		}
+		switch ev.method {
+		case "Target.attachedToTarget":
+			var payload struct {
+				SessionID          string `json:"sessionId"`
+				WaitingForDebugger bool   `json:"waitingForDebugger"`
+				TargetInfo         struct {
+					TargetID string `json:"targetId"`
+					Type     string `json:"type"`
+					Title    string `json:"title"`
+					URL      string `json:"url"`
+				} `json:"targetInfo"`
+			}
+			if err := json.Unmarshal(ev.params, &payload); err != nil || strings.TrimSpace(payload.SessionID) == "" {
+				continue
+			}
+			if payload.TargetInfo.Type == "page" {
+				tc.collector.upsertPageTarget(payload.TargetInfo.TargetID, payload.TargetInfo.URL, payload.TargetInfo.Title)
+			}
+			// Spawn session Network.enable asynchronously so eventLoop never blocks reading responses.
+			go func(sid, tid, typ string, waiting bool) {
+				opCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				tc.enableSessionNetwork(opCtx, sid, tid, typ)
+				if waiting {
+					_ = tc.callRPC(opCtx, sid, "Runtime.runIfWaitingForDebugger", nil, nil)
+				}
+			}(payload.SessionID, payload.TargetInfo.TargetID, payload.TargetInfo.Type, payload.WaitingForDebugger)
+
+		case "Target.targetInfoChanged", "Target.targetCreated":
+			var payload struct {
+				TargetInfo struct {
+					TargetID string `json:"targetId"`
+					Type     string `json:"type"`
+					Title    string `json:"title"`
+					URL      string `json:"url"`
+				} `json:"targetInfo"`
+			}
+			if err := json.Unmarshal(ev.params, &payload); err == nil && payload.TargetInfo.Type == "page" {
+				tc.collector.upsertPageTarget(payload.TargetInfo.TargetID, payload.TargetInfo.URL, payload.TargetInfo.Title)
+			}
+
+		case "Target.detachedFromTarget":
+			var payload struct {
+				SessionID string `json:"sessionId"`
+				TargetID  string `json:"targetId"`
+			}
+			if err := json.Unmarshal(ev.params, &payload); err == nil {
+				tc.forgetSession(payload.SessionID, payload.TargetID)
+				tc.collector.dropSessionInFlight(payload.SessionID)
+			}
+
+		case "Target.targetDestroyed":
+			var payload struct {
+				TargetID string `json:"targetId"`
+			}
+			if err := json.Unmarshal(ev.params, &payload); err == nil && payload.TargetID != "" {
+				tc.forgetSession("", payload.TargetID)
+				tc.collector.removePageTarget(payload.TargetID)
+			}
+
+		case "Network.requestWillBeSent":
+			tc.collector.handleRequestWillBeSent(ev.sessionID, ev.params)
+		case "Network.responseReceived":
+			tc.collector.handleResponseReceived(ev.sessionID, ev.params)
+		case "Network.loadingFinished":
+			tc.collector.handleLoadingFinished(ev.sessionID, ev.params)
+		case "Network.loadingFailed":
+			tc.collector.handleLoadingFailed(ev.sessionID, ev.params)
+		}
+	}
+}
+
+// TelemetryCollector maintains a Browser-wide flattened multi-target CDP Network session
+// and aggregates strictly sanitized domain-level telemetry into a bounded 200-domain ring buffer.
+type TelemetryCollector struct {
+	client *Client
+
+	connMu sync.Mutex
+	conn   *telemetryConn
+
+	mu          sync.RWMutex
+	seq         uint64
+	domains     map[string]*DomainTelemetry
+	inFlight    map[string]inFlightTelemetryReq // key: sessionID + "\x00" + requestID
+	pageTargets map[string]*trackedPageTarget
+	pageOrder   uint64
+
+	subMu  sync.Mutex
+	nextID uint64
+	subs   map[uint64]chan struct{}
+}
+
+// NewTelemetryCollector constructs a TelemetryCollector bound to client.
+func NewTelemetryCollector(client *Client) *TelemetryCollector {
+	return &TelemetryCollector{
+		client:      client,
+		domains:     make(map[string]*DomainTelemetry),
+		inFlight:    make(map[string]inFlightTelemetryReq),
+		pageTargets: make(map[string]*trackedPageTarget),
+		subs:        make(map[uint64]chan struct{}),
+	}
+}
+
+// EnsureStarted opens and bootstraps the Browser-level CDP WebSocket if not already active.
+func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
+	if c == nil || c.client == nil {
+		return errors.New("cdp telemetry client is nil")
+	}
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+
+	if c.conn != nil && !c.conn.isClosed() {
+		return nil
+	}
+
+	wsURL, err := c.client.browserWSURL(ctx)
+	if err != nil {
+		return err
+	}
+	ws, err := c.client.dialCDPWS(ctx, wsURL)
+	if err != nil {
+		return err
+	}
+	_ = ws.setDeadline(time.Time{})
+
+	tc := newTelemetryConn(c, ws)
+	if err := tc.callRPC(ctx, "", "Target.setAutoAttach", map[string]any{
+		"autoAttach":             true,
+		"waitForDebuggerOnStart": false,
+		"flatten":                true,
+	}, nil); err != nil {
+		tc.closeWithError(err, false)
+		return err
+	}
+
+	_ = tc.callRPC(ctx, "", "Target.setDiscoverTargets", map[string]any{
+		"discover": true,
+	}, nil)
+
+	var targetsRes struct {
+		TargetInfos []struct {
+			TargetID string `json:"targetId"`
+			Type     string `json:"type"`
+			Title    string `json:"title"`
+			URL      string `json:"url"`
+		} `json:"targetInfos"`
+	}
+	if err := tc.callRPC(ctx, "", "Target.getTargets", nil, &targetsRes); err == nil {
+		for _, t := range targetsRes.TargetInfos {
+			if t.Type == "page" {
+				c.upsertPageTarget(t.TargetID, t.URL, t.Title)
+			}
+			if !isTelemetryEligibleTargetType(t.Type) || strings.TrimSpace(t.TargetID) == "" {
+				continue
+			}
+			if tc.hasTargetAttached(t.TargetID) {
+				continue
+			}
+			var attachRes struct {
+				SessionID string `json:"sessionId"`
+			}
+			if aErr := tc.callRPC(ctx, "", "Target.attachToTarget", map[string]any{
+				"targetId": t.TargetID,
+				"flatten":  true,
+			}, &attachRes); aErr == nil && strings.TrimSpace(attachRes.SessionID) != "" {
+				tc.enableSessionNetwork(ctx, attachRes.SessionID, t.TargetID, t.Type)
+			}
+		}
+	}
+
+	c.conn = tc
+	return nil
+}
+
+func (c *TelemetryCollector) onConnDropped(tc *telemetryConn) {
+	c.connMu.Lock()
+	matched := c.conn == tc
+	if matched {
+		c.conn = nil
+	}
+	c.connMu.Unlock()
+
+	if matched {
+		c.mu.Lock()
+		clear(c.inFlight)
+		c.mu.Unlock()
+		c.notifySubscribers()
+	}
+}
+
+// StopAndRelease closes any active Browser WebSocket and releases all in-memory telemetry buffers
+// (invoked when the browser closes, resets, or transitions to SLEEPING).
+func (c *TelemetryCollector) StopAndRelease() {
+	if c == nil {
+		return
+	}
+	c.connMu.Lock()
+	tc := c.conn
+	c.conn = nil
+	c.connMu.Unlock()
+
+	if tc != nil {
+		tc.closeWithError(errors.New("workspace telemetry stopped"), false)
+	}
+
+	c.mu.Lock()
+	c.domains = make(map[string]*DomainTelemetry)
+	c.inFlight = make(map[string]inFlightTelemetryReq)
+	c.pageTargets = make(map[string]*trackedPageTarget)
+	c.pageOrder = 0
+	c.seq = 0
+	c.mu.Unlock()
+
+	c.notifySubscribers()
+}
+
+// Clear resets only the in-memory domain telemetry ring (preserving all browser cookies, storage, and login sessions)
+// and returns the incremented monotonic sequence number.
+func (c *TelemetryCollector) Clear() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	c.domains = make(map[string]*DomainTelemetry)
+	c.inFlight = make(map[string]inFlightTelemetryReq)
+	c.seq++
+	newSeq := c.seq
+	c.mu.Unlock()
+
+	c.notifySubscribers()
+	return newSeq
+}
+
+// Subscribe registers an event notification channel signaled whenever telemetry state mutates.
+func (c *TelemetryCollector) Subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	c.subMu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.subs[id] = ch
+	c.subMu.Unlock()
+
+	unsub := func() {
+		c.subMu.Lock()
+		delete(c.subs, id)
+		c.subMu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (c *TelemetryCollector) notifySubscribers() {
+	c.subMu.Lock()
+	for _, ch := range c.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	c.subMu.Unlock()
+}
+
+// Snapshot returns the current monotonic sequence number, sanitized active page URL/title,
+// and all domain records updated after sinceSeq (sinceSeq == 0 returns all retained domains).
+func (c *TelemetryCollector) Snapshot(sinceSeq uint64) TelemetrySnapshot {
+	if c == nil {
+		return TelemetrySnapshot{Domains: []DomainTelemetry{}}
+	}
+	c.mu.RLock()
+	seq := c.seq
+	activeURL, activeTitle := c.selectActivePageLocked()
+	domains := make([]DomainTelemetry, 0, len(c.domains))
+	for _, d := range c.domains {
+		if sinceSeq > 0 && d.Seq <= sinceSeq {
+			continue
+		}
+		cp := *d
+		if len(d.ResourceTypes) > 0 {
+			cp.ResourceTypes = append([]string(nil), d.ResourceTypes...)
+		} else {
+			cp.ResourceTypes = []string{}
+		}
+		if len(d.SamplePaths) > 0 {
+			cp.SamplePaths = append([]string(nil), d.SamplePaths...)
+		}
+		domains = append(domains, cp)
+	}
+	c.mu.RUnlock()
+
+	sort.Slice(domains, func(i, j int) bool {
+		if domains[i].FirstSeenMs != domains[j].FirstSeenMs {
+			return domains[i].FirstSeenMs < domains[j].FirstSeenMs
+		}
+		if domains[i].Seq != domains[j].Seq {
+			return domains[i].Seq < domains[j].Seq
+		}
+		return domains[i].Domain < domains[j].Domain
+	})
+
+	return TelemetrySnapshot{
+		Seq:         seq,
+		ActiveURL:   activeURL,
+		ActiveTitle: activeTitle,
+		Domains:     domains,
+	}
+}
+
+func (c *TelemetryCollector) selectActivePageLocked() (string, string) {
+	var best *trackedPageTarget
+	for _, pt := range c.pageTargets {
+		if best == nil {
+			best = pt
+			continue
+		}
+		bestBlank := isReusableInitialURL(best.url)
+		curBlank := isReusableInitialURL(pt.url)
+		if bestBlank && !curBlank {
+			best = pt
+			continue
+		}
+		if bestBlank == curBlank && pt.order > best.order {
+			best = pt
+		}
+	}
+	if best == nil {
+		return "", ""
+	}
+	return best.url, best.title
+}
+
+func (c *TelemetryCollector) upsertPageTarget(targetID, rawURL, rawTitle string) {
+	if strings.TrimSpace(targetID) == "" {
+		return
+	}
+	cleanURL := sanitizeActivePageURL(rawURL)
+	cleanTitle := StripInternalFocusTitleTag(strings.TrimSpace(rawTitle))
+
+	c.mu.Lock()
+	existing, ok := c.pageTargets[targetID]
+	changed := false
+	if !ok {
+		c.pageOrder++
+		c.pageTargets[targetID] = &trackedPageTarget{
+			targetID: targetID,
+			url:      cleanURL,
+			title:    cleanTitle,
+			order:    c.pageOrder,
+		}
+		changed = true
+	} else if existing.url != cleanURL || existing.title != cleanTitle {
+		existing.url = cleanURL
+		existing.title = cleanTitle
+		changed = true
+	}
+	if changed {
+		c.seq++
+	}
+	c.mu.Unlock()
+
+	if changed {
+		c.notifySubscribers()
+	}
+}
+
+func (c *TelemetryCollector) removePageTarget(targetID string) {
+	c.mu.Lock()
+	_, existed := c.pageTargets[targetID]
+	if existed {
+		delete(c.pageTargets, targetID)
+		c.seq++
+	}
+	c.mu.Unlock()
+
+	if existed {
+		c.notifySubscribers()
+	}
+}
+
+func (c *TelemetryCollector) dropSessionInFlight(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	prefix := sessionID + "\x00"
+	c.mu.Lock()
+	for k := range c.inFlight {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.inFlight, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func sanitizeActivePageURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "about:") {
+		idx := strings.IndexAny(trimmed, "?#")
+		if idx >= 0 {
+			return trimmed[:idx]
+		}
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+func parseSanitizedTelemetryURL(raw string) (domain string, samplePath string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, ignoredPrefix := range []string{
+		"data:",
+		"blob:",
+		"about:",
+		"chrome:",
+		"chrome-extension:",
+		"devtools:",
+		"javascript:",
+		"file:",
+	} {
+		if strings.HasPrefix(lower, ignoredPrefix) {
+			return "", "", false
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+		return "", "", false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return "", "", false
+	}
+	cleanPath := u.Path
+	if cleanPath == "" {
+		cleanPath = "/"
+	} else if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	if len(cleanPath) > 160 {
+		cleanPath = cleanPath[:160]
+	}
+	return host, cleanPath, true
+}
+
+func normalizeTelemetryResourceType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "document":
+		return "Document"
+	case "image":
+		return "Image"
+	case "media":
+		return "Media"
+	case "xhr":
+		return "XHR"
+	case "fetch":
+		return "Fetch"
+	case "script":
+		return "Script"
+	case "stylesheet":
+		return "Stylesheet"
+	case "font":
+		return "Font"
+	case "websocket":
+		return "WebSocket"
+	default:
+		return "Other"
+	}
+}
+
+func sanitizeRemoteIP(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+func (c *TelemetryCollector) getOrCreateDomainLocked(domain string, nowMs int64) *DomainTelemetry {
+	if existing, ok := c.domains[domain]; ok {
+		return existing
+	}
+	if len(c.domains) >= MaxTelemetryDomains {
+		c.evictOneDomainLocked()
+	}
+	dt := &DomainTelemetry{
+		Domain:        domain,
+		ResourceTypes: []string{},
+		FirstSeenMs:   nowMs,
+		UpdatedAtMs:   nowMs,
+	}
+	c.domains[domain] = dt
+	return dt
+}
+
+func (c *TelemetryCollector) evictOneDomainLocked() {
+	var victimKey string
+	var victim *DomainTelemetry
+
+	// Pass 1: prefer evicting the oldest domain with FailCount == 0.
+	for k, d := range c.domains {
+		if d.FailCount != 0 {
+			continue
+		}
+		if victim == nil || d.FirstSeenMs < victim.FirstSeenMs || (d.FirstSeenMs == victim.FirstSeenMs && d.Seq < victim.Seq) {
+			victimKey = k
+			victim = d
+		}
+	}
+	// Pass 2: if all 200 domains have errors, evict the oldest domain overall.
+	if victim == nil {
+		for k, d := range c.domains {
+			if victim == nil || d.FirstSeenMs < victim.FirstSeenMs || (d.FirstSeenMs == victim.FirstSeenMs && d.Seq < victim.Seq) {
+				victimKey = k
+				victim = d
+			}
+		}
+	}
+	if victimKey != "" {
+		delete(c.domains, victimKey)
+	}
+}
+
+func addUniqueStringCapped(slice []string, val string, capLimit int) []string {
+	if val == "" {
+		return slice
+	}
+	for _, s := range slice {
+		if s == val {
+			return slice
+		}
+	}
+	if capLimit > 0 && len(slice) >= capLimit {
+		return slice
+	}
+	return append(slice, val)
+}
+
+func (c *TelemetryCollector) putInFlightLocked(key string, req inFlightTelemetryReq) {
+	if _, exists := c.inFlight[key]; !exists && len(c.inFlight) >= maxInFlightTelemetryReqs {
+		var oldestKey string
+		var oldestMs int64 = math.MaxInt64
+		for k, v := range c.inFlight {
+			if v.createdMs < oldestMs {
+				oldestMs = v.createdMs
+				oldestKey = k
+			}
+		}
+		if oldestKey != "" {
+			delete(c.inFlight, oldestKey)
+		}
+	}
+	c.inFlight[key] = req
+}
+
+func computeElapsedMs(startSec, endSec float64) int64 {
+	if startSec <= 0 || endSec <= startSec {
+		return 0
+	}
+	ms := int64(math.Round((endSec - startSec) * 1000))
+	if ms < 0 {
+		return 0
+	}
+	return ms
+}
+
+type cdpTelemetryResponseFields struct {
+	URL               string `json:"url"`
+	Status            int    `json:"status"`
+	RemoteIPAddress   string `json:"remoteIPAddress"`
+	FromDiskCache     bool   `json:"fromDiskCache"`
+	FromServiceWorker bool   `json:"fromServiceWorker"`
+	FromPrefetchCache bool   `json:"fromPrefetchCache"`
+}
+
+func (c *TelemetryCollector) handleRequestWillBeSent(sessionID string, rawParams json.RawMessage) {
+	var ev struct {
+		RequestID string  `json:"requestId"`
+		Timestamp float64 `json:"timestamp"`
+		Type      string  `json:"type"`
+		Request   struct {
+			URL string `json:"url"`
+		} `json:"request"`
+		RedirectResponse *cdpTelemetryResponseFields `json:"redirectResponse"`
+	}
+	if err := json.Unmarshal(rawParams, &ev); err != nil || ev.RequestID == "" {
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	key := sessionID + "\x00" + ev.RequestID
+
+	c.mu.Lock()
+	mutated := false
+
+	// If this requestId previously issued an HTTP redirect hop, finalize the previous domain's response metrics first.
+	if ev.RedirectResponse != nil {
+		if prev, ok := c.inFlight[key]; ok {
+			if dom, exists := c.domains[prev.domain]; exists {
+				if ev.RedirectResponse.Status > 0 {
+					dom.LastStatus = ev.RedirectResponse.Status
+				}
+				if ev.RedirectResponse.FromDiskCache || ev.RedirectResponse.FromServiceWorker || ev.RedirectResponse.FromPrefetchCache {
+					dom.FromCacheCount++
+				}
+				if ip := sanitizeRemoteIP(ev.RedirectResponse.RemoteIPAddress); ip != "" {
+					dom.RemoteIP = ip
+				}
+				if el := computeElapsedMs(prev.startSec, ev.Timestamp); el > dom.MaxElapsedMs {
+					dom.MaxElapsedMs = el
+				}
+				dom.UpdatedAtMs = nowMs
+				c.seq++
+				dom.Seq = c.seq
+				mutated = true
+			}
+		}
+	}
+
+	domain, samplePath, ok := parseSanitizedTelemetryURL(ev.Request.URL)
+	if !ok {
+		delete(c.inFlight, key)
+		c.mu.Unlock()
+		if mutated {
+			c.notifySubscribers()
+		}
+		return
+	}
+
+	resType := normalizeTelemetryResourceType(ev.Type)
+	dom := c.getOrCreateDomainLocked(domain, nowMs)
+	dom.TotalCount++
+	dom.ResourceTypes = addUniqueStringCapped(dom.ResourceTypes, resType, 16)
+	dom.SamplePaths = addUniqueStringCapped(dom.SamplePaths, samplePath, MaxTelemetrySamplePaths)
+	dom.UpdatedAtMs = nowMs
+	c.seq++
+	dom.Seq = c.seq
+
+	c.putInFlightLocked(key, inFlightTelemetryReq{
+		domain:    domain,
+		resType:   resType,
+		startSec:  ev.Timestamp,
+		createdMs: nowMs,
+	})
+	c.mu.Unlock()
+
+	c.notifySubscribers()
+}
+
+func (c *TelemetryCollector) handleResponseReceived(sessionID string, rawParams json.RawMessage) {
+	var ev struct {
+		RequestID string                     `json:"requestId"`
+		Timestamp float64                    `json:"timestamp"`
+		Type      string                     `json:"type"`
+		Response  cdpTelemetryResponseFields `json:"response"`
+	}
+	if err := json.Unmarshal(rawParams, &ev); err != nil || ev.RequestID == "" {
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	key := sessionID + "\x00" + ev.RequestID
+
+	c.mu.Lock()
+	req, hasReq := c.inFlight[key]
+	domain := req.domain
+	var samplePath string
+	if domain == "" {
+		var ok bool
+		domain, samplePath, ok = parseSanitizedTelemetryURL(ev.Response.URL)
+		if !ok {
+			c.mu.Unlock()
+			return
+		}
+	}
+
+	dom := c.getOrCreateDomainLocked(domain, nowMs)
+	if !hasReq {
+		dom.TotalCount++
+		if samplePath != "" {
+			dom.SamplePaths = addUniqueStringCapped(dom.SamplePaths, samplePath, MaxTelemetrySamplePaths)
+		}
+	}
+	if ev.Type != "" {
+		dom.ResourceTypes = addUniqueStringCapped(dom.ResourceTypes, normalizeTelemetryResourceType(ev.Type), 16)
+	}
+	if ev.Response.Status > 0 {
+		dom.LastStatus = ev.Response.Status
+	}
+	if ev.Response.FromDiskCache || ev.Response.FromServiceWorker || ev.Response.FromPrefetchCache {
+		dom.FromCacheCount++
+	}
+	if ip := sanitizeRemoteIP(ev.Response.RemoteIPAddress); ip != "" {
+		dom.RemoteIP = ip
+	}
+	if hasReq {
+		if el := computeElapsedMs(req.startSec, ev.Timestamp); el > dom.MaxElapsedMs {
+			dom.MaxElapsedMs = el
+		}
+	}
+	dom.UpdatedAtMs = nowMs
+	c.seq++
+	dom.Seq = c.seq
+	c.mu.Unlock()
+
+	c.notifySubscribers()
+}
+
+func (c *TelemetryCollector) handleLoadingFinished(sessionID string, rawParams json.RawMessage) {
+	var ev struct {
+		RequestID string  `json:"requestId"`
+		Timestamp float64 `json:"timestamp"`
+	}
+	if err := json.Unmarshal(rawParams, &ev); err != nil || ev.RequestID == "" {
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	key := sessionID + "\x00" + ev.RequestID
+
+	c.mu.Lock()
+	req, ok := c.inFlight[key]
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.inFlight, key)
+
+	mutated := false
+	if dom, exists := c.domains[req.domain]; exists {
+		if el := computeElapsedMs(req.startSec, ev.Timestamp); el > dom.MaxElapsedMs {
+			dom.MaxElapsedMs = el
+		}
+		dom.UpdatedAtMs = nowMs
+		c.seq++
+		dom.Seq = c.seq
+		mutated = true
+	}
+	c.mu.Unlock()
+
+	if mutated {
+		c.notifySubscribers()
+	}
+}
+
+func (c *TelemetryCollector) handleLoadingFailed(sessionID string, rawParams json.RawMessage) {
+	var ev struct {
+		RequestID     string  `json:"requestId"`
+		Timestamp     float64 `json:"timestamp"`
+		Type          string  `json:"type"`
+		ErrorText     string  `json:"errorText"`
+		BlockedReason string  `json:"blockedReason"`
+		Canceled      bool    `json:"canceled"`
+	}
+	if err := json.Unmarshal(rawParams, &ev); err != nil || ev.RequestID == "" {
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	key := sessionID + "\x00" + ev.RequestID
+
+	c.mu.Lock()
+	req, ok := c.inFlight[key]
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.inFlight, key)
+
+	dom := c.getOrCreateDomainLocked(req.domain, nowMs)
+	dom.FailCount++
+	if ev.Type != "" {
+		dom.ResourceTypes = addUniqueStringCapped(dom.ResourceTypes, normalizeTelemetryResourceType(ev.Type), 16)
+	}
+	errReason := strings.TrimSpace(ev.ErrorText)
+	if errReason == "" && strings.TrimSpace(ev.BlockedReason) != "" {
+		errReason = "blocked:" + strings.TrimSpace(ev.BlockedReason)
+	}
+	if errReason == "" && ev.Canceled {
+		errReason = "canceled"
+	}
+	if errReason != "" {
+		dom.LastError = errReason
+	}
+	if el := computeElapsedMs(req.startSec, ev.Timestamp); el > dom.MaxElapsedMs {
+		dom.MaxElapsedMs = el
+	}
+	dom.UpdatedAtMs = nowMs
+	c.seq++
+	dom.Seq = c.seq
+	c.mu.Unlock()
+
+	c.notifySubscribers()
+}
+
+// ReloadWorkspace executes an optional browser cache flush and reloads or navigates back/forward on the active page target.
+func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error {
+	if c == nil {
+		return errors.New("cdp client is nil")
+	}
+	action := strings.ToLower(strings.TrimSpace(opts.Action))
+	if action == "" {
+		action = "reload"
+	}
+	if action != "reload" && action != "back" && action != "forward" {
+		return fmt.Errorf("unsupported reload action %q", opts.Action)
+	}
+
+	pages, err := c.listPages(ctx)
+	if err != nil {
+		return err
+	}
+	var chosen *cdpTarget
+	if strings.TrimSpace(opts.TargetID) != "" {
+		for i := range pages {
+			if pages[i].ID == opts.TargetID && pages[i].WebSocketDebuggerURL != "" {
+				chosen = &pages[i]
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		for i := range pages {
+			if pages[i].WebSocketDebuggerURL != "" && !isReusableInitialURL(pages[i].URL) {
+				chosen = &pages[i]
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		for i := range pages {
+			if pages[i].WebSocketDebuggerURL != "" {
+				chosen = &pages[i]
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		return errors.New("no active browser page target")
+	}
+
+	ws, err := c.dialCDPWS(ctx, chosen.WebSocketDebuggerURL)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = ws.writeFrame(0x8, nil)
+		_ = ws.Close()
+	}()
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = ws.setDeadline(dl)
+	} else {
+		_ = ws.setDeadline(time.Now().Add(4 * time.Second))
+	}
+
+	rpcID := 1
+	if opts.ClearBrowserCache {
+		_ = ws.callRPC(rpcID, "Network.clearBrowserCache", nil)
+		rpcID++
+	}
+
+	switch action {
+	case "reload":
+		return ws.callRPC(rpcID, "Page.reload", map[string]bool{
+			"ignoreCache": opts.IgnoreCache,
+		})
+	case "back", "forward":
+		delta := -1
+		if action == "forward" {
+			delta = 1
+		}
+		var hist struct {
+			CurrentIndex int `json:"currentIndex"`
+			Entries      []struct {
+				ID int `json:"id"`
+			} `json:"entries"`
+		}
+		if err := ws.callRPCWithEvents(rpcID, "Page.getNavigationHistory", nil, &hist, nil); err != nil {
+			return err
+		}
+		rpcID++
+		targetIdx := hist.CurrentIndex + delta
+		if targetIdx < 0 || targetIdx >= len(hist.Entries) {
+			return nil
+		}
+		return ws.callRPC(rpcID, "Page.navigateToHistoryEntry", map[string]int{
+			"entryId": hist.Entries[targetIdx].ID,
+		})
+	default:
+		return nil
+	}
+}
+
+// ResetWorkspaceSession stops telemetry, clears browser cookies, HTTP cache, and site storage across open origins,
+// navigates the primary tab back to about:blank, and closes extra tabs before container sleep.
+func (c *Client) ResetWorkspaceSession(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if tc := c.ExistingTelemetry(); tc != nil {
+		tc.StopAndRelease()
+	}
+
+	pages, err := c.listPages(ctx)
+	if err != nil {
+		// Fallback to browser-level cookie/cache clear if /json/list is unavailable.
+		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCookies", nil, nil)
+		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCache", nil, nil)
+		return nil
+	}
+
+	origins := make([]string, 0, len(pages))
+	seenOrigins := make(map[string]bool, len(pages))
+	var primaryWS string
+	for i, p := range pages {
+		if i == 0 && p.WebSocketDebuggerURL != "" {
+			primaryWS = p.WebSocketDebuggerURL
+		} else if primaryWS == "" && p.WebSocketDebuggerURL != "" {
+			primaryWS = p.WebSocketDebuggerURL
+		}
+		if u, uErr := url.Parse(strings.TrimSpace(p.URL)); uErr == nil {
+			sch := strings.ToLower(u.Scheme)
+			if (sch == "http" || sch == "https") && u.Host != "" {
+				orig := sch + "://" + strings.ToLower(u.Host)
+				if !seenOrigins[orig] {
+					seenOrigins[orig] = true
+					origins = append(origins, orig)
+				}
+			}
+		}
+	}
+
+	clearedViaPage := false
+	if primaryWS != "" {
+		if ws, dialErr := c.dialCDPWS(ctx, primaryWS); dialErr == nil {
+			if dl, ok := ctx.Deadline(); ok {
+				_ = ws.setDeadline(dl)
+			} else {
+				_ = ws.setDeadline(time.Now().Add(4 * time.Second))
+			}
+			rpcID := 1
+			if err := ws.callRPC(rpcID, "Network.clearBrowserCookies", nil); err == nil {
+				clearedViaPage = true
+			}
+			rpcID++
+			_ = ws.callRPC(rpcID, "Network.clearBrowserCache", nil)
+			rpcID++
+			for _, orig := range origins {
+				_ = ws.callRPC(rpcID, "Storage.clearDataForOrigin", map[string]string{
+					"origin":       orig,
+					"storageTypes": "all",
+				})
+				rpcID++
+			}
+			_ = ws.callRPC(rpcID, "Page.navigate", map[string]string{"url": "about:blank"})
+			_ = ws.writeFrame(0x8, nil)
+			_ = ws.Close()
+		}
+	}
+
+	if !clearedViaPage {
+		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCookies", nil, nil)
+		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCache", nil, nil)
+		for _, orig := range origins {
+			_ = c.callBrowserRPC(ctx, "Storage.clearDataForOrigin", map[string]string{
+				"origin":       orig,
+				"storageTypes": "all",
+			}, nil)
+		}
+	}
+
+	for i := 1; i < len(pages); i++ {
+		if isValidTabID(pages[i].ID) {
+			_ = c.CloseTab(ctx, pages[i].ID)
+		}
+	}
+	return nil
+}
