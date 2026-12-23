@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/url"
@@ -1250,52 +1251,61 @@ func callAsyncNavigationRPC(ctx context.Context, ws *wsConn, id int, method stri
 	}
 }
 
-// ReloadWorkspace executes an optional browser cache flush and reloads or navigates back/forward on the active page target.
-func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error {
-	if c == nil {
-		return errors.New("cdp client is nil")
-	}
-	action := strings.ToLower(strings.TrimSpace(opts.Action))
-	if action == "" {
-		action = "reload"
-	}
-	if action != "reload" && action != "back" && action != "forward" {
-		return fmt.Errorf("unsupported reload action %q", opts.Action)
-	}
+func isWebPageURL(raw string) bool {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
+}
 
-	pages, err := c.listPages(ctx)
-	if err != nil {
-		return err
-	}
-	var chosen *cdpTarget
-	if strings.TrimSpace(opts.TargetID) != "" {
-		for i := range pages {
-			if pages[i].ID == opts.TargetID && pages[i].WebSocketDebuggerURL != "" {
-				chosen = &pages[i]
-				break
-			}
-		}
-	}
-	if chosen == nil {
-		for i := range pages {
-			if pages[i].WebSocketDebuggerURL != "" && !isReusableInitialURL(pages[i].URL) {
-				chosen = &pages[i]
-				break
-			}
-		}
-	}
-	if chosen == nil {
-		for i := range pages {
-			if pages[i].WebSocketDebuggerURL != "" {
-				chosen = &pages[i]
-				break
-			}
-		}
-	}
-	if chosen == nil {
-		return errors.New("no active browser page target")
-	}
+func isInternalNonWebPageURL(raw string) bool {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(u, "chrome-untrusted://") ||
+		strings.HasPrefix(u, "devtools://") ||
+		strings.HasPrefix(u, "chrome-extension://") ||
+		strings.HasPrefix(u, "chrome://tab-search") ||
+		strings.HasPrefix(u, "chrome://omnibox")
+}
 
+func selectReloadPageTarget(pages []cdpTarget, targetID string) *cdpTarget {
+	if strings.TrimSpace(targetID) != "" {
+		for i := range pages {
+			if pages[i].ID == targetID && pages[i].WebSocketDebuggerURL != "" {
+				return &pages[i]
+			}
+		}
+	}
+	for i := range pages {
+		if pages[i].WebSocketDebuggerURL != "" && isWebPageURL(pages[i].URL) {
+			return &pages[i]
+		}
+	}
+	for i := range pages {
+		if pages[i].WebSocketDebuggerURL != "" && !isReusableInitialURL(pages[i].URL) && !isInternalNonWebPageURL(pages[i].URL) {
+			return &pages[i]
+		}
+	}
+	for i := range pages {
+		if pages[i].WebSocketDebuggerURL != "" {
+			return &pages[i]
+		}
+	}
+	return nil
+}
+
+func isDetachedPageReloadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not attached to an active page") ||
+		strings.Contains(msg, "target closed") ||
+		strings.Contains(msg, "inspected target navigated or closed") ||
+		strings.Contains(msg, "session with given id not found")
+}
+
+func (c *Client) reloadChosenTargetOnce(ctx context.Context, chosen *cdpTarget, action string, opts ReloadOptions) error {
 	ws, err := c.dialCDPWS(ctx, chosen.WebSocketDebuggerURL)
 	if err != nil {
 		return err
@@ -1348,6 +1358,92 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 	default:
 		return nil
 	}
+}
+
+// ReloadWorkspace executes an optional browser cache flush and reloads or navigates back/forward on the active page target.
+func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error {
+	if c == nil {
+		return errors.New("cdp client is nil")
+	}
+	action := strings.ToLower(strings.TrimSpace(opts.Action))
+	if action == "" {
+		action = "reload"
+	}
+	if action != "reload" && action != "back" && action != "forward" {
+		return fmt.Errorf("unsupported reload action %q", opts.Action)
+	}
+
+	pages, err := c.listPages(ctx)
+	if err != nil {
+		return err
+	}
+	chosen := selectReloadPageTarget(pages, opts.TargetID)
+	if chosen == nil {
+		return errors.New("no active browser page target")
+	}
+
+	err = c.reloadChosenTargetOnce(ctx, chosen, action, opts)
+	if err == nil || action != "reload" || !isDetachedPageReloadErr(err) {
+		return err
+	}
+
+	// Chrome can momentarily return "-32000: Not attached to an active page" during rapid consecutive
+	// reloads or error-page cross-process transitions (e.g. right after cutting failed proxy connections).
+	// Retry once against a freshly listed active target, then fall back to an in-place / fresh-tab Page.navigate.
+	timer := time.NewTimer(150 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return err
+	case <-timer.C:
+	}
+
+	retryPages, listErr := c.listPages(ctx)
+	retryChosen := chosen
+	if listErr == nil {
+		if latest := selectReloadPageTarget(retryPages, opts.TargetID); latest != nil {
+			retryChosen = latest
+		}
+	}
+	retryOpts := opts
+	retryOpts.ClearBrowserCache = false
+	if retryErr := c.reloadChosenTargetOnce(ctx, retryChosen, "reload", retryOpts); retryErr == nil {
+		return nil
+	} else if !isDetachedPageReloadErr(retryErr) {
+		return retryErr
+	} else {
+		err = retryErr
+	}
+
+	fallbackURL := ""
+	if isWebPageURL(retryChosen.URL) {
+		fallbackURL = strings.TrimSpace(retryChosen.URL)
+	} else if isWebPageURL(chosen.URL) {
+		fallbackURL = strings.TrimSpace(chosen.URL)
+	} else if tc := c.ExistingTelemetry(); tc != nil {
+		if activeURL := strings.TrimSpace(tc.Snapshot(0).ActiveURL); isWebPageURL(activeURL) {
+			fallbackURL = activeURL
+		}
+	}
+	if fallbackURL == "" {
+		return err
+	}
+
+	blankWS, blankErr := c.openBlankTabWSURL(ctx)
+	if blankErr != nil {
+		return err
+	}
+	if navErr := c.navigateWithOptionsViaWS(ctx, blankWS, fallbackURL, OpenOptions{
+		InPlace:    true,
+		Async:      true,
+		CommitWait: defaultReloadCommitWait,
+	}); navErr != nil {
+		return navErr
+	}
+	if isValidTabID(retryChosen.ID) {
+		_ = c.CloseTab(ctx, retryChosen.ID)
+	}
+	return nil
 }
 
 // ResetWorkspaceSession stops telemetry, clears browser cookies, HTTP cache, and site storage across open origins,

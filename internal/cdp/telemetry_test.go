@@ -700,3 +700,111 @@ func TestReloadWorkspace_HangingTargetReturnsBoundedSuccess(t *testing.T) {
 		t.Fatalf("expected cache=%v reload=%v both true", gotCache, gotReload)
 	}
 }
+
+func TestReloadWorkspace_RecoversFromNotAttachedToActivePage(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		reloadHits int
+		navURL     string
+		closedID   string
+	)
+	var srv *testpipe.Server
+	srv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/json/list":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(
+				w,
+				`[{"id":"chrome-ui","type":"page","title":"Tab Search","url":"chrome://tab-search.top-chrome/","webSocketDebuggerUrl":"ws://%s/devtools/page/ui"},{"id":"tab-detached","type":"page","title":"Cloudflare","url":"https://www.cloudflare.com/cdn-cgi/trace","webSocketDebuggerUrl":"ws://%s/devtools/page/detached"}]`,
+				srv.HostPort, srv.HostPort,
+			)
+		case r.URL.Path == "/devtools/page/detached":
+			ws, err := upgradeMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			for {
+				req, err := ws.readJSON()
+				if err != nil {
+					return
+				}
+				method, _ := req["method"].(string)
+				switch method {
+				case "Network.clearBrowserCache":
+					_ = ws.writeJSON(map[string]any{"id": req["id"], "result": map[string]any{}})
+				case "Page.reload":
+					mu.Lock()
+					reloadHits++
+					mu.Unlock()
+					_ = ws.writeJSON(map[string]any{
+						"id": req["id"],
+						"error": map[string]any{
+							"code":    -32000,
+							"message": "Not attached to an active page",
+						},
+					})
+				}
+			}
+		case r.URL.Path == "/json/new":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"tab-fresh","type":"page","url":"about:blank","webSocketDebuggerUrl":"ws://%s/devtools/page/fresh"}`, srv.HostPort)
+		case r.URL.Path == "/devtools/page/fresh":
+			ws, err := upgradeMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			for {
+				req, err := ws.readJSON()
+				if err != nil {
+					return
+				}
+				method, _ := req["method"].(string)
+				if method == "Page.navigate" {
+					if params, ok := req["params"].(map[string]any); ok {
+						mu.Lock()
+						navURL, _ = params["url"].(string)
+						mu.Unlock()
+					}
+				}
+				_ = ws.writeJSON(map[string]any{"id": req["id"], "result": map[string]any{}})
+			}
+		case strings.HasPrefix(r.URL.Path, "/json/close/"):
+			mu.Lock()
+			closedID = strings.TrimPrefix(r.URL.Path, "/json/close/")
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("Target is closing"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClientWithDialer(srv.HostPort, false, srv.Listener.DialContext)
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := cli.ReloadWorkspace(ctx, ReloadOptions{
+		IgnoreCache:       true,
+		ClearBrowserCache: true,
+		Action:            "reload",
+	}); err != nil {
+		t.Fatalf("expected ReloadWorkspace to recover from -32000 detached page, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if reloadHits != 2 {
+		t.Fatalf("expected 2 reload attempts before fresh-tab fallback, got %d", reloadHits)
+	}
+	if navURL != "https://www.cloudflare.com/cdn-cgi/trace" {
+		t.Fatalf("expected fallback Page.navigate to https://www.cloudflare.com/cdn-cgi/trace, got %q", navURL)
+	}
+	if closedID != "tab-detached" {
+		t.Fatalf("expected detached tab tab-detached closed after replacement, got %q", closedID)
+	}
+}
