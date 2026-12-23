@@ -463,19 +463,26 @@ func (c *Client) NavigateWithOptions(ctx context.Context, targetURL string, opts
 		}
 	}
 
+	var newBlankTabID string
 	if pageWSURL == "" {
 		if !opts.Async {
 			return c.openNewTab(ctx, cleanURL)
 		}
 		// Never append potentially stalling external cleanURL to /json/new?<url> in Async mode;
 		// create an instant blank tab first, then dispatch Page.navigate over its DevTools WebSocket.
-		pageWSURL, err = c.openBlankTabWSURL(ctx)
+		newBlankTabID, pageWSURL, err = c.openBlankTabTarget(ctx)
 		if err != nil {
 			return err
 		}
 	}
 
-	return c.navigateWithOptionsViaWS(ctx, pageWSURL, cleanURL, opts)
+	if err := c.navigateWithOptionsViaWS(ctx, pageWSURL, cleanURL, opts); err != nil {
+		if isValidTabID(newBlankTabID) {
+			_ = c.CloseTab(ctx, newBlankTabID)
+		}
+		return err
+	}
+	return nil
 }
 
 // resolveExtensionOptionsTarget polls the in-container launcher so newly enabled policy extensions
@@ -1448,43 +1455,40 @@ func (c *Client) openNewTabInfo(ctx context.Context, targetURL string) (TabInfo,
 	return TabInfo{}, fmt.Errorf("cdp PUT /json/new returned HTTP %d", status)
 }
 
-func (c *Client) openBlankTabWSURL(ctx context.Context) (string, error) {
+func (c *Client) openBlankTabTarget(ctx context.Context) (string, string, error) {
 	status, target, err := c.doNewTabTarget(ctx, http.MethodPut, "/json/new")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if status == http.StatusMethodNotAllowed {
 		status, target, err = c.doNewTabTarget(ctx, http.MethodGet, "/json/new")
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if status != http.StatusOK {
-			return "", fmt.Errorf("cdp GET /json/new fallback returned HTTP %d", status)
+			return "", "", fmt.Errorf("cdp GET /json/new fallback returned HTTP %d", status)
 		}
 	} else if status != http.StatusOK {
-		return "", fmt.Errorf("cdp PUT /json/new returned HTTP %d", status)
+		return "", "", fmt.Errorf("cdp PUT /json/new returned HTTP %d", status)
 	}
 
+	tabID := strings.TrimSpace(target.ID)
 	if wsURL := strings.TrimSpace(target.WebSocketDebuggerURL); wsURL != "" {
-		return wsURL, nil
+		return tabID, wsURL, nil
+	}
+	if tabID == "" {
+		return "", "", errors.New("cdp /json/new missing tab id and webSocketDebuggerUrl")
 	}
 	pages, err := c.listPages(ctx)
 	if err != nil {
-		return "", err
-	}
-	if target.ID != "" {
-		for _, p := range pages {
-			if p.ID == target.ID && strings.TrimSpace(p.WebSocketDebuggerURL) != "" {
-				return strings.TrimSpace(p.WebSocketDebuggerURL), nil
-			}
-		}
+		return "", "", err
 	}
 	for _, p := range pages {
-		if wsURL := strings.TrimSpace(p.WebSocketDebuggerURL); wsURL != "" {
-			return wsURL, nil
+		if p.ID == tabID && strings.TrimSpace(p.WebSocketDebuggerURL) != "" {
+			return tabID, strings.TrimSpace(p.WebSocketDebuggerURL), nil
 		}
 	}
-	return "", errors.New("cdp /json/new missing webSocketDebuggerUrl")
+	return "", "", errors.New("cdp /json/new missing webSocketDebuggerUrl for newly created tab")
 }
 
 func (c *Client) doNewTabRequest(ctx context.Context, method, pathAndQuery string) (int, TabInfo, error) {

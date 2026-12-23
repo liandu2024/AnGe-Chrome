@@ -555,6 +555,9 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 		}
 	}
 
+	if tc.isClosed() {
+		return errors.New("cdp telemetry websocket closed during startup")
+	}
 	c.conn = tc
 	return nil
 }
@@ -1429,7 +1432,7 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		return err
 	}
 
-	blankWS, blankErr := c.openBlankTabWSURL(ctx)
+	newTabID, blankWS, blankErr := c.openBlankTabTarget(ctx)
 	if blankErr != nil {
 		return err
 	}
@@ -1438,9 +1441,12 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		Async:      true,
 		CommitWait: defaultReloadCommitWait,
 	}); navErr != nil {
+		if isValidTabID(newTabID) {
+			_ = c.CloseTab(ctx, newTabID)
+		}
 		return navErr
 	}
-	if isValidTabID(retryChosen.ID) {
+	if isValidTabID(retryChosen.ID) && newTabID != "" && newTabID != retryChosen.ID {
 		_ = c.CloseTab(ctx, retryChosen.ID)
 	}
 	return nil

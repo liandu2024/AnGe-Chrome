@@ -476,6 +476,10 @@ func (m *Manager) sweepExpired() {
 
 func (b *namespaceBridge) hotSwap(nextURL *url.URL, ttl time.Duration, expiresAt time.Time, allowPrivate bool) {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
 	b.gen++
 	nextGen := b.gen
 	b.ttl = ttl
