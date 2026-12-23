@@ -1348,3 +1348,177 @@ func TestFetchExtensionIconOverTestPipe(t *testing.T) {
 		t.Fatal("expected 403 error on wrong token")
 	}
 }
+
+func TestNavigateWithOptionsInPlaceAsyncAndProtocolErrors(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		pages          []cdpTarget
+		newTabHits     int
+		newTabQueries  []string
+		wsMethods      []string
+		navigatedURLs  []string
+		navBehavior    = "ok" // "ok" | "stall" | "rpc_error"
+		releaseStallCh = make(chan struct{})
+	)
+	defer close(releaseStallCh)
+
+	var srv *testpipe.Server
+	srv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			mu.Lock()
+			out := append([]cdpTarget(nil), pages...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		case "/json/new":
+			mu.Lock()
+			newTabHits++
+			newTabQueries = append(newTabQueries, r.URL.RawQuery)
+			mu.Unlock()
+			if r.Method == http.MethodPut {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			tNew := cdpTarget{
+				ID:                   "tab-blank-new",
+				Type:                 "page",
+				URL:                  "about:blank",
+				WebSocketDebuggerURL: "ws://" + srv.HostPort + "/devtools/page/tab-blank-new",
+			}
+			mu.Lock()
+			pages = append(pages, tNew)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(tNew)
+		case "/devtools/page/tab-existing", "/devtools/page/tab-blank-new":
+			upgradeTestWS(t, w, r, func(readMsg func() ([]byte, error), writeMsg func([]byte) error) {
+				for {
+					raw, err := readMsg()
+					if err != nil {
+						return
+					}
+					var req struct {
+						ID     int    `json:"id"`
+						Method string `json:"method"`
+						Params struct {
+							URL string `json:"url"`
+						} `json:"params"`
+					}
+					if err := json.Unmarshal(raw, &req); err != nil {
+						return
+					}
+					mu.Lock()
+					wsMethods = append(wsMethods, req.Method)
+					behavior := navBehavior
+					if req.Method == "Page.navigate" {
+						navigatedURLs = append(navigatedURLs, req.Params.URL)
+					}
+					mu.Unlock()
+
+					if req.Method == "Page.bringToFront" {
+						_ = writeMsg([]byte(fmt.Sprintf(`{"id":%d,"result":{}}`, req.ID)))
+						continue
+					}
+					if req.Method == "Page.navigate" {
+						switch behavior {
+						case "stall":
+							select {
+							case <-releaseStallCh:
+							case <-time.After(3600 * time.Millisecond):
+							}
+							return
+						case "rpc_error":
+							_ = writeMsg([]byte(fmt.Sprintf(`{"id":%d,"error":{"code":-32602,"message":"Cannot navigate to invalid URL"}}`, req.ID)))
+							continue
+						default:
+							_ = writeMsg([]byte(fmt.Sprintf(`{"id":%d,"result":{"frameId":"main"}}`, req.ID)))
+						}
+					}
+				}
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClientWithDialer(srv.HostPort, true, srv.Listener.DialContext)
+	defer cli.Close()
+
+	// 1. InPlace: true reuses existing non-blank page in-place (preserving back/forward history stack without /json/new).
+	mu.Lock()
+	pages = []cdpTarget{
+		{
+			ID:                   "tab-existing",
+			Type:                 "page",
+			URL:                  joinURL("https", "://", "example.com", "/initial"),
+			WebSocketDebuggerURL: "ws://" + srv.HostPort + "/devtools/page/tab-existing",
+		},
+	}
+	navBehavior = "ok"
+	mu.Unlock()
+
+	dest1 := joinURL("https", "://", "example.org", "/next-step")
+	if err := cli.NavigateWithOptions(context.Background(), dest1, OpenOptions{InPlace: true}); err != nil {
+		t.Fatalf("NavigateWithOptions(InPlace=true): %v", err)
+	}
+	mu.Lock()
+	if newTabHits != 0 {
+		mu.Unlock()
+		t.Fatalf("InPlace=true must NOT call /json/new when non-blank page exists, got newTabHits=%d", newTabHits)
+	}
+	if len(wsMethods) != 2 || wsMethods[0] != "Page.bringToFront" || wsMethods[1] != "Page.navigate" {
+		got := append([]string(nil), wsMethods...)
+		mu.Unlock()
+		t.Fatalf("unexpected WS RPC sequence: %v, want [Page.bringToFront Page.navigate]", got)
+	}
+	if len(navigatedURLs) != 1 || navigatedURLs[0] != dest1 {
+		got := append([]string(nil), navigatedURLs...)
+		mu.Unlock()
+		t.Fatalf("unexpected navigatedURLs: %v, want [%s]", got, dest1)
+	}
+
+	// 2. Async: true with 0 existing pages creates an instant blank tab via /json/new (NO external URL query!)
+	// and tolerates a >3.5s stalled Page.navigate within DefaultAsyncCommitWait (~2.5s), returning nil.
+	pages = nil
+	wsMethods = nil
+	navigatedURLs = nil
+	navBehavior = "stall"
+	mu.Unlock()
+
+	slowDest := joinURL("https", "://", "slow-blackhole.example.net", "/hang")
+	start := time.Now()
+	if err := cli.NavigateWithOptions(context.Background(), slowDest, OpenOptions{InPlace: true, Async: true}); err != nil {
+		t.Fatalf("NavigateWithOptions(Async=true stalled target) returned error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 2200*time.Millisecond || elapsed > 3200*time.Millisecond {
+		t.Fatalf("expected Async default commit wait ~2.5s, took %v", elapsed)
+	}
+
+	mu.Lock()
+	if newTabHits != 2 { // PUT (405) -> GET (200)
+		hits := newTabHits
+		mu.Unlock()
+		t.Fatalf("expected PUT->GET /json/new blank tab creation (2 hits), got %d", hits)
+	}
+	for _, q := range newTabQueries {
+		if q != "" {
+			qs := append([]string(nil), newTabQueries...)
+			mu.Unlock()
+			t.Fatalf("Async /json/new MUST NOT carry external URL query, got queries=%v", qs)
+		}
+	}
+	if len(navigatedURLs) != 1 || navigatedURLs[0] != slowDest {
+		got := append([]string(nil), navigatedURLs...)
+		mu.Unlock()
+		t.Fatalf("expected Page.navigate to receive %q, got %v", slowDest, got)
+	}
+
+	// 3. Async: true still propagates explicit CDP JSON-RPC protocol errors immediately.
+	navBehavior = "rpc_error"
+	mu.Unlock()
+	err := cli.NavigateWithOptions(context.Background(), dest1, OpenOptions{InPlace: true, Async: true, CommitWait: 500 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "Cannot navigate to invalid URL") {
+		t.Fatalf("expected explicit CDP RPC error to be returned, got: %v", err)
+	}
+}

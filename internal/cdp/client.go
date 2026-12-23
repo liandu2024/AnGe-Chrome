@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,10 +16,25 @@ import (
 	"time"
 )
 
+// DefaultAsyncCommitWait is the default maximum wait duration for Page.navigate RPC confirmation when OpenOptions.Async is true.
+const DefaultAsyncCommitWait = 2500 * time.Millisecond
+
+// OpenOptions controls in-place tab reuse and bounded asynchronous Page.navigate waiting.
+type OpenOptions struct {
+	InPlace    bool          // 优先复用当前已有的活动 page 标签页原位导航（保持前进/后退历史栈连续，不堆叠多余标签页）
+	Async      bool          // 发送 Page.navigate 后最多等待 CommitWait（默认 2500ms）；若超时仍未 commit，视为慢站点/故障站点已在浏览器中开始加载，不作为错误返回
+	CommitWait time.Duration // Async 为 true 时的最大等待时长（<=0 时默认 2500ms）
+}
+
 // Navigator abstracts CDP navigation and graceful browser close operations for lifecycle management.
 type Navigator interface {
 	Navigate(ctx context.Context, targetURL string) error
 	CloseBrowser(ctx context.Context) error
+}
+
+// OptionsNavigator is an optional capability on Navigator / Inspector implementations supporting OpenOptions.
+type OptionsNavigator interface {
+	NavigateWithOptions(ctx context.Context, targetURL string, opts OpenOptions) error
 }
 
 // Inspector extends Navigator with open-API tab listing, diagnostic probing, and viewport chrome metrics.
@@ -386,9 +402,7 @@ func (c *Client) ListTabs(ctx context.Context) ([]TabInfo, error) {
 	return tabs, nil
 }
 
-// Navigate validates targetURL and opens it inside Chrome, reusing a single initial blank/newtab page
-// in-place via Page.navigate + Page.bringToFront, or opening a new tab via PUT /json/new (with GET fallback on 405).
-func (c *Client) Navigate(ctx context.Context, targetURL string) error {
+func (c *Client) validateAndResolveNavigateTarget(ctx context.Context, targetURL string) (string, error) {
 	var (
 		cleanURL string
 		err      error
@@ -398,12 +412,22 @@ func (c *Client) Navigate(ctx context.Context, targetURL string) error {
 	} else {
 		cleanURL, err = ValidateTargetURLWithResolver(ctx, targetURL, c.AllowPrivate(), c.resolver)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 
 	if extID, ok := ParseChromeExtensionOptionsTarget(cleanURL); ok && c.HasAppLauncher() {
 		cleanURL = c.resolveExtensionOptionsTarget(ctx, extID)
+	}
+	return cleanURL, nil
+}
+
+// Navigate validates targetURL and opens it inside Chrome, reusing a single initial blank/newtab page
+// in-place via Page.navigate + Page.bringToFront, or opening a new tab via PUT /json/new (with GET fallback on 405).
+func (c *Client) Navigate(ctx context.Context, targetURL string) error {
+	cleanURL, err := c.validateAndResolveNavigateTarget(ctx, targetURL)
+	if err != nil {
+		return err
 	}
 
 	pages, err := c.listPages(ctx)
@@ -414,6 +438,44 @@ func (c *Client) Navigate(ctx context.Context, targetURL string) error {
 	}
 
 	return c.openNewTab(ctx, cleanURL)
+}
+
+// NavigateWithOptions validates targetURL and navigates inside Chrome with optional in-place tab reuse
+// and bounded asynchronous Page.navigate commit waiting so slow/blackholed sites never trigger 502 timeouts.
+func (c *Client) NavigateWithOptions(ctx context.Context, targetURL string, opts OpenOptions) error {
+	cleanURL, err := c.validateAndResolveNavigateTarget(ctx, targetURL)
+	if err != nil {
+		return err
+	}
+
+	var pageWSURL string
+	pages, listErr := c.listPages(ctx)
+	if listErr == nil {
+		if opts.InPlace && len(pages) > 0 {
+			for _, p := range pages {
+				if wsURL := strings.TrimSpace(p.WebSocketDebuggerURL); wsURL != "" {
+					pageWSURL = wsURL
+					break
+				}
+			}
+		} else if len(pages) == 1 && isReusableInitialURL(pages[0].URL) {
+			pageWSURL = strings.TrimSpace(pages[0].WebSocketDebuggerURL)
+		}
+	}
+
+	if pageWSURL == "" {
+		if !opts.Async {
+			return c.openNewTab(ctx, cleanURL)
+		}
+		// Never append potentially stalling external cleanURL to /json/new?<url> in Async mode;
+		// create an instant blank tab first, then dispatch Page.navigate over its DevTools WebSocket.
+		pageWSURL, err = c.openBlankTabWSURL(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	return c.navigateWithOptionsViaWS(ctx, pageWSURL, cleanURL, opts)
 }
 
 // resolveExtensionOptionsTarget polls the in-container launcher so newly enabled policy extensions
@@ -556,6 +618,67 @@ func (c *Client) navigateViaWS(ctx context.Context, wsURL string, targetURL stri
 	}
 	_ = ws.callRPC(2, "Page.bringToFront", nil)
 	return nil
+}
+
+func (c *Client) navigateWithOptionsViaWS(ctx context.Context, wsURL, targetURL string, opts OpenOptions) error {
+	ws, err := c.dialCDPWS(ctx, wsURL)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = ws.setDeadline(time.Now().Add(100 * time.Millisecond))
+		_ = ws.writeFrame(0x8, nil)
+		_ = ws.Close()
+	}()
+
+	_ = ws.callRPC(1, "Page.bringToFront", nil)
+	if !opts.Async {
+		return ws.callRPC(2, "Page.navigate", map[string]string{"url": targetURL})
+	}
+
+	commitWait := opts.CommitWait
+	if commitWait <= 0 {
+		commitWait = DefaultAsyncCommitWait
+	}
+	deadline := time.Now().Add(commitWait)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(deadline) {
+		deadline = ctxDL
+	}
+	_ = ws.setDeadline(deadline)
+
+	raw, err := json.Marshal(rpcRequest{
+		ID:     2,
+		Method: "Page.navigate",
+		Params: map[string]string{"url": targetURL},
+	})
+	if err != nil {
+		return err
+	}
+	if err := ws.writeFrame(0x1, raw); err != nil {
+		return err
+	}
+
+	for {
+		msg, err := ws.readTextMessage()
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil {
+				return nil
+			}
+			return err
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal(msg, &env); err != nil {
+			continue
+		}
+		if env.ID != 2 {
+			continue
+		}
+		if env.Error != nil {
+			return fmt.Errorf("cdp Page.navigate error (%d): %s", env.Error.Code, env.Error.Message)
+		}
+		return nil
+	}
 }
 
 // CanonicalizeAdminLaunchInternalURL checks whether raw is one of the admin-whitelisted built-in Chrome
@@ -1325,14 +1448,66 @@ func (c *Client) openNewTabInfo(ctx context.Context, targetURL string) (TabInfo,
 	return TabInfo{}, fmt.Errorf("cdp PUT /json/new returned HTTP %d", status)
 }
 
+func (c *Client) openBlankTabWSURL(ctx context.Context) (string, error) {
+	status, target, err := c.doNewTabTarget(ctx, http.MethodPut, "/json/new")
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusMethodNotAllowed {
+		status, target, err = c.doNewTabTarget(ctx, http.MethodGet, "/json/new")
+		if err != nil {
+			return "", err
+		}
+		if status != http.StatusOK {
+			return "", fmt.Errorf("cdp GET /json/new fallback returned HTTP %d", status)
+		}
+	} else if status != http.StatusOK {
+		return "", fmt.Errorf("cdp PUT /json/new returned HTTP %d", status)
+	}
+
+	if wsURL := strings.TrimSpace(target.WebSocketDebuggerURL); wsURL != "" {
+		return wsURL, nil
+	}
+	pages, err := c.listPages(ctx)
+	if err != nil {
+		return "", err
+	}
+	if target.ID != "" {
+		for _, p := range pages {
+			if p.ID == target.ID && strings.TrimSpace(p.WebSocketDebuggerURL) != "" {
+				return strings.TrimSpace(p.WebSocketDebuggerURL), nil
+			}
+		}
+	}
+	for _, p := range pages {
+		if wsURL := strings.TrimSpace(p.WebSocketDebuggerURL); wsURL != "" {
+			return wsURL, nil
+		}
+	}
+	return "", errors.New("cdp /json/new missing webSocketDebuggerUrl")
+}
+
 func (c *Client) doNewTabRequest(ctx context.Context, method, pathAndQuery string) (int, TabInfo, error) {
-	req, err := c.newCDPRequest(ctx, method, pathAndQuery)
+	status, t, err := c.doNewTabTarget(ctx, method, pathAndQuery)
 	if err != nil {
 		return 0, TabInfo{}, err
 	}
+	return status, TabInfo{
+		ID:         t.ID,
+		Title:      StripInternalFocusTitleTag(t.Title),
+		URL:        t.URL,
+		FaviconURL: t.FaviconURL,
+	}, nil
+}
+
+func (c *Client) doNewTabTarget(ctx context.Context, method, pathAndQuery string) (int, cdpTarget, error) {
+	req, err := c.newCDPRequest(ctx, method, pathAndQuery)
+	if err != nil {
+		return 0, cdpTarget{}, err
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, TabInfo{}, fmt.Errorf("cdp %s /json/new failed: %w", method, err)
+		return 0, cdpTarget{}, fmt.Errorf("cdp %s /json/new failed: %w", method, err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
@@ -1340,12 +1515,7 @@ func (c *Client) doNewTabRequest(ctx context.Context, method, pathAndQuery strin
 	if resp.StatusCode == http.StatusOK && len(body) > 0 {
 		_ = json.Unmarshal(body, &t)
 	}
-	return resp.StatusCode, TabInfo{
-		ID:         t.ID,
-		Title:      StripInternalFocusTitleTag(t.Title),
-		URL:        t.URL,
-		FaviconURL: t.FaviconURL,
-	}, nil
+	return resp.StatusCode, t, nil
 }
 
 // CloseBrowser suspends any persistent EmulationController and AppLinkBridge, closes active tab media gates, and sends Browser.close over the browser-level CDP WebSocket within <= 3s.

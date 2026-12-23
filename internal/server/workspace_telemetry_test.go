@@ -730,3 +730,277 @@ func TestWorkspaceTelemetrySSE_ClearReloadAndReset(t *testing.T) {
 		t.Fatalf("expected ProxySettings removed after workspaces/reset, got %+v", polMap)
 	}
 }
+
+func TestHandleAPIOpenInPlaceAndAsyncSlowTarget(t *testing.T) {
+	hostExisting := strings.Join([]string{"console", "example", "com"}, ".")
+	hostBlackhole := strings.Join([]string{"stalled", "example", "net"}, ".")
+
+	var (
+		containerRunning atomic.Bool
+		dockerStarts     atomic.Int32
+		newTabHits       atomic.Int32
+		autoAttached     atomic.Bool
+
+		cdpMu         sync.Mutex
+		pageMethods   []string
+		navigatedURLs []string
+		releaseStall  = make(chan struct{})
+	)
+	defer close(releaseStall)
+
+	dockerSrv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_ping":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			running := containerRunning.Load()
+			status := "exited"
+			if running {
+				status = "running"
+			}
+			_, _ = fmt.Fprintf(w, `{"State":{"Status":%q,"Running":%v,"ExitCode":0}}`, status, running)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			dockerStarts.Add(1)
+			containerRunning.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/stop"):
+			containerRunning.Store(false)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer dockerSrv.Close()
+
+	selkiesSrv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !containerRunning.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer selkiesSrv.Close()
+
+	var cdpSrv *testpipe.Server
+	cdpSrv = testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !containerRunning.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		switch {
+		case r.URL.Path == "/json/version":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"Browser":              "Chrome/136.0",
+				"webSocketDebuggerUrl": buildTestURL("ws", "://", cdpSrv.HostPort, "/devtools/browser/root"),
+			})
+		case r.URL.Path == "/json/list":
+			_ = json.NewEncoder(w).Encode([]map[string]string{
+				{
+					"id":                   "tab-active",
+					"type":                 "page",
+					"title":                "Existing Page",
+					"url":                  buildTestURL("https", "://", hostExisting, "/step1"),
+					"webSocketDebuggerUrl": buildTestURL("ws", "://", cdpSrv.HostPort, "/devtools/page/tab-active"),
+				},
+			})
+		case r.URL.Path == "/json/new":
+			newTabHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.URL.Path == "/devtools/browser/root":
+			sc, err := upgradeServerMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			defer sc.Close()
+			for {
+				msg, err := sc.readJSON()
+				if err != nil {
+					return
+				}
+				id, _ := msg["id"].(float64)
+				method, _ := msg["method"].(string)
+				sid, _ := msg["sessionId"].(string)
+				if method == "Target.setAutoAttach" && sid == "" {
+					autoAttached.Store(true)
+				}
+				if method == "Target.getTargets" {
+					_ = sc.writeJSON(map[string]any{
+						"id":     int(id),
+						"result": map[string]any{"targetInfos": []map[string]any{}},
+					})
+					continue
+				}
+				_ = sc.writeJSON(map[string]any{"id": int(id), "sessionId": sid, "result": map[string]any{}})
+			}
+		case r.URL.Path == "/devtools/page/tab-active":
+			sc, err := upgradeServerMockCDPWS(w, r)
+			if err != nil {
+				return
+			}
+			defer sc.Close()
+			for {
+				msg, err := sc.readJSON()
+				if err != nil {
+					return
+				}
+				id, _ := msg["id"].(float64)
+				method, _ := msg["method"].(string)
+				params, _ := msg["params"].(map[string]any)
+				cdpMu.Lock()
+				pageMethods = append(pageMethods, method)
+				if method == "Page.navigate" {
+					if u, _ := params["url"].(string); u != "" {
+						navigatedURLs = append(navigatedURLs, u)
+					}
+				}
+				cdpMu.Unlock()
+
+				if method == "Page.navigate" {
+					// Simulate a broken/blackholed site stalling Page.navigate RPC response > 3.5s.
+					select {
+					case <-releaseStall:
+					case <-time.After(3800 * time.Millisecond):
+					}
+					return
+				}
+				_ = sc.writeJSON(map[string]any{"id": int(id), "result": map[string]any{}})
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cdpSrv.Close()
+
+	routerDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case selkiesSrv.HostPort:
+			return selkiesSrv.Listener.DialContext(ctx, network, addr)
+		case cdpSrv.HostPort:
+			return cdpSrv.Listener.DialContext(ctx, network, addr)
+		default:
+			return dockerSrv.Listener.DialContext(ctx, network, addr)
+		}
+	}
+
+	cfg := &config.Config{
+		Listen:              ":8080",
+		Driver:              config.DriverSelkies,
+		DockerAddr:          "unix:///var/run/docker-proxy/docker.sock",
+		DockerAPIVersion:    "v1.45",
+		TargetContainer:     "ange-chrome-browser",
+		UpstreamAddr:        selkiesSrv.HostPort,
+		UpstreamUser:        "ange",
+		UpstreamPass:        "pass",
+		CDPAddr:             cdpSrv.HostPort,
+		DataDir:             t.TempDir(),
+		ChromePolicyDir:     t.TempDir(),
+		IdleTimeout:         15 * time.Minute,
+		DisconnectGrace:     120 * time.Second,
+		StopTimeout:         5 * time.Second,
+		WakingTimeout:       5 * time.Second,
+		SessionTTL:          time.Hour,
+		KeepAliveMaxMin:     360,
+		ProbeMaxConcurrency: 2,
+		TrustProxy:          true,
+		InsecureCookie:      true,
+		APISecret:           strings.Repeat("Z", 32),
+		SessionSecret:       strings.Repeat("S", 32),
+	}
+
+	st, err := store.NewFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("store.NewFromConfig: %v", err)
+	}
+	defer st.Close()
+
+	_, launchKey, err := st.CreateAPIKey(store.CreateKeyInput{
+		Name:      "Open-Box Troubleshoot",
+		Caller:    "open-box",
+		Namespace: "open-box",
+		Scopes:    []string{store.ScopeBrowserRead, store.ScopeBrowserLaunch, store.ScopeBrowserControl},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	dockerCli, _ := dockerctl.NewClientWithDialer(cfg.DockerAddr, cfg.DockerAPIVersion, routerDial)
+	drv, _ := driver.NewWithDialer(cfg, routerDial)
+	cdpCli := cdp.NewClientWithDialer(cfg.CDPAddr, true, routerDial)
+	defer cdpCli.Close()
+	mgr := lifecycle.NewManager(dockerCli, drv, cdpCli, lifecycle.Options{
+		TargetContainer: cfg.TargetContainer,
+		IdleTimeout:     cfg.IdleTimeout,
+		DisconnectGrace: cfg.DisconnectGrace,
+		StopTimeout:     cfg.StopTimeout,
+		WakingTimeout:   cfg.WakingTimeout,
+		KeepAliveMaxMin: cfg.KeepAliveMaxMin,
+		ProbeInterval:   10 * time.Millisecond,
+		IdleCheckTick:   time.Hour,
+	})
+	defer mgr.Close()
+
+	px, _ := proxy.New(drv, proxy.Hooks{Dial: routerDial})
+	srvHandler, err := New(Dependencies{
+		Config:    cfg,
+		Store:     st,
+		Driver:    drv,
+		Lifecycle: mgr,
+		Proxy:     px,
+		CDP:       cdpCli,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer srvHandler.Close()
+
+	gw := testpipe.NewServer(srvHandler)
+	defer gw.Close()
+
+	stalledTarget := buildTestURL("https", "://", hostBlackhole, "/broken-tls")
+	rawPayload, _ := json.Marshal(map[string]any{
+		"userId":  "openbox-diag",
+		"url":     stalledTarget,
+		"wakeNow": true,
+		"inPlace": true,
+		"async":   true,
+	})
+	req, _ := http.NewRequest(http.MethodPost, gw.BaseURL+"/api/v1/open", bytes.NewReader(rawPayload))
+	req.Header.Set("Authorization", "Bearer "+launchKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	start := time.Now()
+	resp, err := gw.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/open: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on stalled site with inPlace+async, got %d: %s", resp.StatusCode, respBody)
+	}
+	if elapsed < 2200*time.Millisecond || elapsed > 3400*time.Millisecond {
+		t.Fatalf("expected /api/v1/open to return in ~2.5s without 502, took %v", elapsed)
+	}
+	if dockerStarts.Load() != 1 {
+		t.Fatalf("expected container cold-wake with empty wake target (1 start), got %d", dockerStarts.Load())
+	}
+	if !autoAttached.Load() {
+		t.Fatal("expected TelemetryCollector Target.setAutoAttach mounted before navigating")
+	}
+	if newTabHits.Load() != 0 {
+		t.Fatalf("expected existing non-blank tab reused in-place (0 /json/new calls), got %d", newTabHits.Load())
+	}
+
+	cdpMu.Lock()
+	gotMethods := append([]string(nil), pageMethods...)
+	gotURLs := append([]string(nil), navigatedURLs...)
+	cdpMu.Unlock()
+	if len(gotMethods) != 2 || gotMethods[0] != "Page.bringToFront" || gotMethods[1] != "Page.navigate" {
+		t.Fatalf("unexpected page RPC methods: %v, want [Page.bringToFront Page.navigate]", gotMethods)
+	}
+	if len(gotURLs) != 1 || gotURLs[0] != stalledTarget {
+		t.Fatalf("unexpected navigated URLs: %v, want [%s]", gotURLs, stalledTarget)
+	}
+}

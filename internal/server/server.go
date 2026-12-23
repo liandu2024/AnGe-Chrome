@@ -1704,6 +1704,8 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 		OperatorID string `json:"operatorId"`
 		UIMode     string `json:"uiMode"`
 		WakeNow    *bool  `json:"wakeNow"`
+		InPlace    bool   `json:"inPlace"`
+		Async      bool   `json:"async"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": err.Error()})
@@ -1757,7 +1759,44 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 	openCtx, cancel := context.WithTimeout(r.Context(), s.cfg.WakingTimeout+15*time.Second)
 	defer cancel()
 
-	rt, err = s.ensureWorkspaceAwake(openCtx, wsID, uiMode, "", cleanURL)
+	if body.InPlace || body.Async {
+		rt, err = s.ensureWorkspaceAwake(openCtx, wsID, uiMode, "", "")
+		if err == nil {
+			if rt == nil || rt.cdp == nil {
+				err = errors.New("workspace cdp client unavailable")
+			} else {
+				var releaseTask func()
+				if rt.mgr != nil {
+					releaseTask = rt.mgr.BeginTask()
+				}
+				if ts, ok := rt.cdp.(cdp.WorkspaceTroubleshooter); ok {
+					tCtx, tCancel := context.WithTimeout(openCtx, cdp.DefaultAsyncCommitWait)
+					_ = ts.Telemetry().EnsureStarted(tCtx)
+					tCancel()
+				}
+				if rt.tabs != nil {
+					rt.tabs.MarkPendingWakeURL(cleanURL, defaultPendingOpenTTL)
+				}
+				if optNav, ok := rt.cdp.(cdp.OptionsNavigator); ok {
+					err = optNav.NavigateWithOptions(openCtx, cleanURL, cdp.OpenOptions{
+						InPlace:    body.InPlace,
+						Async:      body.Async,
+						CommitWait: cdp.DefaultAsyncCommitWait,
+					})
+				} else {
+					err = rt.cdp.Navigate(openCtx, cleanURL)
+				}
+				if err != nil && rt.tabs != nil {
+					rt.tabs.ClearPendingWakeURL(cleanURL)
+				}
+				if releaseTask != nil {
+					releaseTask()
+				}
+			}
+		}
+	} else {
+		rt, err = s.ensureWorkspaceAwake(openCtx, wsID, uiMode, "", cleanURL)
+	}
 	if err != nil {
 		var capErr *lifecycle.CapacityReachedError
 		if errors.As(err, &capErr) {
