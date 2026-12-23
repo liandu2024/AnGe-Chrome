@@ -182,6 +182,7 @@ type PoolManager struct {
 	hostPolicyDir      string
 	targetImageID      string
 	snippetFn          func(r *http.Request) string
+	proxyLookupFn      func(namespace string) string
 }
 
 // NewPoolManager initializes a dynamic multi-user browser container pool.
@@ -255,6 +256,62 @@ func (p *PoolManager) SetHTMLHeadSnippet(fn func(r *http.Request) string) {
 	for _, inst := range list {
 		inst.Proxy.SetHTMLHeadSnippet(fn)
 	}
+}
+
+// SetNamespaceProxyLookup wires an optional callback returning any active local SOCKS5 proxy URL for namespace
+// so container provisioning preserves live ProxySettings in ange-chrome.json.
+func (p *PoolManager) SetNamespaceProxyLookup(fn func(namespace string) string) {
+	p.mu.Lock()
+	p.proxyLookupFn = fn
+	p.mu.Unlock()
+}
+
+// NamespaceHasActiveWS reports whether any workspace belonging to namespace currently has an open desktop WebSocket stream.
+func (p *PoolManager) NamespaceHasActiveWS(namespace string) bool {
+	ns := strings.ToLower(strings.TrimSpace(namespace))
+	if ns == "" {
+		ns = store.StandaloneNamespace
+	}
+	p.mu.RLock()
+	list := make([]*WorkspaceInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		if strings.EqualFold(inst.Identity.Namespace, ns) {
+			list = append(list, inst)
+		}
+	}
+	p.mu.RUnlock()
+	for _, inst := range list {
+		if inst.Manager != nil && inst.Manager.Status().ActiveWS > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// NamespaceHasActiveWorkspaces reports whether any workspace belonging to namespace is currently READY, WAKING, or DRAINING.
+func (p *PoolManager) NamespaceHasActiveWorkspaces(namespace string) bool {
+	ns := strings.ToLower(strings.TrimSpace(namespace))
+	if ns == "" {
+		ns = store.StandaloneNamespace
+	}
+	p.mu.RLock()
+	list := make([]*WorkspaceInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		if strings.EqualFold(inst.Identity.Namespace, ns) {
+			list = append(list, inst)
+		}
+	}
+	p.mu.RUnlock()
+	for _, inst := range list {
+		if inst.Manager == nil {
+			continue
+		}
+		st := inst.Manager.State()
+		if st == StateReady || st == StateWaking || st == StateDraining {
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateRuntimeSettings hot-applies global baseline runtime settings across all managed workspace instances,
@@ -1049,9 +1106,16 @@ func (p *PoolManager) ensureNamespacePolicyFileBestEffort(namespace string) {
 	if baseDir == "" {
 		return
 	}
+	p.mu.RLock()
+	lookup := p.proxyLookupFn
+	p.mu.RUnlock()
+	localProxy := ""
+	if lookup != nil {
+		localProxy = lookup(namespace)
+	}
 	eff := p.store.ResolveEffectivePolicy(namespace)
 	dirName := store.PolicyDirName(namespace)
-	_ = store.WriteChromeManagedPolicyFileWithOptions(filepath.Join(baseDir, dirName), store.ChromeManagedPolicyFileName, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications)
+	_ = store.WriteChromeManagedPolicyFileWithProxy(filepath.Join(baseDir, dirName), store.ChromeManagedPolicyFileName, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy)
 }
 
 func (p *PoolManager) expectedScrollbarAndFontLabels(namespace string) (string, string) {

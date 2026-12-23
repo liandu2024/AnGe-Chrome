@@ -1357,3 +1357,34 @@ func (c *Client) CloseBrowser(ctx context.Context) error {
 	}
 	return err
 }
+
+// FlushNetworkCacheBestEffort clears the Chrome HTTP/socket network cache on the active page target (if available)
+// so newly applied proxy settings take effect immediately without reusing stale cached responses.
+func (c *Client) FlushNetworkCacheBestEffort(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	pages, err := c.listPages(ctx)
+	if err == nil {
+		for _, p := range pages {
+			if p.WebSocketDebuggerURL == "" {
+				continue
+			}
+			ws, dialErr := c.dialCDPWS(ctx, p.WebSocketDebuggerURL)
+			if dialErr != nil {
+				continue
+			}
+			if dl, ok := ctx.Deadline(); ok {
+				_ = ws.setDeadline(dl)
+			} else {
+				_ = ws.setDeadline(time.Now().Add(2 * time.Second))
+			}
+			rpcErr := ws.callRPC(1, "Network.clearBrowserCache", nil)
+			_ = ws.Close()
+			if rpcErr == nil {
+				return nil
+			}
+		}
+	}
+	return c.callBrowserRPC(ctx, "Network.clearBrowserCache", nil, nil)
+}

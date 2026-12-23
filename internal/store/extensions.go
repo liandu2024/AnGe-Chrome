@@ -272,6 +272,13 @@ func BuildChromeManagedPolicyWithExtensions(syncCfg ChromeSyncSettings, extCfg C
 // BuildChromeManagedPolicyWithOptions builds Chrome's official Linux managed policy JSON object,
 // combining Chrome Sync, ExtensionInstallForcelist, and DefaultNotificationsSetting / NotificationsBlockedForUrls.
 func BuildChromeManagedPolicyWithOptions(syncCfg ChromeSyncSettings, extCfg ChromeExtensionsSettings, allowNotifications bool) map[string]any {
+	return BuildChromeManagedPolicyWithProxy(syncCfg, extCfg, allowNotifications, "")
+}
+
+// BuildChromeManagedPolicyWithProxy builds Chrome's official Linux managed policy JSON object,
+// optionally attaching zero-restart ProxySettings, QuicAllowed=false, and WebRtcIPHandling="disable_non_proxied_udp"
+// when proxyServer is non-empty.
+func BuildChromeManagedPolicyWithProxy(syncCfg ChromeSyncSettings, extCfg ChromeExtensionsSettings, allowNotifications bool, proxyServer string) map[string]any {
 	policy := BuildChromeManagedPolicy(syncCfg)
 	forcelist := make([]string, 0, len(extCfg.Items))
 	seen := make(map[string]bool, len(extCfg.Items))
@@ -301,6 +308,14 @@ func BuildChromeManagedPolicyWithOptions(syncCfg ChromeSyncSettings, extCfg Chro
 		policy["DefaultNotificationsSetting"] = 2
 		policy["NotificationsBlockedForUrls"] = []string{"*"}
 	}
+	if cleanProxy := strings.TrimSpace(proxyServer); cleanProxy != "" {
+		policy["ProxySettings"] = map[string]any{
+			"ProxyMode":   "fixed_servers",
+			"ProxyServer": cleanProxy,
+		}
+		policy["QuicAllowed"] = false
+		policy["WebRtcIPHandling"] = "disable_non_proxied_udp"
+	}
 	return policy
 }
 
@@ -313,6 +328,12 @@ func WriteChromeManagedPolicyFileWithExtensions(targetDir, filename string, sync
 // WriteChromeManagedPolicyFileWithOptions atomically writes Chrome's official Linux managed policy JSON
 // (mode 0644, dir 0755) including Chrome Sync, ExtensionInstallForcelist, and web notification policies into targetDir/<filename>.
 func WriteChromeManagedPolicyFileWithOptions(targetDir, filename string, syncCfg ChromeSyncSettings, extCfg ChromeExtensionsSettings, allowNotifications bool) error {
+	return WriteChromeManagedPolicyFileWithProxy(targetDir, filename, syncCfg, extCfg, allowNotifications, "")
+}
+
+// WriteChromeManagedPolicyFileWithProxy atomically writes Chrome's official Linux managed policy JSON
+// (mode 0644, dir 0755) including optional zero-restart ProxySettings into targetDir/<filename>.
+func WriteChromeManagedPolicyFileWithProxy(targetDir, filename string, syncCfg ChromeSyncSettings, extCfg ChromeExtensionsSettings, allowNotifications bool, proxyServer string) error {
 	dir := strings.TrimSpace(targetDir)
 	if dir == "" {
 		return nil
@@ -325,7 +346,7 @@ func WriteChromeManagedPolicyFileWithOptions(targetDir, filename string, syncCfg
 	}
 	_ = os.Chmod(dir, 0o755)
 
-	policy := BuildChromeManagedPolicyWithOptions(syncCfg, extCfg, allowNotifications)
+	policy := BuildChromeManagedPolicyWithProxy(syncCfg, extCfg, allowNotifications, proxyServer)
 	payload, err := json.MarshalIndent(policy, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal chrome managed policy: %w", err)

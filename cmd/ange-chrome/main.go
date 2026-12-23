@@ -175,6 +175,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("server init failed: %v", err)
 	}
+	defer handler.Close()
 
 	httpSrv := server.NewHTTPServer(cfg, handler)
 

@@ -22,16 +22,27 @@ func syncChromeManagedPolicyWithExtensions(policyDir string, syncCfg store.Chrom
 }
 
 func syncChromeManagedPolicyWithOptions(policyDir string, syncCfg store.ChromeSyncSettings, extCfg store.ChromeExtensionsSettings, allowNotifications bool) error {
+	return syncChromeManagedPolicyWithProxy(policyDir, syncCfg, extCfg, allowNotifications, "")
+}
+
+func syncChromeManagedPolicyWithProxy(policyDir string, syncCfg store.ChromeSyncSettings, extCfg store.ChromeExtensionsSettings, allowNotifications bool, proxyServer string) error {
 	dir := strings.TrimSpace(policyDir)
 	if dir == "" {
 		return nil
 	}
-	if err := store.WriteChromeManagedPolicyFileWithOptions(dir, ChromeManagedPolicyFilename, syncCfg, extCfg, allowNotifications); err != nil {
+	if err := store.WriteChromeManagedPolicyFileWithProxy(dir, ChromeManagedPolicyFilename, syncCfg, extCfg, allowNotifications, proxyServer); err != nil {
 		return err
 	}
 	// Clean up pre-upgrade legacy filename if present in root policy dir so Chrome never merges stale policies.
 	_ = os.Remove(filepath.Join(dir, "ange-chrome-managed.json"))
 	return nil
+}
+
+func (s *Server) activeNamespaceLocalProxy(namespace string) string {
+	if s == nil || s.proxyBridge == nil {
+		return ""
+	}
+	return s.proxyBridge.ActiveLocalProxy(namespace)
 }
 
 func (s *Server) syncNamespaceChromePolicy(namespace string) error {
@@ -40,8 +51,16 @@ func (s *Server) syncNamespaceChromePolicy(namespace string) error {
 		return nil
 	}
 	eff := s.store.ResolveEffectivePolicy(namespace)
+	localProxy := s.activeNamespaceLocalProxy(namespace)
 	subDir := filepath.Join(baseDir, store.PolicyDirName(namespace))
-	return syncChromeManagedPolicyWithOptions(subDir, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications)
+	if err := syncChromeManagedPolicyWithProxy(subDir, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy); err != nil {
+		return err
+	}
+	// In legacy single-container mode (s.pool == nil), the single browser container reads <baseDir>/ange-chrome.json directly.
+	if s.pool == nil {
+		_ = syncChromeManagedPolicyWithProxy(baseDir, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy)
+	}
+	return nil
 }
 
 // syncStartupChromePolicies writes root ange-chrome.json (legacy single-container fallback),
@@ -64,13 +83,14 @@ func (s *Server) syncStartupChromePolicies(rt store.RuntimeSettings) bool {
 }
 
 // syncGlobalChromePolicies refreshes root ange-chrome.json, standalone/ange-chrome.json,
-// and every known namespace (preserving custom per-namespace overrides while applying global defaults).
+// and every known namespace (preserving custom per-namespace overrides and active proxy bindings while applying global defaults).
 func (s *Server) syncGlobalChromePolicies(rt store.RuntimeSettings) bool {
 	baseDir := strings.TrimSpace(s.cfg.ChromePolicyDir)
 	if baseDir == "" {
 		return false
 	}
-	if err := syncChromeManagedPolicyWithOptions(baseDir, rt.ChromeSync, rt.ChromeExtensions, rt.AllowNotifications); err != nil {
+	rootProxy := s.activeNamespaceLocalProxy(store.StandaloneNamespace)
+	if err := syncChromeManagedPolicyWithProxy(baseDir, rt.ChromeSync, rt.ChromeExtensions, rt.AllowNotifications, rootProxy); err != nil {
 		return false
 	}
 	ok := true

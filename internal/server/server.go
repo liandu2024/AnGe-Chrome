@@ -22,6 +22,7 @@ import (
 	"ange-chrome/internal/driver"
 	"ange-chrome/internal/lifecycle"
 	"ange-chrome/internal/proxy"
+	"ange-chrome/internal/proxybridge"
 	"ange-chrome/internal/store"
 	"ange-chrome/internal/updater"
 	"ange-chrome/internal/web"
@@ -77,8 +78,10 @@ type Dependencies struct {
 	Updater       *updater.Manager
 	Tickets       *auth.TicketStore
 	Sessions      *auth.SessionManager
-	AdminSessions *auth.AdminSessionManager
-	RateLimiter   *auth.RateLimiter
+	AdminSessions       *auth.AdminSessionManager
+	RateLimiter         *auth.RateLimiter
+	ProxyBridgeListenFn func(network, address string) (net.Listener, error)
+	ProxyBridgeDialFn   func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Server wires HTTP control routes, /admin management console, launch ticket exchange, SSE wake progress, diagnostic probes, and reverse proxy streaming.
@@ -115,6 +118,8 @@ type Server struct {
 	probeActive  int
 	probeLimit   int
 	policyActive atomic.Bool
+
+	proxyBridge *proxybridge.Manager
 
 	mux *http.ServeMux
 }
@@ -269,6 +274,7 @@ func New(deps Dependencies) (*Server, error) {
 	if s.pool != nil {
 		s.pool.SetHTMLHeadSnippet(s.buildSelkiesHeadSnippet)
 	}
+	s.initProxyBridge(deps)
 	s.applyRuntimeSettingsInternal(st.GetSettings(), true)
 	s.registerRoutes()
 	return s, nil
@@ -1010,6 +1016,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/wake", s.withAPIAuth(http.MethodPost, s.handleAPIWake, store.ScopeBrowserControl))
 	s.mux.HandleFunc("/api/v1/sleep", s.withAPIAuth(http.MethodPost, s.handleAPISleep, store.ScopeBrowserControl))
 	s.mux.HandleFunc("/api/v1/keepalive", s.withAPIAuth(http.MethodPost, s.handleAPIKeepAlive, store.ScopeBrowserControl))
+	s.mux.HandleFunc("/api/v1/workspaces/proxy", s.withAPIAuthMethods([]string{http.MethodPut, http.MethodDelete}, s.handleAPIWorkspacesProxy, store.ScopeBrowserControl))
 
 	s.mux.HandleFunc("/api/v1/probe", s.withAPIAuth(http.MethodPost, s.handleAPIProbe, store.ScopeBrowserProbe))
 
@@ -1550,6 +1557,7 @@ func (s *Server) handleAPISleep(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"state": st, "error": err.Error()})
 			return
 		}
+		s.cleanupNamespaceProxyIfIdle(vk.EffectiveNamespace())
 		s.store.RecordAudit("BROWSER_SLEEP", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 优雅关闭并休眠容器", false)
 		writeJSON(w, http.StatusOK, map[string]any{"state": st})
 		return
@@ -1571,6 +1579,7 @@ func (s *Server) handleAPISleep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"state": st, "error": err.Error()})
 		return
 	}
+	s.cleanupNamespaceProxyIfIdle(wsID.Namespace)
 	s.store.RecordAudit("BROWSER_SLEEP", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 优雅关闭并休眠容器 "+wsID.WorkspaceKey, false)
 	writeJSON(w, http.StatusOK, map[string]any{"state": st, "workspaceKey": wsID.WorkspaceKey})
 }
@@ -1615,6 +1624,9 @@ func (s *Server) handleAPIKeepAlive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
+	if s.proxyBridge != nil && body.Minutes > 0 {
+		s.proxyBridge.Touch(vk.EffectiveNamespace())
+	}
 	var unixPtr *int64
 	if until != nil {
 		ts := until.Unix()
@@ -2409,6 +2421,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.proxyBridge != nil {
+		s.proxyBridge.Touch(rt.id.Namespace)
+	}
 	taggedReq := r.WithContext(proxy.WithWorkspaceKey(r.Context(), rt.id.WorkspaceKey))
 	rt.px.ServeHTTP(w, taggedReq)
 }

@@ -242,6 +242,157 @@ func ValidateProbeProxyServer(rawProxy string, allowlist []string) (string, erro
 	return scheme + "://" + net.JoinHostPort(hostLower, strconv.Itoa(port)), nil
 }
 
+// ValidateWorkspaceUpstreamProxy validates an upstream workspace proxy URL (socks5 or http, with optional user:pass),
+// enforces cloud-metadata and allowlist policies, and returns the parsed canonical *url.URL (preserving credentials)
+// alongside a credential-redacted canonical "scheme://host:port" string safe for logs and API responses.
+func ValidateWorkspaceUpstreamProxy(rawProxy string, allowlist []string) (*url.URL, string, error) {
+	if rawProxy == "" {
+		return nil, "", fmt.Errorf("%w: proxyServer must not be empty", ErrInvalidProbeProxy)
+	}
+	if len(rawProxy) > 512 {
+		return nil, "", fmt.Errorf("%w: exceeds maximum length", ErrInvalidProbeProxy)
+	}
+	for i := 0; i < len(rawProxy); i++ {
+		b := rawProxy[i]
+		if b <= 0x1F || b == 0x7F {
+			return nil, "", fmt.Errorf("%w: contains forbidden control characters", ErrInvalidProbeProxy)
+		}
+	}
+	trimmed := strings.TrimSpace(rawProxy)
+	if trimmed == "" {
+		return nil, "", fmt.Errorf("%w: proxyServer must not be blank", ErrInvalidProbeProxy)
+	}
+	if strings.ContainsAny(trimmed, " \t;,") {
+		return nil, "", fmt.Errorf("%w: multiple proxy rules or whitespace are not permitted", ErrInvalidProbeProxy)
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "socks5", "http":
+	default:
+		return nil, "", fmt.Errorf("%w: unsupported workspace proxy scheme %q (allowed: socks5, http)", ErrInvalidProbeProxy, u.Scheme)
+	}
+	if u.User != nil {
+		username := u.User.Username()
+		password, _ := u.User.Password()
+		if username == "" {
+			return nil, "", fmt.Errorf("%w: proxyServer username must not be empty when credentials are provided", ErrInvalidProbeProxy)
+		}
+		if scheme == "socks5" && (len(username) > 255 || len(password) > 255) {
+			return nil, "", fmt.Errorf("%w: SOCKS5 RFC 1929 credentials must not exceed 255 bytes", ErrInvalidProbeProxy)
+		}
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, "", fmt.Errorf("%w: path, query, and fragment are not permitted in proxyServer", ErrInvalidProbeProxy)
+	}
+
+	rawHost := u.Hostname()
+	portStr := u.Port()
+	if rawHost == "" || portStr == "" {
+		return nil, "", fmt.Errorf("%w: proxyServer must specify explicit host:port", ErrInvalidProbeProxy)
+	}
+	if strings.Contains(rawHost, "%") {
+		return nil, "", fmt.Errorf("%w: IPv6 zone identifiers are not permitted", ErrInvalidProbeProxy)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, "", fmt.Errorf("%w: invalid port %q", ErrInvalidProbeProxy, portStr)
+	}
+
+	hostLower := strings.TrimSuffix(strings.ToLower(rawHost), ".")
+	if hostLower == "" {
+		return nil, "", fmt.Errorf("%w: empty proxy host", ErrInvalidProbeProxy)
+	}
+	if isCloudMetadataHostname(hostLower) {
+		return nil, "", fmt.Errorf("%w: cloud metadata host %q is permanently blocked", ErrInvalidProbeProxy, hostLower)
+	}
+
+	addr, isIP, err := parseCanonicalOrLegacyIP(hostLower)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
+	}
+	if isIP {
+		if err := checkIPAllowed(addr, true); err != nil {
+			return nil, "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
+		}
+		hostLower = addr.String()
+	}
+
+	if len(allowlist) == 0 {
+		return nil, "", fmt.Errorf("%w: dynamic proxyServer is disabled (configure ANGE_CHROME_ALLOWED_PROBE_PROXIES to enable)", ErrProbeProxyNotAllowed)
+	}
+
+	matched := false
+	for _, rawEntry := range allowlist {
+		entry := strings.TrimSpace(rawEntry)
+		if entry == "" {
+			continue
+		}
+		rule, err := parseProxyAllowRule(entry)
+		if err != nil {
+			continue
+		}
+		if rule.matches(hostLower, addr, isIP, port) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return nil, "", fmt.Errorf("%w: proxy target %s is not in ANGE_CHROME_ALLOWED_PROBE_PROXIES", ErrProbeProxyNotAllowed, net.JoinHostPort(hostLower, strconv.Itoa(port)))
+	}
+
+	canonicalHostPort := net.JoinHostPort(hostLower, strconv.Itoa(port))
+	redacted := scheme + "://" + canonicalHostPort
+	parsed := &url.URL{
+		Scheme: scheme,
+		Host:   canonicalHostPort,
+		User:   u.User,
+	}
+	return parsed, redacted, nil
+}
+
+// ValidateProxyConnectTarget validates a SOCKS5 CONNECT target (host, port) without triggering local DNS resolution.
+func ValidateProxyConnectTarget(rawHost string, port int, allowPrivate bool) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("invalid target port %d", port)
+	}
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" || len(trimmed) > 255 {
+		return errors.New("invalid target host")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b <= 0x20 || b == 0x7F {
+			return errors.New("target host contains whitespace or control characters")
+		}
+	}
+	if strings.Contains(trimmed, "%") {
+		return errors.New("IPv6 zone identifiers are not permitted")
+	}
+	hostLower := strings.TrimSuffix(strings.ToLower(trimmed), ".")
+	if hostLower == "" {
+		return errors.New("empty target host")
+	}
+	if isCloudMetadataHostname(hostLower) {
+		return fmt.Errorf("cloud metadata host %q is permanently blocked", hostLower)
+	}
+	addr, isIP, err := parseCanonicalOrLegacyIP(hostLower)
+	if err != nil {
+		return err
+	}
+	if isIP {
+		return checkIPAllowed(addr, allowPrivate)
+	}
+	if !allowPrivate && isPrivateHostname(hostLower) {
+		return fmt.Errorf("private or local hostname %q is blocked by policy", hostLower)
+	}
+	return nil
+}
+
 type proxyAllowRule struct {
 	wildcardAll bool
 	hasPrefix   bool
