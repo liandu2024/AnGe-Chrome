@@ -81,6 +81,123 @@ func injectHTMLUIAttrs(body []byte, uiLang string, uiRadius int) []byte {
 	return bytes.Replace(out, []byte("<html "), []byte(attr), 1)
 }
 
+// BuildEmbedHeadSnippet generates the <base href="<prefix>/"> tag and lightweight same-origin
+// subpath rewrite JS micro-shim (intercepting window.fetch, XMLHttpRequest, window.WebSocket,
+// window.EventSource, navigator.sendBeacon, and history.pushState/replaceState) for reverse-proxy embedding.
+func BuildEmbedHeadSnippet(embedPrefix string) string {
+	pref := strings.TrimSpace(embedPrefix)
+	if pref == "" || !strings.HasPrefix(pref, "/") || strings.HasSuffix(pref, "/") {
+		return ""
+	}
+	for i := 0; i < len(pref); i++ {
+		c := pref[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/' {
+			continue
+		}
+		return ""
+	}
+	quotedPref := strconv.Quote(pref)
+	return `<base href="` + pref + `/">` +
+		`<script data-ange-embed-shim="1">(function(){` +
+		`var P=` + quotedPref + `;` +
+		`window.__ANGE_EMBED_PREFIX__=P;` +
+		`function rw(u){` +
+		`if(typeof u!=='string'||!u)return u;` +
+		`if(u.charAt(0)==='/'&&u.charAt(1)!=='/'){` +
+		`if(u===P||u.indexOf(P+'/')===0)return u;` +
+		`return u==='/'?(P+'/'):(P+u);` +
+		`}` +
+		`if(/^(https?|wss?):/i.test(u)){` +
+		`try{var p=new URL(u,window.location.href);` +
+		`if(p.host===window.location.host&&p.pathname!==P&&p.pathname.indexOf(P+'/')!==0){` +
+		`p.pathname=(p.pathname==='/'?(P+'/'):(P+p.pathname));` +
+		`return p.toString();` +
+		`}}catch(e){}` +
+		`}` +
+		`return u;` +
+		`}` +
+		`window.__angeEmbedPath=rw;` +
+		`if(typeof window.fetch==='function'){` +
+		`var of=window.fetch.bind(window);` +
+		`window.fetch=function(input,init){` +
+		`try{` +
+		`if(typeof input==='string'){input=rw(input);}` +
+		`else if(typeof URL!=='undefined'&&input instanceof URL){input=new URL(rw(input.toString()));}` +
+		`else if(typeof Request!=='undefined'&&input instanceof Request){` +
+		`var nu=rw(input.url);if(nu!==input.url){input=new Request(nu,input);}` +
+		`}` +
+		`}catch(e){}` +
+		`return of(input,init);` +
+		`};` +
+		`}` +
+		`if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype&&typeof XMLHttpRequest.prototype.open==='function'){` +
+		`var xo=XMLHttpRequest.prototype.open;` +
+		`XMLHttpRequest.prototype.open=function(m,u){` +
+		`var args=Array.prototype.slice.call(arguments);` +
+		`if(typeof u==='string'){args[1]=rw(u);}` +
+		`else if(u&&typeof u.toString==='function'){args[1]=rw(u.toString());}` +
+		`return xo.apply(this,args);` +
+		`};` +
+		`}` +
+		`if(typeof window.WebSocket==='function'){` +
+		`var OWS=window.WebSocket;` +
+		`var WSW=function(url,protocols){` +
+		`var target=typeof url==='string'?rw(url):(url&&url.toString?rw(url.toString()):url);` +
+		`return arguments.length>1?new OWS(target,protocols):new OWS(target);` +
+		`};` +
+		`WSW.prototype=OWS.prototype;` +
+		`WSW.CONNECTING=OWS.CONNECTING;WSW.OPEN=OWS.OPEN;WSW.CLOSING=OWS.CLOSING;WSW.CLOSED=OWS.CLOSED;` +
+		`try{Object.setPrototypeOf(WSW,OWS);}catch(e){}` +
+		`window.WebSocket=WSW;` +
+		`}` +
+		`if(typeof window.EventSource==='function'){` +
+		`var OES=window.EventSource;` +
+		`var ESW=function(url,init){` +
+		`var target=typeof url==='string'?rw(url):(url&&url.toString?rw(url.toString()):url);` +
+		`return arguments.length>1?new OES(target,init):new OES(target);` +
+		`};` +
+		`ESW.prototype=OES.prototype;` +
+		`ESW.CONNECTING=OES.CONNECTING;ESW.OPEN=OES.OPEN;ESW.CLOSED=OES.CLOSED;` +
+		`try{Object.setPrototypeOf(ESW,OES);}catch(e){}` +
+		`window.EventSource=ESW;` +
+		`}` +
+		`if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){` +
+		`var ob=navigator.sendBeacon.bind(navigator);` +
+		`navigator.sendBeacon=function(url,data){return ob(typeof url==='string'?rw(url):url,data);};` +
+		`}` +
+		`if(typeof history!=='undefined'&&history){` +
+		`if(typeof history.pushState==='function'){` +
+		`var hp=history.pushState.bind(history);` +
+		`history.pushState=function(s,t,u){return arguments.length>2&&typeof u==='string'?hp(s,t,rw(u)):hp.apply(history,arguments);};` +
+		`}` +
+		`if(typeof history.replaceState==='function'){` +
+		`var hr=history.replaceState.bind(history);` +
+		`history.replaceState=function(s,t,u){return arguments.length>2&&typeof u==='string'?hr(s,t,rw(u)):hr.apply(history,arguments);};` +
+		`}` +
+		`}` +
+		`})();</script>`
+}
+
+func injectEmbedHeadAndAssets(body []byte, embedPrefix string) []byte {
+	snippet := BuildEmbedHeadSnippet(embedPrefix)
+	if snippet == "" {
+		return body
+	}
+	pref := strings.TrimSpace(embedPrefix)
+	out := bytes.ReplaceAll(body, []byte(`"/brand/logo.svg"`), []byte(`"`+pref+`/brand/logo.svg"`))
+	out = bytes.ReplaceAll(out, []byte(`href="/admin"`), []byte(`href="`+pref+`/admin"`))
+	idx := bytes.Index(bytes.ToLower(out), []byte("<head>"))
+	if idx >= 0 {
+		insertAt := idx + len("<head>")
+		buf := make([]byte, 0, len(out)+len(snippet))
+		buf = append(buf, out[:insertAt]...)
+		buf = append(buf, snippet...)
+		buf = append(buf, out[insertAt:]...)
+		return buf
+	}
+	return out
+}
+
 // ServeShell writes the embedded same-origin immersive browser shell (/@<targetUrl>).
 func ServeShell(w http.ResponseWriter) {
 	ServeShellWithUI(w, "", "", "auto", 16)
@@ -99,9 +216,15 @@ func ServeShellWithOptions(w http.ResponseWriter, theme, immersiveMethod string)
 
 // ServeShellWithUI writes the immersive browser shell with theme, immersiveMethod, uiLang, and uiRadius injected on <html>.
 func ServeShellWithUI(w http.ResponseWriter, theme, immersiveMethod, uiLang string, uiRadius int) {
+	ServeShellWithEmbed(w, theme, immersiveMethod, uiLang, uiRadius, "")
+}
+
+// ServeShellWithEmbed writes the immersive browser shell with optional reverse-proxy embedPrefix shim injection.
+func ServeShellWithEmbed(w http.ResponseWriter, theme, immersiveMethod, uiLang string, uiRadius int, embedPrefix string) {
 	body := injectHTMLTheme(shellPageBytes, theme)
 	body = injectHTMLImmersiveMethod(body, immersiveMethod)
 	body = injectHTMLUIAttrs(body, uiLang, uiRadius)
+	body = injectEmbedHeadAndAssets(body, embedPrefix)
 	writeHTML(w, http.StatusOK, body)
 }
 
@@ -117,8 +240,14 @@ func ServeWakingWithTheme(w http.ResponseWriter, theme string) {
 
 // ServeWakingWithUI writes the /waking progress page with theme, uiLang, and uiRadius injected on <html>.
 func ServeWakingWithUI(w http.ResponseWriter, theme, uiLang string, uiRadius int) {
+	ServeWakingWithEmbed(w, theme, uiLang, uiRadius, "")
+}
+
+// ServeWakingWithEmbed writes the /waking progress page with optional reverse-proxy embedPrefix shim injection.
+func ServeWakingWithEmbed(w http.ResponseWriter, theme, uiLang string, uiRadius int, embedPrefix string) {
 	body := injectHTMLTheme(wakingPageBytes, theme)
 	body = injectHTMLUIAttrs(body, uiLang, uiRadius)
+	body = injectEmbedHeadAndAssets(body, embedPrefix)
 	writeHTML(w, http.StatusOK, body)
 }
 
@@ -134,11 +263,17 @@ func ServeErrorWithTheme(w http.ResponseWriter, status int, theme string) {
 
 // ServeErrorWithUI writes the /error page with theme, uiLang, and uiRadius injected on <html>.
 func ServeErrorWithUI(w http.ResponseWriter, status int, theme, uiLang string, uiRadius int) {
+	ServeErrorWithEmbed(w, status, theme, uiLang, uiRadius, "")
+}
+
+// ServeErrorWithEmbed writes the /error page with optional reverse-proxy embedPrefix shim injection.
+func ServeErrorWithEmbed(w http.ResponseWriter, status int, theme, uiLang string, uiRadius int, embedPrefix string) {
 	if status < 400 {
 		status = http.StatusOK
 	}
 	body := injectHTMLTheme(errorPageBytes, theme)
 	body = injectHTMLUIAttrs(body, uiLang, uiRadius)
+	body = injectEmbedHeadAndAssets(body, embedPrefix)
 	writeHTML(w, status, body)
 }
 

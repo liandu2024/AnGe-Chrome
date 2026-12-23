@@ -306,6 +306,9 @@ func (s *Server) resolveRequestNamespace(r *http.Request) string {
 	if r == nil {
 		return store.StandaloneNamespace
 	}
+	if ec := embedContextFromRequest(r); ec != nil && ec.Namespace != "" {
+		return ec.Namespace
+	}
 	if wsKey := proxy.WorkspaceKeyFromContext(r.Context()); wsKey != "" {
 		if wsKey == store.StandaloneWorkspaceKey {
 			return store.StandaloneNamespace
@@ -604,6 +607,9 @@ func (s *Server) closeWorkspaceWebSockets(workspaceKey string) int {
 // verifyBrowserSession validates signature, expiry, and workspace-level RevokedBefore timestamp.
 // If the session belongs to a revoked workspace, it immediately clears the stale cookie and returns ErrInvalidSession.
 func (s *Server) verifyBrowserSession(w http.ResponseWriter, r *http.Request) (*auth.SessionClaims, error) {
+	if ec := embedContextFromRequest(r); ec != nil && ec.Claims != nil {
+		return ec.Claims, nil
+	}
 	claims, err := s.sess.VerifyRequest(r)
 	if err != nil {
 		return nil, err
@@ -652,6 +658,10 @@ func (s *Server) buildSelkiesHeadSnippet(r *http.Request) string {
 	ns := s.resolveRequestNamespace(r)
 	pol := s.effectivePolicy(ns)
 	theme := resolveEffectiveShellTheme(r, "")
+	streamCfg := rt.Stream
+	if embedIsTroubleshootProfile(r) {
+		streamCfg = applyTroubleshootStreamSettings(streamCfg)
+	}
 	payload := struct {
 		Stream      store.StreamSettings `json:"stream"`
 		Theme       string               `json:"theme"`
@@ -659,7 +669,7 @@ func (s *Server) buildSelkiesHeadSnippet(r *http.Request) string {
 		Namespace   string               `json:"namespace"`
 		PolicyRev   int64                `json:"policyRev"`
 	}{
-		Stream:      rt.Stream,
+		Stream:      streamCfg,
 		Theme:       theme,
 		HideSidebar: pol.HideSelkiesSidebar,
 		Namespace:   ns,
@@ -669,7 +679,8 @@ func (s *Server) buildSelkiesHeadSnippet(r *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	return buildSelkiesStreamLayoutStyle(theme) +
+	return web.BuildEmbedHeadSnippet(embedPrefixFromRequest(r)) +
+		buildSelkiesStreamLayoutStyle(theme) +
 		`<script data-ange-inject="1">(function(){` +
 		buildAudioUnlockAndControlJS() +
 		`var data=` + string(raw) + `;` +
@@ -977,15 +988,15 @@ func NewHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
 	}
 }
 
-// ServeHTTP sets global anti-clickjacking & security headers before dispatching.
+// ServeHTTP sets global anti-clickjacking & security headers (or controlled embed headers) before dispatching.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h := w.Header()
-	h.Set("X-Frame-Options", "DENY")
-	h.Set("Content-Security-Policy", "frame-ancestors 'none'")
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Referrer-Policy", "no-referrer")
+	nextReq, ok := s.prepareEmbedAndFrameHeaders(w, r)
+	if !ok {
+		return
+	}
+	r = nextReq
 
-	// Handle /@<targetUrl> directly before http.ServeMux so ServeMux never 301-collapses "https://" into "https:/".
+	// Handle /@<targetUrl> directly before http.ServeMux so ServeMux never 301-collapses scheme slashes.
 	if strings.HasPrefix(r.URL.Path, "/@") {
 		s.handleShellPage(w, r)
 		return
@@ -1229,6 +1240,7 @@ func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
 		"state":             snap.State,
 		"idleTimeoutSec":    snap.IdleTimeoutSec,
 		"scopes":            []string{},
+		"capabilities":      append([]string(nil), GatewayCapabilities...),
 	}
 	if vk != nil {
 		resp["keyId"] = vk.ID
@@ -1261,6 +1273,7 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		"poolEnabled":     s.pool != nil,
 		"targetContainer": targetName,
 		"state":           snap.State,
+		"capabilities":    append([]string(nil), GatewayCapabilities...),
 	})
 }
 
@@ -2024,6 +2037,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		wsID = store.StandaloneWorkspace()
 	}
 	pol := s.effectivePolicy(wsID.Namespace)
+	crossSiteEmbed := s.applyNamespaceFrameAncestorsHeader(w, wsID.Namespace)
 
 	targetURL := tk.TargetURL
 	var extraQueryURL bool
@@ -2031,7 +2045,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		if qURL := strings.TrimSpace(r.URL.Query().Get("url")); qURL != "" {
 			clean, err := cdp.ValidateTargetURL(qURL, pol.AllowPrivateURLs)
 			if err != nil {
-				http.Redirect(w, r, "/error?code=invalid_url", http.StatusFound)
+				s.redirectBrowser(w, r, "/error?code=invalid_url", http.StatusFound)
 				return
 			}
 			targetURL = clean
@@ -2043,21 +2057,22 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	// Overwrite session cookie seamlessly so account switching on the same browser immediately enters the new user's workspace.
 	if _, err := s.sess.IssueWorkspaceCookie(w, r, auth.SessionOptions{
-		OperatorID:   tk.OperatorID,
-		WorkspaceKey: wsID.WorkspaceKey,
-		Namespace:    wsID.Namespace,
-		UserID:       wsID.UserID,
-		UIMode:       uiMode,
+		OperatorID:     tk.OperatorID,
+		WorkspaceKey:   wsID.WorkspaceKey,
+		Namespace:      wsID.Namespace,
+		UserID:         wsID.UserID,
+		UIMode:         uiMode,
+		CrossSiteEmbed: crossSiteEmbed,
 	}); err != nil {
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
 	}
 	cleanLaunchLang := sanitizeShellLang(tk.Lang)
 	if cleanLaunchLang != "" {
-		s.setShellLangCookie(w, r, cleanLaunchLang)
+		s.setShellLangCookieWithEmbed(w, r, cleanLaunchLang, crossSiteEmbed)
 	}
 	if cleanTheme := auth.NormalizeTheme(tk.Theme); cleanTheme != "" {
-		s.setShellThemeCookie(w, r, cleanTheme)
+		s.setShellThemeCookieWithEmbed(w, r, cleanTheme, crossSiteEmbed)
 	}
 
 	rt, err := s.resolveWorkspaceRuntime(wsID, uiMode)
@@ -2136,10 +2151,10 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWakingPage(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.verifyBrowserSession(w, r); err != nil {
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
 	}
-	web.ServeWakingWithUI(w, resolveEffectiveShellTheme(r, ""), s.store.UILang(), s.store.UIRadius())
+	web.ServeWakingWithEmbed(w, resolveEffectiveShellTheme(r, ""), s.store.UILang(), s.store.UIRadius(), embedPrefixFromRequest(r))
 }
 
 func (s *Server) handleWakingRetry(w http.ResponseWriter, r *http.Request) {
@@ -2238,7 +2253,7 @@ func writeSSEEvent(w io.Writer, ev lifecycle.WakeEvent) {
 }
 
 func (s *Server) handleErrorPage(w http.ResponseWriter, r *http.Request) {
-	web.ServeErrorWithUI(w, http.StatusOK, resolveEffectiveShellTheme(r, ""), s.store.UILang(), s.store.UIRadius())
+	web.ServeErrorWithEmbed(w, http.StatusOK, resolveEffectiveShellTheme(r, ""), s.store.UILang(), s.store.UIRadius(), embedPrefixFromRequest(r))
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -2384,10 +2399,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.store.StandaloneLoginEnabled() {
-			http.Redirect(w, r, "/login", http.StatusFound)
+			s.redirectBrowser(w, r, "/login", http.StatusFound)
 			return
 		}
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
 	}
 
@@ -2399,8 +2414,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	rt, err := s.runtimeForSession(claims)
 	if err != nil {
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
+	}
+
+	var embedInitURL string
+	if embedContextFromRequest(r) != nil && r.Method == http.MethodGet && r.URL.Path == "/" {
+		if rawU := firstNonEmptyString(r.URL.Query().Get("targetUrl"), r.URL.Query().Get("url")); rawU != "" {
+			if cleanU, uErr := cdp.ValidateTargetURL(rawU, s.effectivePolicy(rt.id.Namespace).AllowPrivateURLs); uErr == nil {
+				embedInitURL = cleanU
+			}
+		}
 	}
 
 	if rt.mgr.State() != lifecycle.StateReady {
@@ -2410,19 +2434,24 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodGet && (r.URL.Path == "/" || strings.Contains(r.Header.Get("Accept"), "text/html")) {
-			_, reqID, _, wakeErr := s.triggerWorkspaceWake(r.Context(), rt.id, rt.uiMode, "", "")
+			_, reqID, _, wakeErr := s.triggerWorkspaceWake(r.Context(), rt.id, rt.uiMode, "", embedInitURL)
 			if wakeErr != nil {
 				var capErr *lifecycle.CapacityReachedError
 				if errors.As(wakeErr, &capErr) {
-					http.Redirect(w, r, "/error?code=capacity_reached", http.StatusFound)
+					s.redirectBrowser(w, r, "/error?code=capacity_reached", http.StatusFound)
 					return
 				}
 			}
-			http.Redirect(w, r, "/waking?req="+url.QueryEscape(reqID), http.StatusFound)
+			s.redirectBrowser(w, r, "/waking?req="+url.QueryEscape(reqID), http.StatusFound)
 			return
 		}
 		http.Error(w, "browser container is not ready", http.StatusServiceUnavailable)
 		return
+	}
+	if embedInitURL != "" && rt.cdp != nil {
+		navCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		_ = rt.cdp.Navigate(navCtx, embedInitURL)
+		cancel()
 	}
 
 	if s.proxyBridge != nil {

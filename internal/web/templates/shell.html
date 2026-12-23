@@ -481,7 +481,8 @@
     const DEFAULT_CHROME_TOP_BAR_PX = 87;
     const IMMERSIVE_METHOD = (document.documentElement.getAttribute('data-immersive-method') || '').trim().toLowerCase();
     const IS_CROP_METHOD = !IMMERSIVE_METHOD || IMMERSIVE_METHOD === 'crop';
-    const STREAM_SRC = '/_s/';
+    const EMBED_PREFIX = String(window.__ANGE_EMBED_PREFIX__ || '').trim();
+    const STREAM_SRC = EMBED_PREFIX ? (EMBED_PREFIX + '/_s/') : '/_s/';
     const DEFAULT_FAVICON = document.getElementById('dynamic-favicon').getAttribute('href');
 
     const frame = document.getElementById('stream-frame');
@@ -716,7 +717,10 @@
     }
 
     function parseTargetFromLocation() {
-      const pathname = window.location.pathname || '';
+      let pathname = window.location.pathname || '';
+      if (EMBED_PREFIX && pathname.startsWith(EMBED_PREFIX + '/')) {
+        pathname = pathname.slice(EMBED_PREFIX.length);
+      }
       if (!pathname.startsWith('/@')) return '';
       let rest = pathname.slice(2);
       try { rest = decodeURIComponent(rest); } catch {}

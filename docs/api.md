@@ -54,9 +54,15 @@ Content-Type: application/json
 
 | 方法 | 路径 | 用途摘要 | 是否触发容器唤醒 / 刷新活跃计时 |
 | :---: | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | 网关存活探针、驱动类型与当前容器状态 | 否（纯只读，不影响闲置休眠） |
+| `GET` | `/api/v1/whoami` | 当前 API Key 身份、生效命名空间策略摘要与 `capabilities` 能力协商列表 | 否（纯只读） |
+| `GET` | `/api/v1/health` | 网关存活探针、驱动类型、容器状态与 `capabilities` 能力协商列表 | 否（纯只读，不影响闲置休眠） |
 | `GET` | `/api/v1/status` | 详细生命周期快照（活跃桌面连接数、距离休眠倒计时、保活锁） | 否（纯只读，不影响闲置休眠） |
 | `GET` | `/api/v1/tabs` | 查看主浏览器当前打开的页面标签列表（脱敏，不含内部调试地址） | 否（非 `READY` 时直接返回空数组） |
+| `PUT` / `DELETE` | `/api/v1/workspaces/proxy` | **内存态热切工作区代理桥**（`verifyOnly` 双向连通自检、Managed Policy 零重启联动、解绑恢复直连） | 否（不触发唤醒；`READY` 时顺带冲刷网络缓存） |
+| `GET` | `/api/v1/workspaces/telemetry` | **Browser 级全 Target 脱敏网络遥测**（`200` 域名环形快照或 `stream=1` `300ms` 节流 SSE 流） | 否（非 `READY` 时返回空快照；SSE 期间自动续期代理租约） |
+| `POST` | `/api/v1/workspaces/telemetry/clear` | 清空工作区内存遥测域名表（保留全部 Cookie 与登录态，可选 `reload: true`） | 否 |
+| `POST` | `/api/v1/workspaces/reload` | 当前活跃标签页可选清空网络缓存 + 硬刷新或历史后退/前进（`reload` / `back` / `forward`） | 否（要求 `READY`） |
+| `POST` | `/api/v1/workspaces/reset` | **结束排错清痕并休眠**：清空 Cookie/缓存/站点存储、关闭多余页签、解绑代理桥并停止容器 | 立即清痕并进入 `SLEEPING` |
 | `POST` | `/api/v1/open` | 在主浏览器打开目标网址（可按需自动唤醒） | 是 |
 | `POST` | `/api/v1/probe` | **真浏览器排错诊断探针**（默认无痕隔离上下文，可选截图/指定代理/保留标签接管） | 是 |
 | `POST` | `/api/v1/tickets` | 签发 30 秒一次性免密桌面访问票据（`/launch?ticket=...`） | 默认唤醒（`wakeNow` 可控） |
@@ -66,19 +72,27 @@ Content-Type: application/json
 
 ---
 
-### 2.1 `GET /api/v1/health` — 健康检查
+### 2.1 `GET /api/v1/health` & `GET /api/v1/whoami` — 健康检查与能力协商
 
-- **响应 `200 OK`**：
+- **`GET /api/v1/health`（Scope: `browser:read`）响应 `200 OK`**：
   ```json
   {
     "ok": true,
-    "version": "0.2.0",
+    "version": "0.3.2",
     "driver": "selkies",
+    "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",
-    "state": "SLEEPING"
+    "state": "SLEEPING",
+    "capabilities": [
+      "workspace_proxy_v1",
+      "cdp_telemetry_v1",
+      "embed_proxy_v1",
+      "workspace_reset_v1"
+    ]
   }
   ```
   - `state` 取值：`SLEEPING` | `WAKING` | `READY` | `DRAINING` | `ERROR`。
+  - `GET /api/v1/whoami`（任意有效 API Key 即可调用）同样返回上述 `capabilities` 数组，并附带 `keyId`、`namespace`、`effectiveNamespace`、`scopes`、`defaultUiMode` 等元数据，供上游面板做无副作用双向能力协商。
 
 ---
 
@@ -240,6 +254,51 @@ Content-Type: application/json
 - `POST /api/v1/keepalive` 接受 `{"minutes":60}`，返回 `{"keepAliveUntil":1766051700}`。传入 `{"minutes":0}` 清除保活，响应字段为 `null`。
 
 容量达到上限时，容器池仅回收没有活跃桌面连接、没有在途探针、也没有有效保活锁的空闲工作区。没有可回收工作区时，新唤醒请求会收到容量不足错误。
+
+---
+
+### 2.8 `PUT / DELETE /api/v1/workspaces/proxy` — 内存态热切代理桥与零重启策略同步
+
+- **权限 Scope**：`browser:control`
+- **`PUT /api/v1/workspaces/proxy` 请求体**：
+  ```json
+  {
+    "userId": "openbox-diag",
+    "proxyServer": "<socks5-or-http-upstream-with-optional-user:pass>",
+    "ttlSec": 180,
+    "allowPrivate": false,
+    "verifyOnly": false
+  }
+  ```
+  - `proxyServer`：支持 `socks5` 与 `http` 上游（可内嵌 `user:pass@host:port`），必须命中当前命名空间 `AllowedProbeProxies` 白名单（未命中返回 `403 proxy_not_allowed`，不可达返回 `502 upstream_proxy_unreachable`）。
+  - `verifyOnly: true`：仅验证网关到上游代理的 TCP / 握手可达性，不修改工作区代理绑定与 Managed Policy，返回脱敏地址 `{ "ok": true, "verified": true, "upstream": "..." }`。
+  - `verifyOnly: false`：在网关侧绑定/原子热更新本地免密 SOCKS5 代理桥（主动切断存量在途连接，迫使 Chrome 立即放弃旧 HTTP/2 连接池），同时将 `ProxySettings`、`QuicAllowed: false`、`WebRtcIPHandling: "disable_non_proxied_udp"` 写入命名空间 `ange-chrome.json`，Chrome `inotify` 1 秒内零重启热生效。所有日志与响应均自动抹除账密。
+- **`DELETE /api/v1/workspaces/proxy`**：立即解绑当前命名空间代理桥、切断在途连接并从 `ange-chrome.json` 移除代理策略恢复直连。租约到期（且无活跃桌面 WebSocket）或工作区 `sleep`/`reset` 后空闲时亦会自动解绑回收。
+
+---
+
+### 2.9 `GET /api/v1/workspaces/telemetry`、`/telemetry/clear`、`/reload`、`/reset`
+
+- **`GET /api/v1/workspaces/telemetry?userId=...&stream=1&sinceSeq=0`（Scope: `browser:read`）**：
+  - 通过 Browser 级 `Target.setAutoAttach(flatten: true)` 对 `page`、`iframe`（跨源 OOPIF）、`worker`、`service_worker`、`shared_worker` 开启零载荷缓冲 `Network.enable`；
+  - 彻底丢弃 URL 内嵌账密、Query 参数、Fragment、Headers、Cookies 与 Body，仅按规范化小写域名聚合到最多 `200` 个域名的有界环形表（满额时优先淘汰最早且 `failCount == 0` 的域名，每个域名最多保留 3 条脱敏 `samplePaths`）；
+  - 非 `READY` 且非 SSE 请求时绝不触发唤醒，直接返回 `{ "state": "SLEEPING", "seq": 0, "activeUrl": "", "activeTitle": "", "domains": [] }`；
+  - 当传入 `stream=1`（或 `Accept: text/event-stream`）时，按 `300ms` 节流推送 `event: telemetry` JSON 帧，每 `15s` 发送 `: keepalive`，并在连接期间自动调用 `proxyBridge.Touch(ns)` 续期代理租约。
+- **`POST /api/v1/workspaces/telemetry/clear`（Scope: `browser:control`）**：仅清空内存遥测域名表（保留浏览器全部 Cookie 与登录态），可选 `"reload": true` 顺带刷新当前页面，返回 `{ "ok": true, "seq": <newSeq> }`。
+- **`POST /api/v1/workspaces/reload`（Scope: `browser:control`）**：支持 `{ "userId": "...", "ignoreCache": true, "clearBrowserCache": true, "action": "reload" | "back" | "forward" }` 驱动网络缓存清理、硬刷新或历史后退/前进。
+- **`POST /api/v1/workspaces/reset`（Scope: `browser:control`）**：当工作区处于 `READY` 时经 CDP 执行 `Network.clearBrowserCookies`、`Network.clearBrowserCache`、`Storage.clearDataForOrigin` 并关闭多余页签，清空遥测缓冲、解绑空闲命名空间代理桥后调用 `SleepNow` 停止容器，返回 `{ "ok": true, "state": "SLEEPING" }`。
+
+---
+
+### 2.10 双模受控嵌入（跨源 `AppPolicy.frameAncestors` + 同源 `X-AnGe-Embed-*` HMAC 反代协议）
+
+1. **跨源受控 `<iframe>` 模式（`AppPolicy.frameAncestors`）**：
+   - 在命名空间独立策略中配置 `frameAncestors`（合法 Origin 列表，禁止 `*` 通配符）后，该命名空间下的浏览器响应移除 `X-Frame-Options: DENY`，改为输出 `Content-Security-Policy: frame-ancestors 'self' <origins...>`；
+   - 在 HTTPS 请求（或受信任反代 `X-Forwarded-Proto: https`）下签发 `ange_chrome_sid` 时自动附加 `SameSite=None; Secure; Partitioned`（CHIPS 分区 Cookie），未配置 `frameAncestors` 的常规命名空间保持 `X-Frame-Options: DENY` 与 `SameSite=Lax` 不变。
+2. **同源零拷贝反代模式（`X-AnGe-Embed-*`）**：
+   - 上游同源面板剥离路径前缀（如 `/_chrome`）反代到网关时附加 `X-AnGe-Embed-Prefix: /_chrome`、`X-AnGe-Embed-Ts`（Unix 秒，`±300s` 防重放）、`X-AnGe-Embed-User`、可选 `X-AnGe-Embed-Key-Id` 以及 `X-AnGe-Embed-Sig`（以具备 `browser:launch` 权限的 `agc_*` 密钥全文作为 HMAC-SHA256 key 对 `prefix + "\n" + ts + "\n" + userId` 计算的 hex 或 base64url 签名）；
+   - 验签通过后免 `/launch?ticket=` 二次跳转直通工作区会话，输出 `Content-Security-Policy: frame-ancestors 'self'`，内部 `302` 跳转自动冠以 `embedPrefix`，并在 HTML `<head>` 注入 `<base href="/_chrome/">` 与同源子路径重写微垫片（覆盖 `fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、`history`）；
+   - 携带 `X-AnGe-Embed-Profile: troubleshoot`（或同源 `embedPrefix` 激活时）自动下发排错轻量高清晰流档位（`15 fps`、`2 Mbps`、`videoCrf: 26`、`usePaintOver: true`、`paintOverCrf: 14`）。
 
 ---
 

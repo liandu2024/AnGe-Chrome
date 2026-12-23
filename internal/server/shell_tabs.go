@@ -3676,16 +3676,16 @@ func (s *Server) handleShellPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		if s.store.StandaloneLoginEnabled() {
-			http.Redirect(w, r, "/login", http.StatusFound)
+			s.redirectBrowser(w, r, "/login", http.StatusFound)
 			return
 		}
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
 	}
 
 	rt, err := s.runtimeForSession(claims)
 	if err != nil {
-		http.Redirect(w, r, "/error?code=session_required", http.StatusFound)
+		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
 	}
 
@@ -3695,7 +3695,7 @@ func (s *Server) handleShellPage(w http.ResponseWriter, r *http.Request) {
 		if wakeErr != nil {
 			var capErr *lifecycle.CapacityReachedError
 			if errors.As(wakeErr, &capErr) {
-				http.Redirect(w, r, "/error?code=capacity_reached", http.StatusFound)
+				s.redirectBrowser(w, r, "/error?code=capacity_reached", http.StatusFound)
 				return
 			}
 		}
@@ -3703,18 +3703,21 @@ func (s *Server) handleShellPage(w http.ResponseWriter, r *http.Request) {
 		if targetURL != "" {
 			next = "/@" + targetURL
 		}
-		http.Redirect(w, r, "/waking?req="+url.QueryEscape(reqID)+"&next="+url.QueryEscape(next), http.StatusFound)
+		s.redirectBrowser(w, r, "/waking?req="+url.QueryEscape(reqID)+"&next="+url.QueryEscape(next), http.StatusFound)
 		return
 	}
 
 	effPol := s.effectivePolicy(rt.id.Namespace)
-	web.ServeShellWithUI(w, resolveEffectiveShellTheme(r, ""), store.NormalizeImmersiveMethod(effPol.ImmersiveMethod), s.store.UILang(), s.store.UIRadius())
+	web.ServeShellWithEmbed(w, resolveEffectiveShellTheme(r, ""), store.NormalizeImmersiveMethod(effPol.ImmersiveMethod), s.store.UILang(), s.store.UIRadius(), embedPrefixFromRequest(r))
 }
 
 func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
-	// Allow same-origin framing ONLY for the internal /_s/ stream iframe embedded by /@... shell.
+	// Allow same-origin framing for internal /_s/ stream iframe (and configured namespace FrameAncestors for nested cross-origin embed).
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+	if embedContextFromRequest(r) != nil {
+		w.Header().Del("X-Frame-Options")
+	}
 
 	claims, err := s.verifyBrowserSession(w, r)
 	if err != nil {
@@ -3728,10 +3731,16 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session required", http.StatusUnauthorized)
 		return
 	}
+	if embedContextFromRequest(r) == nil {
+		s.applyNamespaceFrameAncestorsHeader(w, rt.id.Namespace)
+	}
 	if rt.mgr.State() != lifecycle.StateReady {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "browser container is not ready", http.StatusServiceUnavailable)
 		return
+	}
+	if s.proxyBridge != nil {
+		s.proxyBridge.Touch(rt.id.Namespace)
 	}
 
 	stripped := strings.TrimPrefix(r.URL.Path, "/_s")
@@ -3752,10 +3761,17 @@ func verifyShellMutationRequest(r *http.Request) bool {
 	if strings.TrimSpace(r.Header.Get(ShellCSRFHeader)) != "1" {
 		return false
 	}
+	if embedContextFromRequest(r) != nil {
+		return true
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+		if err != nil {
+			return false
+		}
+		fwdHost := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
+		if !strings.EqualFold(u.Host, r.Host) && (fwdHost == "" || !strings.EqualFold(u.Host, fwdHost)) {
 			return false
 		}
 	}
@@ -3778,38 +3794,56 @@ func sanitizeShellLang(raw string) string {
 }
 
 func (s *Server) setShellLangCookie(w http.ResponseWriter, r *http.Request, lang string) {
-	secure := !s.cfg.InsecureCookie
-	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") && s.cfg.InsecureCookie {
-		secure = false
+	s.setShellLangCookieWithEmbed(w, r, lang, false)
+}
+
+func (s *Server) setShellLangCookieWithEmbed(w http.ResponseWriter, r *http.Request, lang string, crossSiteEmbed bool) {
+	secure := auth.IsHTTPSRequest(r, s.cfg.TrustProxy) && !s.cfg.InsecureCookie
+	sameSite := http.SameSiteLaxMode
+	partitioned := false
+	if crossSiteEmbed && auth.IsHTTPSRequest(r, s.cfg.TrustProxy) {
+		secure = true
+		sameSite = http.SameSiteNoneMode
+		partitioned = true
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     ShellLangCookieName,
-		Value:    lang,
-		Path:     "/",
-		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
+		Name:        ShellLangCookieName,
+		Value:       lang,
+		Path:        "/",
+		MaxAge:      int(s.cfg.SessionTTL.Seconds()),
+		HttpOnly:    true,
+		Secure:      secure,
+		SameSite:    sameSite,
+		Partitioned: partitioned,
 	})
 }
 
 func (s *Server) setShellThemeCookie(w http.ResponseWriter, r *http.Request, theme string) {
+	s.setShellThemeCookieWithEmbed(w, r, theme, false)
+}
+
+func (s *Server) setShellThemeCookieWithEmbed(w http.ResponseWriter, r *http.Request, theme string, crossSiteEmbed bool) {
 	clean := auth.NormalizeTheme(theme)
 	if clean == "" {
 		return
 	}
-	secure := !s.cfg.InsecureCookie
-	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") && s.cfg.InsecureCookie {
-		secure = false
+	secure := auth.IsHTTPSRequest(r, s.cfg.TrustProxy) && !s.cfg.InsecureCookie
+	sameSite := http.SameSiteLaxMode
+	partitioned := false
+	if crossSiteEmbed && auth.IsHTTPSRequest(r, s.cfg.TrustProxy) {
+		secure = true
+		sameSite = http.SameSiteNoneMode
+		partitioned = true
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     ShellThemeCookieName,
-		Value:    clean,
-		Path:     "/",
-		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
-		HttpOnly: false,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
+		Name:        ShellThemeCookieName,
+		Value:       clean,
+		Path:        "/",
+		MaxAge:      int(s.cfg.SessionTTL.Seconds()),
+		HttpOnly:    false,
+		Secure:      secure,
+		SameSite:    sameSite,
+		Partitioned: partitioned,
 	})
 }
 

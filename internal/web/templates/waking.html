@@ -413,7 +413,7 @@
           if (st === "ready") {
             clearInterval(clockId);
             es.close();
-            window.location.replace(nextRedirectPath);
+            window.location.replace(window.__angeEmbedPath ? window.__angeEmbedPath(nextRedirectPath) : nextRedirectPath);
           }
         }
 
@@ -424,7 +424,8 @@
         es.onerror = function () {
           fetch("/waking/events?probe=1", { credentials: "same-origin" }).then(function (r) {
             if (r.status === 401) {
-              window.location.replace("/error?code=session_required");
+              var errPath = "/error?code=session_required";
+              window.location.replace(window.__angeEmbedPath ? window.__angeEmbedPath(errPath) : errPath);
             }
           }).catch(function () {});
         };
@@ -439,7 +440,8 @@
         fetch("/waking/retry", { method: "POST", credentials: "same-origin" })
           .then(function (r) {
             if (r.status === 401) {
-              window.location.replace("/error?code=session_required");
+              var errPath = "/error?code=session_required";
+              window.location.replace(window.__angeEmbedPath ? window.__angeEmbedPath(errPath) : errPath);
               return null;
             }
             return r.json();

@@ -318,11 +318,12 @@ type SessionClaims struct {
 
 // SessionOptions carries workspace binding attributes when issuing a session cookie.
 type SessionOptions struct {
-	OperatorID   string
-	WorkspaceKey string
-	Namespace    string
-	UserID       string
-	UIMode       string
+	OperatorID     string
+	WorkspaceKey   string
+	Namespace      string
+	UserID         string
+	UIMode         string
+	CrossSiteEmbed bool
 }
 
 // SessionManager signs and verifies HMAC-SHA256 session cookies for remote desktop streaming.
@@ -394,14 +395,24 @@ func (m *SessionManager) IssueWorkspaceCookie(w http.ResponseWriter, r *http.Req
 	sigB64 := base64.RawURLEncoding.EncodeToString(m.sign(payloadB64))
 	cookieVal := payloadB64 + "." + sigB64
 
+	sameSite := http.SameSiteLaxMode
+	secure := m.shouldSetSecure(r)
+	partitioned := false
+	if opts.CrossSiteEmbed && IsHTTPSRequest(r, m.trustProxy) {
+		sameSite = http.SameSiteNoneMode
+		secure = true
+		partitioned = true
+	}
+
 	http.SetCookie(w, &http.Cookie{
-		Name:     CookieName,
-		Value:    cookieVal,
-		Path:     "/",
-		MaxAge:   int(m.ttl.Seconds()),
-		HttpOnly: true,
-		Secure:   m.shouldSetSecure(r),
-		SameSite: http.SameSiteLaxMode,
+		Name:        CookieName,
+		Value:       cookieVal,
+		Path:        "/",
+		MaxAge:      int(m.ttl.Seconds()),
+		HttpOnly:    true,
+		Secure:      secure,
+		SameSite:    sameSite,
+		Partitioned: partitioned,
 	})
 	return cookieVal, nil
 }

@@ -35,6 +35,7 @@ type AppPolicy struct {
 	AllowPrivateURLs          *bool               `json:"allowPrivateUrls,omitempty"`
 	AllowNotifications        *bool               `json:"allowNotifications,omitempty"`
 	AllowedProbeProxies       *[]string           `json:"allowedProbeProxies,omitempty"`
+	FrameAncestors            *[]string           `json:"frameAncestors,omitempty"`
 	IdleTimeoutMin            *int                `json:"idleTimeoutMin,omitempty"`
 	KeepAliveMaxMin           *int                `json:"keepAliveMaxMin,omitempty"`
 }
@@ -53,6 +54,7 @@ func (p AppPolicy) IsEmpty() bool {
 		p.AllowPrivateURLs == nil &&
 		p.AllowNotifications == nil &&
 		p.AllowedProbeProxies == nil &&
+		p.FrameAncestors == nil &&
 		p.IdleTimeoutMin == nil &&
 		p.KeepAliveMaxMin == nil
 }
@@ -110,6 +112,11 @@ func (p AppPolicy) Clone() AppPolicy {
 		copy(cp, *p.AllowedProbeProxies)
 		out.AllowedProbeProxies = &cp
 	}
+	if p.FrameAncestors != nil {
+		cp := make([]string, len(*p.FrameAncestors))
+		copy(cp, *p.FrameAncestors)
+		out.FrameAncestors = &cp
+	}
 	if p.IdleTimeoutMin != nil {
 		v := *p.IdleTimeoutMin
 		out.IdleTimeoutMin = &v
@@ -138,6 +145,7 @@ type EffectiveAppPolicy struct {
 	AllowPrivateURLs          bool                     `json:"allowPrivateUrls"`
 	AllowNotifications        bool                     `json:"allowNotifications"`
 	AllowedProbeProxies       []string                 `json:"allowedProbeProxies"`
+	FrameAncestors            []string                 `json:"frameAncestors"`
 	IdleTimeoutMin            int                      `json:"idleTimeoutMin"`
 	KeepAliveMaxMin           int                      `json:"keepAliveMaxMin"`
 	PolicyRevision            int64                    `json:"policyRevision"`
@@ -284,6 +292,14 @@ func ValidateAppPolicy(in AppPolicy) (AppPolicy, error) {
 		out.AllowedProbeProxies = &cleaned
 	}
 
+	if in.FrameAncestors != nil {
+		cleaned, err := ValidateFrameAncestorsList(*in.FrameAncestors)
+		if err != nil {
+			return AppPolicy{}, fmt.Errorf("invalid frameAncestors: %w", err)
+		}
+		out.FrameAncestors = &cleaned
+	}
+
 	if in.IdleTimeoutMin != nil {
 		v := *in.IdleTimeoutMin
 		if v < 0 || v > 1440 {
@@ -416,6 +432,14 @@ func SummarizeAppPolicy(p AppPolicy) []string {
 		}
 	}
 
+	if p.FrameAncestors != nil {
+		if len(*p.FrameAncestors) == 0 {
+			summary = append(summary, "嵌入:禁止")
+		} else {
+			summary = append(summary, fmt.Sprintf("嵌入源:%d项", len(*p.FrameAncestors)))
+		}
+	}
+
 	if p.IdleTimeoutMin != nil {
 		if *p.IdleTimeoutMin == 0 {
 			summary = append(summary, "休眠:常驻")
@@ -543,6 +567,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 			AllowPrivateURLs:          base.AllowPrivateURLs,
 			AllowNotifications:        base.AllowNotifications,
 			AllowedProbeProxies:       proxies,
+			FrameAncestors:            []string{},
 			IdleTimeoutMin:            base.IdleTimeoutMin,
 			KeepAliveMaxMin:           base.KeepAliveMaxMin,
 			PolicyRevision:            base.Stream.Revision,
@@ -565,6 +590,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 		AllowPrivateURLs:          base.AllowPrivateURLs,
 		AllowNotifications:        base.AllowNotifications,
 		AllowedProbeProxies:       proxies,
+		FrameAncestors:            []string{},
 		IdleTimeoutMin:            base.IdleTimeoutMin,
 		KeepAliveMaxMin:           base.KeepAliveMaxMin,
 		PolicyRevision:            base.Stream.Revision,
@@ -632,6 +658,11 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 		cp := make([]string, len(*ov.AllowedProbeProxies))
 		copy(cp, *ov.AllowedProbeProxies)
 		eff.AllowedProbeProxies = cp
+	}
+	if ov.FrameAncestors != nil {
+		cp := make([]string, len(*ov.FrameAncestors))
+		copy(cp, *ov.FrameAncestors)
+		eff.FrameAncestors = cp
 	}
 	if ov.IdleTimeoutMin != nil {
 		eff.IdleTimeoutMin = *ov.IdleTimeoutMin
