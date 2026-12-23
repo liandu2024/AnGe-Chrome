@@ -452,10 +452,15 @@ func (c *Client) NavigateWithOptions(ctx context.Context, targetURL string, opts
 	pages, listErr := c.listPages(ctx)
 	if listErr == nil {
 		if opts.InPlace && len(pages) > 0 {
-			for _, p := range pages {
-				if wsURL := strings.TrimSpace(p.WebSocketDebuggerURL); wsURL != "" {
-					pageWSURL = wsURL
-					break
+			if chosen := selectReloadPageTarget(pages, ""); chosen != nil {
+				pageWSURL = strings.TrimSpace(chosen.WebSocketDebuggerURL)
+			}
+			if pageWSURL == "" {
+				for _, p := range pages {
+					if wsURL := strings.TrimSpace(p.WebSocketDebuggerURL); wsURL != "" {
+						pageWSURL = wsURL
+						break
+					}
 				}
 			}
 		} else if len(pages) == 1 && isReusableInitialURL(pages[0].URL) {
@@ -478,7 +483,9 @@ func (c *Client) NavigateWithOptions(ctx context.Context, targetURL string, opts
 
 	if err := c.navigateWithOptionsViaWS(ctx, pageWSURL, cleanURL, opts); err != nil {
 		if isValidTabID(newBlankTabID) {
-			_ = c.CloseTab(ctx, newBlankTabID)
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.CloseTab(closeCtx, newBlankTabID)
+			cancel()
 		}
 		return err
 	}
@@ -643,15 +650,24 @@ func (c *Client) navigateWithOptionsViaWS(ctx context.Context, wsURL, targetURL 
 		return ws.callRPC(2, "Page.navigate", map[string]string{"url": targetURL})
 	}
 
-	// Keep Page.bringToFront strictly bounded so a hanging renderer never blocks Async navigation
-	// or leaves the WebSocket stream desynchronized after a read timeout.
+	// Keep Page.bringToFront strictly bounded so a hanging renderer never blocks Async navigation.
+	// If bringToFront times out or errors on I/O, close the potentially desynchronized WS and open a fresh WS
+	// directly for Page.navigate instead of aborting navigation with a 502.
 	bringDL := time.Now().Add(500 * time.Millisecond)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(bringDL) {
 		bringDL = ctxDL
 	}
 	_ = ws.setDeadline(bringDL)
 	if bErr := ws.callRPC(1, "Page.bringToFront", nil); bErr != nil && !strings.HasPrefix(bErr.Error(), "cdp Page.bringToFront error (") {
-		return bErr
+		if ctx.Err() != nil {
+			return bErr
+		}
+		_ = ws.Close()
+		freshWS, dErr := c.dialCDPWS(ctx, wsURL)
+		if dErr != nil {
+			return dErr
+		}
+		ws = freshWS
 	}
 
 	commitWait := opts.CommitWait

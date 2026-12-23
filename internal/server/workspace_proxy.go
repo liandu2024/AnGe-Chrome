@@ -257,11 +257,21 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if body.AllowPrivate && !pol.AllowPrivateURLs {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":      false,
+			"error":   "private_urls_forbidden",
+			"message": "allowPrivate is disallowed by effective policy (ALLOW_PRIVATE_URLS=false)",
+		})
+		return
+	}
+	effectiveAllowPrivate := body.AllowPrivate && pol.AllowPrivateURLs
+
 	var ttl time.Duration
 	if body.TTLSec > 0 {
 		ttl = time.Duration(body.TTLSec) * time.Second
 	}
-	localProxy, expSec, changed, err := s.proxyBridge.BindOrRenew(ns, upstreamURL, ttl, body.AllowPrivate)
+	localProxy, expSec, changed, err := s.proxyBridge.BindOrRenew(ns, upstreamURL, ttl, effectiveAllowPrivate)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"ok":      false,

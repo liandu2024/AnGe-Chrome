@@ -27,6 +27,8 @@ var (
 	cloudMetaIPv4Prefix = netip.MustParsePrefix("169.254.0.0/16")
 	cloudMetaIPv6Link   = netip.MustParsePrefix("fe80::/10")
 	awsIMDSv6Addr       = netip.MustParseAddr("fd00:ec2::254")
+	aliyunMetaAddr      = netip.MustParseAddr("100.100.100.200")
+	thisNetworkV4Prefix = netip.MustParsePrefix("0.0.0.0/8")
 	cgnatPrefix         = netip.MustParsePrefix("100.64.0.0/10")
 	benchmarkPrefix     = netip.MustParsePrefix("198.18.0.0/15")
 
@@ -538,11 +540,11 @@ func parseCanonicalOrLegacyIP(host string) (netip.Addr, bool, error) {
 func checkIPAllowed(raw netip.Addr, allowPrivate bool) error {
 	ip := raw.Unmap()
 
-	// Permanently block cloud metadata & link-local ranges regardless of allowPrivate.
-	if cloudMetaIPv4Prefix.Contains(ip) || cloudMetaIPv6Link.Contains(ip) || ip == awsIMDSv6Addr || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	// Permanently block cloud metadata, link-local, and 0.0.0.0/8 ranges regardless of allowPrivate.
+	if cloudMetaIPv4Prefix.Contains(ip) || cloudMetaIPv6Link.Contains(ip) || ip == awsIMDSv6Addr || ip == aliyunMetaAddr || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return fmt.Errorf("cloud metadata / link-local address %s is permanently blocked", ip)
 	}
-	if ip.IsUnspecified() || ip.IsMulticast() {
+	if ip.IsUnspecified() || ip.IsMulticast() || thisNetworkV4Prefix.Contains(ip) {
 		return fmt.Errorf("unspecified or multicast address %s is blocked", ip)
 	}
 

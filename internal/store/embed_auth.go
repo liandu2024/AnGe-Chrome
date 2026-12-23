@@ -230,24 +230,28 @@ func (s *Store) VerifyEmbedHMAC(
 	}
 	hint := strings.TrimSpace(keyIDHint)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	type keyCandidate struct {
+		id           string
+		name         string
+		caller       string
+		namespace    string
+		sealedSecret string
+		scopes       []string
+	}
 
+	s.mu.RLock()
 	nowUnix := s.opts.Now().Unix()
 	diff := nowUnix - tsUnix
 	if diff < -EmbedHMACClockSkewMaxSec || diff > EmbedHMACClockSkewMaxSec {
+		s.mu.RUnlock()
 		return nil, ErrInvalidEmbedAuth
 	}
-
-	envMatched := false
-	if !s.state.IgnoreEnvAPISecret && s.opts.EnvAPISecret != "" && (hint == "" || hint == EnvMasterKeyID) {
-		expectedEnv := computeEmbedHMAC(s.opts.EnvAPISecret, cleanPrefix, tsTrim, cleanUser)
-		if hmac.Equal(gotSig, expectedEnv) {
-			envMatched = true
-		}
+	checkEnv := !s.state.IgnoreEnvAPISecret && s.opts.EnvAPISecret != "" && (hint == "" || hint == EnvMasterKeyID)
+	envSecret := ""
+	if checkEnv {
+		envSecret = s.opts.EnvAPISecret
 	}
-
-	matchedIdx := -1
+	candidates := make([]keyCandidate, 0, len(s.state.Keys))
 	for i := range s.state.Keys {
 		rec := &s.state.Keys[i]
 		if !rec.Enabled {
@@ -259,20 +263,46 @@ func (s *Store) VerifyEmbedHMAC(
 		if hint != "" && rec.ID != hint {
 			continue
 		}
-		plain, uErr := s.sealer.UnsealAPIKey(rec.SealedSecret, rec.ID)
+		candidates = append(candidates, keyCandidate{
+			id:           rec.ID,
+			name:         rec.Name,
+			caller:       rec.Caller,
+			namespace:    rec.Namespace,
+			sealedSecret: rec.SealedSecret,
+			scopes:       append([]string(nil), rec.Scopes...),
+		})
+	}
+	s.mu.RUnlock()
+
+	// Perform AES-GCM unseal and HMAC comparison outside Store write lock to prevent lock contention on asset bursts.
+	envMatched := false
+	if checkEnv {
+		expectedEnv := computeEmbedHMAC(envSecret, cleanPrefix, tsTrim, cleanUser)
+		if hmac.Equal(gotSig, expectedEnv) {
+			envMatched = true
+		}
+	}
+
+	var matched *keyCandidate
+	for i := range candidates {
+		cand := &candidates[i]
+		plain, uErr := s.sealer.UnsealAPIKey(cand.sealedSecret, cand.id)
 		if uErr != nil || plain == "" {
 			continue
 		}
 		expected := computeEmbedHMAC(plain, cleanPrefix, tsTrim, cleanUser)
-		if hmac.Equal(gotSig, expected) && matchedIdx < 0 {
-			matchedIdx = i
+		if hmac.Equal(gotSig, expected) && matched == nil {
+			cp := *cand
+			matched = &cp
 		}
 	}
 
 	if envMatched {
+		s.mu.Lock()
 		s.envUseCount++
 		s.envLastUsed = nowUnix
 		s.envLastIP = clientIP
+		s.mu.Unlock()
 		return &VerifiedKey{
 			ID:        EnvMasterKeyID,
 			Name:      "环境变量内置主密钥",
@@ -283,31 +313,39 @@ func (s *Store) VerifyEmbedHMAC(
 		}, nil
 	}
 
-	if matchedIdx < 0 {
+	if matched == nil {
 		return nil, ErrInvalidEmbedAuth
 	}
 
-	rec := &s.state.Keys[matchedIdx]
 	for _, reqScope := range requiredScopes {
 		if reqScope == "" {
 			continue
 		}
-		if !containsScope(rec.Scopes, reqScope) {
+		if !containsScope(matched.scopes, reqScope) {
 			return nil, &InsufficientScopeError{RequiredScope: reqScope}
 		}
 	}
 
-	rec.UseCount++
-	rec.LastUsedAt = nowUnix
-	rec.LastUsedIP = clientIP
-	s.dirty = true
+	s.mu.Lock()
+	for i := range s.state.Keys {
+		if s.state.Keys[i].ID == matched.id {
+			s.state.Keys[i].UseCount++
+			if nowUnix-s.state.Keys[i].LastUsedAt >= 30 || s.state.Keys[i].LastUsedIP != clientIP {
+				s.state.Keys[i].LastUsedAt = nowUnix
+				s.state.Keys[i].LastUsedIP = clientIP
+				s.dirty = true
+			}
+			break
+		}
+	}
+	s.mu.Unlock()
 
 	return &VerifiedKey{
-		ID:        rec.ID,
-		Name:      rec.Name,
-		Caller:    rec.Caller,
-		Namespace: rec.Namespace,
+		ID:        matched.id,
+		Name:      matched.name,
+		Caller:    matched.caller,
+		Namespace: matched.namespace,
 		IsEnv:     false,
-		Scopes:    append([]string(nil), rec.Scopes...),
+		Scopes:    matched.scopes,
 	}, nil
 }

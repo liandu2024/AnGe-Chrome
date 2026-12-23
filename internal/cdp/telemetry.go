@@ -176,11 +176,13 @@ type telemetryConn struct {
 	attachedTarget  map[string]string // targetID -> sessionID
 	enabledSessions map[string]bool
 
+	startGen  uint64
+	enableSem chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
-func newTelemetryConn(collector *TelemetryCollector, ws *wsConn) *telemetryConn {
+func newTelemetryConn(collector *TelemetryCollector, ws *wsConn, startGen uint64) *telemetryConn {
 	tc := &telemetryConn{
 		collector:       collector,
 		ws:              ws,
@@ -189,11 +191,23 @@ func newTelemetryConn(collector *TelemetryCollector, ws *wsConn) *telemetryConn 
 		attachedSession: make(map[string]string),
 		attachedTarget:  make(map[string]string),
 		enabledSessions: make(map[string]bool),
+		startGen:        startGen,
+		enableSem:       make(chan struct{}, 8),
 		done:            make(chan struct{}),
 	}
 	go tc.readLoop()
 	go tc.eventLoop()
 	return tc
+}
+
+func (tc *telemetryConn) isStale() bool {
+	if tc == nil || tc.collector == nil {
+		return true
+	}
+	tc.collector.connMu.Lock()
+	stale := tc.collector.stopGen != tc.startGen
+	tc.collector.connMu.Unlock()
+	return stale
 }
 
 func (tc *telemetryConn) isClosed() bool {
@@ -419,13 +433,28 @@ func (tc *telemetryConn) eventLoop() {
 			if err := json.Unmarshal(ev.params, &payload); err != nil || strings.TrimSpace(payload.SessionID) == "" {
 				continue
 			}
-			if payload.TargetInfo.Type == "page" {
+			if payload.TargetInfo.Type == "page" && !tc.isStale() {
 				tc.collector.upsertPageTarget(payload.TargetInfo.TargetID, payload.TargetInfo.URL, payload.TargetInfo.Title)
 			}
-			// Spawn session Network.enable asynchronously so eventLoop never blocks reading responses.
+			// Spawn bounded session Network.enable asynchronously so eventLoop never blocks reading responses.
 			go func(sid, tid, typ string, waiting bool) {
+				select {
+				case tc.enableSem <- struct{}{}:
+				case <-tc.done:
+					return
+				}
+				defer func() { <-tc.enableSem }()
 				opCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
+				stopDone := make(chan struct{})
+				go func() {
+					select {
+					case <-tc.done:
+						cancel()
+					case <-stopDone:
+					}
+				}()
+				defer close(stopDone)
 				tc.enableSessionNetwork(opCtx, sid, tid, typ)
 				if waiting {
 					_ = tc.callRPC(opCtx, sid, "Runtime.runIfWaitingForDebugger", nil, nil)
@@ -441,7 +470,7 @@ func (tc *telemetryConn) eventLoop() {
 					URL      string `json:"url"`
 				} `json:"targetInfo"`
 			}
-			if err := json.Unmarshal(ev.params, &payload); err == nil && payload.TargetInfo.Type == "page" {
+			if err := json.Unmarshal(ev.params, &payload); err == nil && payload.TargetInfo.Type == "page" && !tc.isStale() {
 				tc.collector.upsertPageTarget(payload.TargetInfo.TargetID, payload.TargetInfo.URL, payload.TargetInfo.Title)
 			}
 
@@ -452,7 +481,9 @@ func (tc *telemetryConn) eventLoop() {
 			}
 			if err := json.Unmarshal(ev.params, &payload); err == nil {
 				tc.forgetSession(payload.SessionID, payload.TargetID)
-				tc.collector.dropSessionInFlight(payload.SessionID)
+				if !tc.isStale() {
+					tc.collector.dropSessionInFlight(payload.SessionID)
+				}
 			}
 
 		case "Target.targetDestroyed":
@@ -461,17 +492,27 @@ func (tc *telemetryConn) eventLoop() {
 			}
 			if err := json.Unmarshal(ev.params, &payload); err == nil && payload.TargetID != "" {
 				tc.forgetSession("", payload.TargetID)
-				tc.collector.removePageTarget(payload.TargetID)
+				if !tc.isStale() {
+					tc.collector.removePageTarget(payload.TargetID)
+				}
 			}
 
 		case "Network.requestWillBeSent":
-			tc.collector.handleRequestWillBeSent(ev.sessionID, ev.params)
+			if !tc.isStale() {
+				tc.collector.handleRequestWillBeSent(ev.sessionID, ev.params)
+			}
 		case "Network.responseReceived":
-			tc.collector.handleResponseReceived(ev.sessionID, ev.params)
+			if !tc.isStale() {
+				tc.collector.handleResponseReceived(ev.sessionID, ev.params)
+			}
 		case "Network.loadingFinished":
-			tc.collector.handleLoadingFinished(ev.sessionID, ev.params)
+			if !tc.isStale() {
+				tc.collector.handleLoadingFinished(ev.sessionID, ev.params)
+			}
 		case "Network.loadingFailed":
-			tc.collector.handleLoadingFailed(ev.sessionID, ev.params)
+			if !tc.isStale() {
+				tc.collector.handleLoadingFailed(ev.sessionID, ev.params)
+			}
 		}
 	}
 }
@@ -490,6 +531,7 @@ type TelemetryCollector struct {
 	mu          sync.RWMutex
 	seq         uint64
 	clearGen    uint64
+	evictGen    uint64
 	domains     map[string]*DomainTelemetry
 	inFlight    map[string]inFlightTelemetryReq // key: sessionID + "\x00" + requestID
 	pageTargets map[string]*trackedPageTarget
@@ -540,7 +582,7 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 
 	// Bootstrap all initial CDP RPCs completely outside connMu (tc.published is false so closeWithError
 	// can never re-enter connMu via onConnDropped).
-	tc := newTelemetryConn(c, ws)
+	tc := newTelemetryConn(c, ws, gen)
 	if err := tc.callRPC(ctx, "", "Target.setAutoAttach", map[string]any{
 		"autoAttach":             true,
 		"waitForDebuggerOnStart": false,
@@ -574,7 +616,7 @@ func (c *TelemetryCollector) EnsureStarted(ctx context.Context) error {
 			tc.closeWithError(ctx.Err(), false)
 			return ctx.Err()
 		}
-		if t.Type == "page" {
+		if t.Type == "page" && !tc.isStale() {
 			c.upsertPageTarget(t.TargetID, t.URL, t.Title)
 		}
 		if !isTelemetryEligibleTargetType(t.Type) || strings.TrimSpace(t.TargetID) == "" {
@@ -722,11 +764,20 @@ func (c *TelemetryCollector) notifySubscribers() {
 // Snapshot returns the current monotonic sequence number, sanitized active page URL/title,
 // and all domain records updated after sinceSeq (sinceSeq == 0 returns all retained domains).
 func (c *TelemetryCollector) Snapshot(sinceSeq uint64) TelemetrySnapshot {
+	snap, _, _ := c.SnapshotWithMeta(sinceSeq)
+	return snap
+}
+
+// SnapshotWithMeta atomically reads the telemetry snapshot together with clearGen and evictGen under one lock
+// so SSE loops never miss a concurrent Clear() or 200-domain eviction.
+func (c *TelemetryCollector) SnapshotWithMeta(sinceSeq uint64) (TelemetrySnapshot, uint64, uint64) {
 	if c == nil {
-		return TelemetrySnapshot{Domains: []DomainTelemetry{}}
+		return TelemetrySnapshot{Domains: []DomainTelemetry{}}, 0, 0
 	}
 	c.mu.RLock()
 	seq := c.seq
+	clearGen := c.clearGen
+	evictGen := c.evictGen
 	activeURL, activeTitle := c.selectActivePageLocked()
 	domains := make([]DomainTelemetry, 0, len(c.domains))
 	for _, d := range c.domains {
@@ -761,7 +812,7 @@ func (c *TelemetryCollector) Snapshot(sinceSeq uint64) TelemetrySnapshot {
 		ActiveURL:   activeURL,
 		ActiveTitle: activeTitle,
 		Domains:     domains,
-	}
+	}, clearGen, evictGen
 }
 
 func (c *TelemetryCollector) selectActivePageLocked() (string, string) {
@@ -996,6 +1047,7 @@ func (c *TelemetryCollector) evictOneDomainLocked() {
 	}
 	if victimKey != "" {
 		delete(c.domains, victimKey)
+		c.evictGen++
 	}
 }
 
@@ -1518,12 +1570,16 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		CommitWait: defaultReloadCommitWait,
 	}); navErr != nil {
 		if isValidTabID(newTabID) {
-			_ = c.CloseTab(ctx, newTabID)
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.CloseTab(closeCtx, newTabID)
+			cancel()
 		}
 		return navErr
 	}
 	if isValidTabID(retryChosen.ID) && newTabID != "" && newTabID != retryChosen.ID {
-		_ = c.CloseTab(ctx, retryChosen.ID)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.CloseTab(closeCtx, retryChosen.ID)
+		cancel()
 	}
 	return nil
 }

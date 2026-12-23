@@ -61,7 +61,7 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 	snap lifecycle.StatusSnapshot,
 	sinceSeq uint64,
 	forceReset bool,
-) (workspaceTelemetryResponse, uint64) {
+) (workspaceTelemetryResponse, uint64, uint64) {
 	empty := workspaceTelemetryResponse{
 		State:       snap.State,
 		Seq:         0,
@@ -79,19 +79,18 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 				}
 			}
 		}
-		return empty, 0
+		return empty, 0, 0
 	}
 
 	var tel cdp.TelemetrySnapshot
-	var clearGen uint64
+	var clearGen, evictGen uint64
 	tel.Domains = []cdp.DomainTelemetry{}
 	if ts, ok := rt.cdp.(cdp.WorkspaceTroubleshooter); ok {
 		tc := ts.Telemetry()
 		startCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		_ = tc.EnsureStarted(startCtx)
 		cancel()
-		clearGen = tc.ClearGen()
-		tel = tc.Snapshot(sinceSeq)
+		tel, clearGen, evictGen = tc.SnapshotWithMeta(sinceSeq)
 	}
 
 	if tel.ActiveURL == "" {
@@ -122,7 +121,7 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 		ActiveURL:   tel.ActiveURL,
 		ActiveTitle: tel.ActiveTitle,
 		Domains:     tel.Domains,
-	}, clearGen
+	}, clearGen, evictGen
 }
 
 func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +157,7 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 
 	if !isSSE {
-		payload, _ := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap, sinceSeq, sinceSeq == 0)
+		payload, _, _ := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap, sinceSeq, sinceSeq == 0)
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
@@ -179,11 +178,11 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 	if rt != nil && rt.id.Namespace != "" {
 		ns = rt.id.Namespace
 	}
-	if s.proxyBridge != nil {
+	if s.proxyBridge != nil && snap.State == lifecycle.StateReady {
 		s.proxyBridge.Touch(ns)
 	}
 
-	initial, lastClearGen := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap, sinceSeq, true)
+	initial, lastClearGen, lastEvictGen := s.buildWorkspaceTelemetryPayload(r.Context(), rt, snap, sinceSeq, true)
 	if err := writeTelemetrySSEFrame(w, initial); err != nil {
 		return
 	}
@@ -193,6 +192,10 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 	lastState := initial.State
 	lastURL := initial.ActiveURL
 	lastTitle := initial.ActiveTitle
+	lastSleepBucket := int64(-1)
+	if initial.SleepInSec != nil {
+		lastSleepBucket = *initial.SleepInSec / 10
+	}
 
 	throttleTicker := time.NewTicker(telemetrySSEThrottleInterval)
 	defer throttleTicker.Stop()
@@ -206,7 +209,7 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 			return
 
 		case <-keepaliveTicker.C:
-			if s.proxyBridge != nil {
+			if s.proxyBridge != nil && lastState == lifecycle.StateReady {
 				s.proxyBridge.Touch(ns)
 			}
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
@@ -221,39 +224,48 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 			}
 			if curSnap.State != lifecycle.StateReady {
 				if curSnap.State != lastState {
-					frame, cg := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, 0, true)
+					frame, cg, eg := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, 0, true)
 					if err := writeTelemetrySSEFrame(w, frame); err != nil {
 						return
 					}
 					flusher.Flush()
+					if curSnap.State == lifecycle.StateSleeping {
+						s.cleanupNamespaceProxyIfIdle(ns)
+					}
 					lastState = curSnap.State
 					cursorSeq = 0
 					lastClearGen = cg
+					lastEvictGen = eg
 					lastURL = ""
 					lastTitle = ""
+					lastSleepBucket = -1
 				}
 				continue
 			}
 
 			querySince := cursorSeq
-			forceReset := false
-			if lastState != lifecycle.StateReady {
+			forceReset := lastState != lifecycle.StateReady
+			if forceReset {
 				querySince = 0
-				forceReset = true
-			} else if curRT != nil && curRT.cdp != nil {
-				if ts, ok := curRT.cdp.(cdp.WorkspaceTroubleshooter); ok {
-					if tc := ts.ExistingTelemetry(); tc != nil && tc.ClearGen() != lastClearGen {
-						querySince = 0
-						forceReset = true
-					}
-				}
 			}
-			cur, curClearGen := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, querySince, forceReset)
+			cur, curClearGen, curEvictGen := s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, querySince, forceReset)
+			// Atomic Clear/Evict detection: if clearGen or evictGen changed since last frame and we queried incrementally,
+			// immediately re-snapshot from sinceSeq=0 with Reset=true so consumers stay exact.
+			if !forceReset && (curClearGen != lastClearGen || curEvictGen != lastEvictGen) {
+				forceReset = true
+				cur, curClearGen, curEvictGen = s.buildWorkspaceTelemetryPayload(r.Context(), curRT, curSnap, 0, true)
+			}
+			curSleepBucket := int64(-1)
+			if cur.SleepInSec != nil {
+				curSleepBucket = *cur.SleepInSec / 10
+			}
 			if curSnap.State != lastState ||
 				curClearGen != lastClearGen ||
+				curEvictGen != lastEvictGen ||
 				cur.Seq != cursorSeq ||
 				cur.ActiveURL != lastURL ||
 				cur.ActiveTitle != lastTitle ||
+				curSleepBucket != lastSleepBucket ||
 				len(cur.Domains) > 0 {
 				if s.proxyBridge != nil {
 					s.proxyBridge.Touch(ns)
@@ -265,8 +277,10 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 				lastState = curSnap.State
 				cursorSeq = cur.Seq
 				lastClearGen = curClearGen
+				lastEvictGen = curEvictGen
 				lastURL = cur.ActiveURL
 				lastTitle = cur.ActiveTitle
+				lastSleepBucket = curSleepBucket
 			}
 		}
 	}

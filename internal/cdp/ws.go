@@ -264,8 +264,10 @@ func (w *wsConn) readTextMessage() ([]byte, error) {
 		switch opcode {
 		case 0x8: // Close
 			return nil, io.EOF
-		case 0x9: // Ping -> reply Pong preserving payload
+		case 0x9: // Ping -> reply Pong preserving payload with bounded write deadline
+			_ = w.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 			_ = w.writeFrame(0xA, payload)
+			_ = w.conn.SetWriteDeadline(time.Time{})
 			continue
 		case 0xA: // Pong
 			continue

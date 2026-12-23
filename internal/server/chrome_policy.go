@@ -92,15 +92,25 @@ func (s *Server) syncGlobalChromePolicies(rt store.RuntimeSettings) bool {
 	if baseDir == "" {
 		return false
 	}
-	rootProxy := s.activeNamespaceLocalProxy(store.StandaloneNamespace)
-	if err := syncChromeManagedPolicyWithProxy(baseDir, rt.ChromeSync, rt.ChromeExtensions, rt.AllowNotifications, rootProxy); err != nil {
-		return false
-	}
 	ok := true
-	for _, ns := range s.store.KnownPolicyNamespaces() {
-		if err := s.syncNamespaceChromePolicy(ns); err != nil {
+	namespaces := s.store.KnownPolicyNamespaces()
+
+	s.policySyncMu.Lock()
+	rootProxy := s.activeNamespaceLocalProxy(store.StandaloneNamespace)
+	if s.pool == nil && rootProxy == "" && s.proxyBridge != nil {
+		rootProxy = s.proxyBridge.FirstActiveLocalProxy()
+	}
+	if err := syncChromeManagedPolicyWithProxy(baseDir, rt.ChromeSync, rt.ChromeExtensions, rt.AllowNotifications, rootProxy); err != nil {
+		ok = false
+	}
+	for _, ns := range namespaces {
+		eff := s.store.ResolveEffectivePolicy(ns)
+		localProxy := s.activeNamespaceLocalProxy(ns)
+		subDir := filepath.Join(baseDir, store.PolicyDirName(ns))
+		if err := syncChromeManagedPolicyWithProxy(subDir, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy); err != nil {
 			ok = false
 		}
 	}
+	s.policySyncMu.Unlock()
 	return ok
 }

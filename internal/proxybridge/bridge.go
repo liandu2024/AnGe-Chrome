@@ -51,8 +51,9 @@ type Options struct {
 	Now           func() time.Time
 	ListenFunc    func(network, address string) (net.Listener, error)
 	DialContext   func(ctx context.Context, network, address string) (net.Conn, error)
-	HasActiveWS   func(namespace string) bool
-	OnExpire      func(namespace string)
+	HasActiveWS      func(namespace string) bool
+	OnExpire         func(namespace string)
+	AllowedClientIPs func(namespace string) []netip.Addr
 }
 
 type upstreamConfig struct {
@@ -86,8 +87,9 @@ type Manager struct {
 	now         func() time.Time
 	listenFn    func(network, address string) (net.Listener, error)
 	dialFn      func(ctx context.Context, network, address string) (net.Conn, error)
-	hasActiveWS func(namespace string) bool
-	onExpire    func(namespace string)
+	hasActiveWS      func(namespace string) bool
+	onExpire         func(namespace string)
+	allowedClientIPs func(namespace string) []netip.Addr
 
 	selfPorts     map[int]struct{}
 	selfHosts     map[string]struct{}
@@ -170,8 +172,25 @@ func NewManager(opts Options) *Manager {
 		}
 	}
 
-	dialFn := opts.DialContext
-	if dialFn == nil {
+	m := &Manager{
+		gatewayHost:      gwHost,
+		listenAddr:       listenAddr,
+		dialTimeout:      dialTimeout,
+		now:              nowFn,
+		listenFn:         listenFn,
+		dialFn:           opts.DialContext,
+		hasActiveWS:      opts.HasActiveWS,
+		onExpire:         opts.OnExpire,
+		allowedClientIPs: opts.AllowedClientIPs,
+		selfPorts:        selfPorts,
+		selfHosts:        selfHosts,
+		selfIPs:          selfIPs,
+		allowedClient:    allowedClient,
+		bridges:          make(map[string]*namespaceBridge),
+		stopCh:           make(chan struct{}),
+	}
+
+	if m.dialFn == nil {
 		d := &net.Dialer{
 			Timeout: dialTimeout,
 			Control: func(_, address string, _ syscall.RawConn) error {
@@ -185,40 +204,24 @@ func NewManager(opts Options) *Manager {
 				}
 				ip = ip.Unmap()
 				if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+					netip.MustParsePrefix("0.0.0.0/8").Contains(ip) ||
 					ip == netip.MustParseAddr("100.100.100.200") || ip == netip.MustParseAddr("fd00:ec2::254") {
 					return errors.New("resolved upstream proxy IP is blocked (metadata/link-local)")
 				}
 				if p, pErr := strconv.Atoi(portStr); pErr == nil {
-					if _, isSelfPort := selfPorts[p]; isSelfPort {
+					if m.isSelfOrBridgePort(p) {
 						if ip.IsLoopback() {
-							return errors.New("resolved upstream proxy targets gateway self port")
+							return errors.New("resolved upstream proxy targets gateway self or bridge port")
 						}
 						if _, isSelfIP := selfIPs[ip]; isSelfIP {
-							return errors.New("resolved upstream proxy targets gateway self port")
+							return errors.New("resolved upstream proxy targets gateway self or bridge port")
 						}
 					}
 				}
 				return nil
 			},
 		}
-		dialFn = d.DialContext
-	}
-
-	m := &Manager{
-		gatewayHost:   gwHost,
-		listenAddr:    listenAddr,
-		dialTimeout:   dialTimeout,
-		now:           nowFn,
-		listenFn:      listenFn,
-		dialFn:        dialFn,
-		hasActiveWS:   opts.HasActiveWS,
-		onExpire:      opts.OnExpire,
-		selfPorts:     selfPorts,
-		selfHosts:     selfHosts,
-		selfIPs:       selfIPs,
-		allowedClient: allowedClient,
-		bridges:       make(map[string]*namespaceBridge),
-		stopCh:        make(chan struct{}),
+		m.dialFn = d.DialContext
 	}
 
 	go m.sweepLoop(sweepInterval)
@@ -610,7 +613,36 @@ func (m *Manager) acceptLoop(br *namespaceBridge) {
 	}
 }
 
-func (m *Manager) isAllowedClientConn(c net.Conn) bool {
+func (m *Manager) isSelfOrBridgePort(port int) bool {
+	if _, ok := m.selfPorts[port]; ok {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, br := range m.bridges {
+		if br != nil && br.listenPort == port {
+			return true
+		}
+	}
+	return false
+}
+
+// FirstActiveLocalProxy returns any currently active namespace's local proxy URL (used in legacy single-container mode).
+func (m *Manager) FirstActiveLocalProxy() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, br := range m.bridges {
+		if br != nil && br.upstream.Load() != nil && br.localURL != "" {
+			return br.localURL
+		}
+	}
+	return ""
+}
+
+func (m *Manager) isAllowedClientConn(namespace string, c net.Conn) bool {
 	if c == nil || c.RemoteAddr() == nil {
 		return true
 	}
@@ -626,6 +658,16 @@ func (m *Manager) isAllowedClientConn(c net.Conn) bool {
 	if ip.IsLoopback() {
 		return true
 	}
+	if m.allowedClientIPs != nil {
+		if nsIPs := m.allowedClientIPs(namespace); len(nsIPs) > 0 {
+			for _, allowed := range nsIPs {
+				if allowed.Unmap() == ip {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	for _, pref := range m.allowedClient {
 		if pref.Contains(ip) {
 			return true
@@ -637,7 +679,7 @@ func (m *Manager) isAllowedClientConn(c net.Conn) bool {
 func (m *Manager) handleClientConn(br *namespaceBridge, clientConn net.Conn) {
 	defer clientConn.Close()
 
-	if !m.isAllowedClientConn(clientConn) {
+	if !m.isAllowedClientConn(br.namespace, clientConn) {
 		return
 	}
 
