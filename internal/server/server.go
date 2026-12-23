@@ -682,6 +682,7 @@ func (s *Server) buildSelkiesHeadSnippet(r *http.Request) string {
 	return web.BuildEmbedHeadSnippet(embedPrefixFromRequest(r)) +
 		buildSelkiesStreamLayoutStyle(theme) +
 		`<script data-ange-inject="1">(function(){` +
+		`try{if(!window.isSecureContext&&typeof window.VideoDecoder==='undefined'){Object.defineProperty(window,'isSecureContext',{get:function(){return true;},configurable:true});}}catch(e){}` +
 		buildAudioUnlockAndControlJS() +
 		`var data=` + string(raw) + `;` +
 		`try{var cfg=data.stream;if(cfg&&cfg.revision){` +

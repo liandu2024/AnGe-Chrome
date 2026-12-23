@@ -395,9 +395,14 @@ func TestCapabilities_CrossOriginFrameAncestorsAndHMACEmbedProxy(t *testing.T) {
 	if readyResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on ready embedded /, got %d", readyResp.StatusCode)
 	}
+	const wantHTTPJpegFallbackShim = `<script data-ange-inject="1">(function(){try{if(!window.isSecureContext&&typeof window.VideoDecoder==='undefined'){Object.defineProperty(window,'isSecureContext',{get:function(){return true;},configurable:true});}}catch(e){}`
+	if directSnippet := srvHandler.buildSelkiesHeadSnippet(readyReq); !strings.Contains(directSnippet, wantHTTPJpegFallbackShim) {
+		t.Fatalf("buildSelkiesHeadSnippet missing HTTP LAN JPEG fallback shim:\n%s", directSnippet)
+	}
 	for _, needle := range []string{
 		`<base href="/_chrome/">`,
 		`data-ange-embed-shim="1"`,
+		wantHTTPJpegFallbackShim,
 		`"framerate":15`,
 		`"videoBitrateMbps":2`,
 		`"videoCrf":26`,
