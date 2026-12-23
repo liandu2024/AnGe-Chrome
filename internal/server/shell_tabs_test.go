@@ -679,7 +679,7 @@ func TestTicketLaunchThemeCookieTemplateTabThemeAndSelkiesInjection(t *testing.T
 		t.Fatalf("expected ApplyTabTheme(blank_0)=dark, got %q", got)
 	}
 
-	// 5. GET /_s/ proxies Selkies HTML with injected high-preset stream config + dark theme before selkies-core.js
+	// 5. GET /_s/ proxies Selkies HTML with injected high-preset stream config + dark theme + default hideSidebar=true before selkies-core.js
 	selkReq := httptest.NewRequest(http.MethodGet, "/_s/", nil)
 	for _, c := range cookies {
 		selkReq.AddCookie(c)
@@ -701,7 +701,9 @@ func TestTicketLaunchThemeCookieTemplateTabThemeAndSelkiesInjection(t *testing.T
 		`"videoCrf":14`,
 		`"paintOverCrf":8`,
 		`"useCssScaling":false`,
-		`"hideSidebar":false`,
+		`"hideSidebar":true`,
+		`ange-hide-sidebar`,
+		`ui_show_sidebar`,
 		`_useCssScaling_explicit_choice`,
 		`_use_paint_over_quality_explicit_choice`,
 		`_cpu_encode_threading_explicit_choice`,
@@ -720,36 +722,27 @@ func TestTicketLaunchThemeCookieTemplateTabThemeAndSelkiesInjection(t *testing.T
 		t.Fatalf("gateway cookies leaked to upstream: %q", lastUpstreamCookie)
 	}
 
-	// 6. Hot-updating HideSelkiesSidebar=true injects "hideSidebar":true, ange-hide-sidebar style, and ui_show_sidebar postMessage override
-	curHide := st.GetSettings()
-	curHide.HideSelkiesSidebar = true
-	if _, err := st.UpdateSettings(curHide, "127.0.0.1"); err != nil {
-		t.Fatalf("UpdateSettings(HideSelkiesSidebar=true): %v", err)
+	// 6. Hot-updating HideSelkiesSidebar=false injects "hideSidebar":false before selkies-core.js
+	curShow := st.GetSettings()
+	curShow.HideSelkiesSidebar = false
+	if _, err := st.UpdateSettings(curShow, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateSettings(HideSelkiesSidebar=false): %v", err)
 	}
-	selkHideReq := httptest.NewRequest(http.MethodGet, "/_s/", nil)
+	selkShowReq := httptest.NewRequest(http.MethodGet, "/_s/", nil)
 	for _, c := range cookies {
-		selkHideReq.AddCookie(c)
+		selkShowReq.AddCookie(c)
 	}
-	selkHideRec := httptest.NewRecorder()
-	srv.ServeHTTP(selkHideRec, selkHideReq)
-	if selkHideRec.Code != http.StatusOK {
-		t.Fatalf("GET /_s/ (hideSidebar=true) code=%d", selkHideRec.Code)
+	selkShowRec := httptest.NewRecorder()
+	srv.ServeHTTP(selkShowRec, selkShowReq)
+	if selkShowRec.Code != http.StatusOK {
+		t.Fatalf("GET /_s/ (hideSidebar=false) code=%d", selkShowRec.Code)
 	}
-	hideBodyBytes, _ := io.ReadAll(selkHideRec.Body)
-	hideBody := string(hideBodyBytes)
-	idxHideFlag := strings.Index(hideBody, `"hideSidebar":true`)
-	idxHideCore := strings.Index(hideBody, `selkies-core.js`)
-	if idxHideFlag < 0 || idxHideCore < 0 || idxHideFlag > idxHideCore {
-		t.Fatalf("expected \"hideSidebar\":true injected before selkies-core.js, got:\n%s", hideBody)
-	}
-	for _, wantHide := range []string{
-		`"hideSidebar":true`,
-		`ange-hide-sidebar`,
-		`ui_show_sidebar`,
-	} {
-		if !strings.Contains(hideBody, wantHide) {
-			t.Fatalf("expected hideSidebar Selkies snippet to contain %q, got:\n%s", wantHide, hideBody)
-		}
+	showBodyBytes, _ := io.ReadAll(selkShowRec.Body)
+	showBody := string(showBodyBytes)
+	idxShowFlag := strings.Index(showBody, `"hideSidebar":false`)
+	idxShowCore := strings.Index(showBody, `selkies-core.js`)
+	if idxShowFlag < 0 || idxShowCore < 0 || idxShowFlag > idxShowCore {
+		t.Fatalf("expected \"hideSidebar\":false injected before selkies-core.js, got:\n%s", showBody)
 	}
 }
 

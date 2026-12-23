@@ -137,7 +137,7 @@ export function renderOverviewView(container, ctx) {
       <div class="kpi-cell">
         <div class="kpi-label">${t('ov.kpiWorkspaces')}</div>
         <div class="kpi-val mono" id="ov-ws-total">0</div>
-        <div class="kpi-sub" id="ov-default-mode-sub">${t('ov.kpiDefaultMode', { mode: t('mode.standard') })}</div>
+        <div class="kpi-sub" id="ov-default-mode-sub">${t('ov.kpiDefaultMode', { mode: t('mode.immersive') })}</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-label">${t('ov.kpiAdminDesktop')}</div>
@@ -556,7 +556,7 @@ export function renderOverviewView(container, ctx) {
     const poolEnabled = data.poolEnabled !== undefined ? Boolean(data.poolEnabled) : Boolean(pool.enabled);
     const activeCount = data.activeCount ?? pool.activeBrowsers ?? 0;
     const maxActive = data.maxActiveBrowsers ?? pool.maxActiveBrowsers ?? 2;
-    const defMode = data.defaultUiMode || pool.defaultUiMode || 'standard';
+    const defMode = data.defaultUiMode || pool.defaultUiMode || 'immersive';
     const workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
     const totalWsStreams = pool.totalActiveWs ?? st.activeWs ?? 0;
 

@@ -104,12 +104,12 @@ func TestKeyNamespacePatchSessionRevocationAndPoolSettingsPersistence(t *testing
 		t.Fatalf("Open: %v", err)
 	}
 
-	// 1. Default pool settings: maxActiveBrowsers=2, defaultUiMode="standard"
+	// 1. Default pool settings: maxActiveBrowsers=2, defaultUiMode="immersive"
 	if gotMax := st.MaxActiveBrowsers(); gotMax != DefaultMaxActiveBrowsers {
 		t.Fatalf("default MaxActiveBrowsers = %d, want %d", gotMax, DefaultMaxActiveBrowsers)
 	}
-	if gotMode := st.DefaultUIMode(); gotMode != UIModeStandard {
-		t.Fatalf("default DefaultUIMode = %q, want %q", gotMode, UIModeStandard)
+	if gotMode := st.DefaultUIMode(); gotMode != UIModeImmersive {
+		t.Fatalf("default DefaultUIMode = %q, want %q", gotMode, UIModeImmersive)
 	}
 
 	// 2. Create key without namespace -> effectiveNamespace is "key_" + ID; forbidding "standalone"
@@ -218,12 +218,12 @@ func TestKeyNamespacePatchSessionRevocationAndPoolSettingsPersistence(t *testing
 
 	validCfg := st.GetSettings()
 	validCfg.MaxActiveBrowsers = 6
-	validCfg.DefaultUIMode = UIModeImmersive
+	validCfg.DefaultUIMode = UIModeStandard
 	savedCfg, err := st.UpdateSettings(validCfg, "127.0.0.1")
 	if err != nil {
-		t.Fatalf("UpdateSettings(max=6, immersive): %v", err)
+		t.Fatalf("UpdateSettings(max=6, standard): %v", err)
 	}
-	if savedCfg.MaxActiveBrowsers != 6 || savedCfg.DefaultUIMode != UIModeImmersive {
+	if savedCfg.MaxActiveBrowsers != 6 || savedCfg.DefaultUIMode != UIModeStandard {
 		t.Fatalf("unexpected savedCfg: %+v", savedCfg)
 	}
 	if err := st.Close(); err != nil {
@@ -241,7 +241,7 @@ func TestKeyNamespacePatchSessionRevocationAndPoolSettingsPersistence(t *testing
 	}
 	defer st2.Close()
 
-	if st2.MaxActiveBrowsers() != 6 || st2.DefaultUIMode() != UIModeImmersive {
+	if st2.MaxActiveBrowsers() != 6 || st2.DefaultUIMode() != UIModeStandard {
 		t.Fatalf("reloaded pool settings lost: max=%d mode=%q", st2.MaxActiveBrowsers(), st2.DefaultUIMode())
 	}
 	vk2, err := st2.VerifyBearerKey(plain, "127.0.0.1", ScopeBrowserRead)

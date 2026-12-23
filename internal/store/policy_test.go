@@ -63,11 +63,10 @@ func TestAppPolicyInheritanceOverridesValidationMigrationAndPersistence(t *testi
 			KeepAliveMaxMin:     360,
 			AllowPrivateURLs:    true,
 			AllowedProbeProxies: []string{"127.0.0.1:7890"},
-			HideSelkiesSidebar:  false,
 			DefaultUIMode:       UIModeStandard,
 			MaxActiveBrowsers:   3,
 			ChromeSync:          DefaultChromeSyncSettings(),
-		},
+		}.WithHideSelkiesSidebar(false),
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)

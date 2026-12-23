@@ -97,8 +97,10 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 
 	// Zero-CLI config: empty APISecret and empty SessionSecret with persistent DataDir!
 	dataDir := t.TempDir()
+	wantPublicURL := buildTestURL("https", "://", "chrome.ange.invalid:4433", "")
 	cfg := &config.Config{
 		Listen:              ":0",
+		PublicURL:           wantPublicURL,
 		DataDir:             dataDir,
 		Stateless:           false,
 		Driver:              config.DriverSelkies,
@@ -208,8 +210,8 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 	if bootResp.StatusCode != http.StatusOK {
 		t.Fatalf("bootstrap status=%d body=%s", bootResp.StatusCode, bootBytes)
 	}
-	if strings.Contains(string(bootBytes), "goVersion") || strings.Contains(string(bootBytes), "runtimeOS") || strings.Contains(string(bootBytes), "runtimeArch") {
-		t.Fatalf("unauthenticated /admin/api/bootstrap must not expose runtimeOS/runtimeArch/goVersion: %s", bootBytes)
+	if strings.Contains(string(bootBytes), "goVersion") || strings.Contains(string(bootBytes), "runtimeOS") || strings.Contains(string(bootBytes), "runtimeArch") || strings.Contains(string(bootBytes), "publicUrl") {
+		t.Fatalf("unauthenticated /admin/api/bootstrap must not expose runtimeOS/runtimeArch/goVersion/publicUrl: %s", bootBytes)
 	}
 	var bootData struct {
 		Initialized   bool   `json:"initialized"`
@@ -252,12 +254,13 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 	}
 	var authBootData struct {
 		Authenticated bool   `json:"authenticated"`
+		PublicURL     string `json:"publicUrl"`
 		RuntimeOS     string `json:"runtimeOS"`
 		RuntimeArch   string `json:"runtimeArch"`
 		GoVersion     string `json:"goVersion"`
 	}
 	_ = json.Unmarshal(authBootBytes, &authBootData)
-	if !authBootData.Authenticated || authBootData.RuntimeOS != runtime.GOOS || authBootData.RuntimeArch != runtime.GOARCH || authBootData.GoVersion != runtime.Version() {
+	if !authBootData.Authenticated || authBootData.PublicURL != wantPublicURL || authBootData.RuntimeOS != runtime.GOOS || authBootData.RuntimeArch != runtime.GOARCH || authBootData.GoVersion != runtime.Version() {
 		t.Fatalf("unexpected authenticated bootstrap runtime metadata: %+v", authBootData)
 	}
 
@@ -356,10 +359,11 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		t.Fatalf("GET /admin/api/keys leaked sensitive secret fields: %s", listKeysBytes)
 	}
 	var listedPayload struct {
-		Keys []store.APIKeyView `json:"keys"`
+		PublicURL string             `json:"publicUrl"`
+		Keys      []store.APIKeyView `json:"keys"`
 	}
-	if err := json.Unmarshal(listKeysBytes, &listedPayload); err != nil || len(listedPayload.Keys) != 2 {
-		t.Fatalf("decode /admin/api/keys failed: err=%v keys=%+v", err, listedPayload.Keys)
+	if err := json.Unmarshal(listKeysBytes, &listedPayload); err != nil || len(listedPayload.Keys) != 2 || listedPayload.PublicURL != wantPublicURL {
+		t.Fatalf("decode /admin/api/keys failed: err=%v publicUrl=%q want=%q keys=%+v", err, listedPayload.PublicURL, wantPublicURL, listedPayload.Keys)
 	}
 	for _, kv := range listedPayload.Keys {
 		if kv.SecretLength != len(createdProbe.Key) {
@@ -1311,6 +1315,8 @@ func TestAdminV2ArchitectureThemeAuditRouteAndAntiSlopRedlines(t *testing.T) {
 		".key-meta-row",
 		".key-secret-row",
 		".key-title-inline",
+		".key-cred-row",
+		".cred-prefix",
 		".secret-line",
 		".secret-dot",
 		"width: 1ch",
@@ -1359,10 +1365,19 @@ func TestAdminV2ArchitectureThemeAuditRouteAndAntiSlopRedlines(t *testing.T) {
 	keysSrc := fileContents[filepath.Join("views", "keys.js")]
 	for _, wantKeys := range []string{
 		`export function buildExactMaskedSecret`,
+		`export function formatServiceBaseUrl`,
+		`export function resolveSnippetEndpointMeta`,
+		`resolveServiceBaseUrl`,
 		`key-meta-row`,
 		`key-secret-row`,
 		`key-secret-cell`,
 		`key-title-inline`,
+		`key-cred-row`,
+		`cred-prefix`,
+		`keys.urlPrefix`,
+		`keys.apiKeyPrefix`,
+		`keys.copyUrlTitle`,
+		`keys.copiedUrlToast`,
 		`secret-line`,
 		`secret-dot`,
 		`api.revealKey(`,
@@ -1374,7 +1389,7 @@ func TestAdminV2ArchitectureThemeAuditRouteAndAntiSlopRedlines(t *testing.T) {
 			t.Fatalf("views/keys.js missing required secret/snippet token %q", wantKeys)
 		}
 	}
-	for _, unwantedKeys := range []string{`<th>密钥</th>`, `secret-pill`} {
+	for _, unwantedKeys := range []string{`<th>密钥</th>`, `secret-pill`, `key-secret-cell nowrap`} {
 		if strings.Contains(keysSrc, unwantedKeys) {
 			t.Fatalf("views/keys.js must not contain legacy %q", unwantedKeys)
 		}
@@ -1384,10 +1399,15 @@ func TestAdminV2ArchitectureThemeAuditRouteAndAntiSlopRedlines(t *testing.T) {
 		if absErr != nil {
 			t.Fatalf("filepath.Abs(keys.js): %v", absErr)
 		}
+		i18nModuleAbs, i18nErr := filepath.Abs(filepath.Join(adminBase, "i18n.js"))
+		if i18nErr != nil {
+			t.Fatalf("filepath.Abs(i18n.js): %v", i18nErr)
+		}
 		parityScript := `
 import assert from 'node:assert';
 import { pathToFileURL } from 'node:url';
 const mod = await import(pathToFileURL(process.env.KEYS_JS_PATH).href);
+const i18n = await import(pathToFileURL(process.env.I18N_JS_PATH).href);
 const m47 = mod.buildExactMaskedSecret('agc_AbCd', '9xYz', 'agc_AbCd••••••••9xYz', 47);
 assert.strictEqual(m47.totalLen, 47);
 assert.strictEqual(m47.hiddenCount, 35);
@@ -1399,11 +1419,39 @@ assert.strictEqual([...mEnv.text].length, 38);
 const mShort = mod.buildExactMaskedSecret('abcd', '', 'abcd••••••••', 4);
 assert.strictEqual(mShort.totalLen, 4);
 assert.strictEqual([...mShort.text].length, 4);
+
+const pubSample = ['https:', '', 'chrome.ange.invalid:4433', ''].join('/');
+const lanSample = ['http:', '', '192.168.1.20:8080', ''].join('/');
+assert.strictEqual(mod.formatServiceBaseUrl(pubSample, lanSample), ['https:', '', 'chrome.ange.invalid:4433'].join('/'));
+assert.strictEqual(mod.formatServiceBaseUrl('', lanSample), ['http:', '', '192.168.1.20:8080'].join('/'));
+assert.ok(!mod.formatServiceBaseUrl(pubSample, lanSample).endsWith('/api'));
+const metaPub = mod.resolveSnippetEndpointMeta(mod.formatServiceBaseUrl(pubSample, lanSample), lanSample, '192.168.1.20:8080');
+assert.strictEqual(metaPub.origin, ['https:', '', 'chrome.ange.invalid:4433'].join('/'));
+assert.strictEqual(metaPub.host, 'chrome.ange.invalid:4433');
+const metaFallback = mod.resolveSnippetEndpointMeta('not a url', lanSample, '192.168.1.20:8080');
+assert.strictEqual(metaFallback.origin, ['http:', '', '192.168.1.20:8080'].join('/'));
+assert.strictEqual(metaFallback.host, '192.168.1.20:8080');
+
+i18n.setLangMode('zh-CN', false);
+assert.strictEqual(i18n.t('keys.urlPrefix'), 'URL:');
+assert.strictEqual(i18n.t('keys.apiKeyPrefix'), 'API Key:');
+assert.strictEqual(i18n.t('keys.copyUrlTitle'), '复制服务地址');
+assert.strictEqual(i18n.t('keys.copiedUrlToast'), '已复制服务地址');
+i18n.setLangMode('zh-TW', false);
+assert.strictEqual(i18n.t('keys.urlPrefix'), 'URL:');
+assert.strictEqual(i18n.t('keys.apiKeyPrefix'), 'API Key:');
+assert.strictEqual(i18n.t('keys.copyUrlTitle'), '複製服務位址');
+assert.strictEqual(i18n.t('keys.copiedUrlToast'), '已複製服務位址');
+i18n.setLangMode('en', false);
+assert.strictEqual(i18n.t('keys.urlPrefix'), 'URL:');
+assert.strictEqual(i18n.t('keys.apiKeyPrefix'), 'API Key:');
+assert.strictEqual(i18n.t('keys.copyUrlTitle'), 'Copy service URL');
+assert.strictEqual(i18n.t('keys.copiedUrlToast'), 'Copied service URL');
 `
 		cmd := exec.Command(nodeBin, "--input-type=module", "-e", parityScript)
-		cmd.Env = append(os.Environ(), "KEYS_JS_PATH="+keysModuleAbs)
+		cmd.Env = append(os.Environ(), "KEYS_JS_PATH="+keysModuleAbs, "I18N_JS_PATH="+i18nModuleAbs)
 		if out, runErr := cmd.CombinedOutput(); runErr != nil {
-			t.Fatalf("buildExactMaskedSecret Node verification failed: %v\n%s", runErr, string(out))
+			t.Fatalf("buildExactMaskedSecret & serviceBaseUrl Node verification failed: %v\n%s", runErr, string(out))
 		}
 	}
 	auditSrc := fileContents[filepath.Join("views", "audit.js")]

@@ -208,6 +208,7 @@ func TestEndToEndTicketWakeSSECDPWebSocketAndSleep(t *testing.T) {
 		APISecret:              apiSecret,
 		SessionSecret:          sessSecret,
 		StandalonePasswordHash: standaloneHash,
+		DefaultUIMode:          config.UIModeStandard,
 	}
 
 	dockerCli, err := dockerctl.NewClientWithDialer(cfg.DockerAddr, cfg.DockerAPIVersion, routerDial)

@@ -37,6 +37,39 @@ export function buildExactMaskedSecret(prefix, suffix, masked, secretLength) {
   };
 }
 
+export function formatServiceBaseUrl(configuredPublicUrl, fallbackOrigin = '') {
+  const configured = typeof configuredPublicUrl === 'string' ? configuredPublicUrl.trim() : '';
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  const fallback = typeof fallbackOrigin === 'string' ? fallbackOrigin.trim() : '';
+  return fallback.replace(/\/+$/, '');
+}
+
+export function resolveSnippetEndpointMeta(baseUrl, fallbackOrigin = '', fallbackHost = '') {
+  const cleanFallbackOrigin = String(fallbackOrigin || '').trim().replace(/\/+$/, '');
+  const cleanFallbackHost = String(fallbackHost || '').trim();
+  const candidate = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host) {
+        const pathPrefix = parsed.pathname && parsed.pathname !== '/'
+          ? parsed.pathname.replace(/\/+$/, '')
+          : '';
+        return {
+          origin: `${parsed.origin}${pathPrefix}`,
+          host: parsed.host,
+        };
+      }
+    } catch (_) {}
+  }
+  return {
+    origin: cleanFallbackOrigin,
+    host: cleanFallbackHost,
+  };
+}
+
 const getPresets = () => [
   {
     id: 'panel',
@@ -101,6 +134,16 @@ export function renderKeysView(container, ctx) {
   let searchQuery = '';
   let selectedKey = null;
   let snippetTab = 'panel';
+  let configuredPublicUrl = (ctx.bootstrap && typeof ctx.bootstrap.publicUrl === 'string')
+    ? ctx.bootstrap.publicUrl.trim()
+    : '';
+
+  const resolveServiceBaseUrl = () => formatServiceBaseUrl(
+    configuredPublicUrl,
+    (typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string')
+      ? window.location.origin
+      : '',
+  );
 
   // Map<id, { plain: string, expiresAtMs: number }>
   const revealedMap = new Map();
@@ -199,8 +242,9 @@ export function renderKeysView(container, ctx) {
   syncTopbar();
 
   const buildSnippetText = (tokenValue) => {
-    const origin = window.location.origin;
-    const host = window.location.host;
+    const fallbackOrigin = (typeof window !== 'undefined' && window.location && window.location.origin) || '';
+    const fallbackHost = (typeof window !== 'undefined' && window.location && window.location.host) || '';
+    const { origin, host } = resolveSnippetEndpointMeta(resolveServiceBaseUrl(), fallbackOrigin, fallbackHost);
     const tok = tokenValue || (selectedKey ? selectedKey.masked : 'agc_your_api_key_here');
 
     if (snippetTab === 'panel') {
@@ -293,7 +337,37 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
   const buildSecretRowCell = ({ id, name, prefix, suffix, masked, secretLength, sealState }) => {
     const td = document.createElement('td');
     td.colSpan = 5;
-    td.className = 'key-secret-cell nowrap';
+    td.className = 'key-secret-cell';
+
+    const credRow = document.createElement('div');
+    credRow.className = 'key-cred-row';
+
+    const serviceUrl = resolveServiceBaseUrl();
+    const urlLine = document.createElement('div');
+    urlLine.className = 'secret-line';
+
+    const urlPrefix = document.createElement('span');
+    urlPrefix.className = 'cred-prefix';
+    urlPrefix.textContent = t('keys.urlPrefix');
+
+    const urlCode = document.createElement('code');
+    urlCode.className = 'secret-code mono';
+    urlCode.textContent = serviceUrl;
+
+    const urlCopyBtn = document.createElement('button');
+    urlCopyBtn.type = 'button';
+    urlCopyBtn.className = 'icon-btn';
+    urlCopyBtn.style.width = '24px';
+    urlCopyBtn.style.height = '24px';
+    urlCopyBtn.innerHTML = icons.copy;
+    urlCopyBtn.title = t('keys.copyUrlTitle');
+    urlCopyBtn.setAttribute('aria-label', `${name}: ${t('keys.copyUrlTitle')}`);
+    urlCopyBtn.onclick = (e) => {
+      e.stopPropagation();
+      copyToClipboard(serviceUrl, t('keys.copiedUrlToast'));
+    };
+
+    urlLine.append(urlPrefix, urlCode, urlCopyBtn);
 
     const rev = revealedMap.get(id);
     const isRevealed = Boolean(rev && rev.expiresAtMs > Date.now());
@@ -302,6 +376,11 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
 
     const line = document.createElement('div');
     line.className = isRevealed ? 'secret-line is-revealed' : 'secret-line';
+
+    const keyPrefix = document.createElement('span');
+    keyPrefix.className = 'cred-prefix';
+    keyPrefix.textContent = t('keys.apiKeyPrefix');
+    line.appendChild(keyPrefix);
 
     const code = document.createElement('code');
     code.className = 'secret-code mono';
@@ -354,6 +433,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         doRevealAndMaybeCopy(id, name, 'view');
       };
     }
+    eyeBtn.setAttribute('aria-label', `${name}: ${eyeBtn.title}`);
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
@@ -376,6 +456,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         }
       };
     }
+    copyBtn.setAttribute('aria-label', `${name}: ${copyBtn.title}`);
 
     line.append(eyeBtn, copyBtn);
 
@@ -388,7 +469,8 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       line.appendChild(badge);
     }
 
-    td.appendChild(line);
+    credRow.append(urlLine, line);
+    td.appendChild(credRow);
     return td;
   };
 
@@ -645,17 +727,17 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           chromeSync: {
             allowSignin: (ov.chromeSync ? ov.chromeSync.allowSignin : eff.chromeSync?.allowSignin) ?? true,
             syncEnabled: (ov.chromeSync ? ov.chromeSync.syncEnabled : eff.chromeSync?.syncEnabled) ?? true,
-            syncExtensions: (ov.chromeSync ? ov.chromeSync.syncExtensions : eff.chromeSync?.syncExtensions) ?? true,
-            syncBookmarks: (ov.chromeSync ? ov.chromeSync.syncBookmarks : eff.chromeSync?.syncBookmarks) ?? true,
+            syncExtensions: (ov.chromeSync ? ov.chromeSync.syncExtensions : eff.chromeSync?.syncExtensions) ?? false,
+            syncBookmarks: (ov.chromeSync ? ov.chromeSync.syncBookmarks : eff.chromeSync?.syncBookmarks) ?? false,
             syncPasswords: (ov.chromeSync ? ov.chromeSync.syncPasswords : eff.chromeSync?.syncPasswords) ?? true,
-            syncHistory: (ov.chromeSync ? ov.chromeSync.syncHistory : eff.chromeSync?.syncHistory) ?? true,
-            syncTabs: (ov.chromeSync ? ov.chromeSync.syncTabs : eff.chromeSync?.syncTabs) ?? true,
+            syncHistory: (ov.chromeSync ? ov.chromeSync.syncHistory : eff.chromeSync?.syncHistory) ?? false,
+            syncTabs: (ov.chromeSync ? ov.chromeSync.syncTabs : eff.chromeSync?.syncTabs) ?? false,
             syncAutofill: (ov.chromeSync ? ov.chromeSync.syncAutofill : eff.chromeSync?.syncAutofill) ?? true,
-            syncPreferences: (ov.chromeSync ? ov.chromeSync.syncPreferences : eff.chromeSync?.syncPreferences) ?? true,
+            syncPreferences: (ov.chromeSync ? ov.chromeSync.syncPreferences : eff.chromeSync?.syncPreferences) ?? false,
           },
 
           customUiMode: ov.defaultUiMode !== undefined || ov.immersiveMethod !== undefined || ov.allowClientUiModeOverride !== undefined,
-          defaultUiMode: (ov.defaultUiMode ?? eff.defaultUiMode) === 'immersive' ? 'immersive' : 'standard',
+          defaultUiMode: (ov.defaultUiMode ?? eff.defaultUiMode ?? 'immersive') === 'immersive' ? 'immersive' : 'standard',
           immersiveMethod: normalizeMethod(ov.immersiveMethod ?? eff.immersiveMethod),
           hadCustomImmersiveMethod: ov.immersiveMethod !== undefined,
           allowClientUiModeOverride: ov.allowClientUiModeOverride ?? eff.allowClientUiModeOverride ?? true,
@@ -672,7 +754,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           extensionsTouched: hadSavedCustomExtensions,
 
           customSidebar: ov.hideSelkiesSidebar !== undefined,
-          showSidebar: !(ov.hideSelkiesSidebar ?? eff.hideSelkiesSidebar ?? false),
+          showSidebar: !(ov.hideSelkiesSidebar ?? eff.hideSelkiesSidebar ?? true),
 
           customMobileAdapt: ov.mobileAutoAdapt !== undefined,
           mobileAutoAdapt: Boolean(ov.mobileAutoAdapt ?? eff.mobileAutoAdapt ?? true),
@@ -770,7 +852,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                 <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
                   <span class="field-label">${t('keys.defaultUiMode')}</span>
                   <div class="seg-group" id="kp-ui-seg">
-                    <button type="button" class="seg-btn" data-uimode="immersive">${t('mode.immersiveSlash')}</button>
+                    <button type="button" class="seg-btn is-active" data-uimode="immersive">${t('mode.immersiveSlash')}</button>
                     <button type="button" class="seg-btn" data-uimode="standard">${t('mode.standard')}</button>
                   </div>
                 </div>
@@ -893,7 +975,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                     <div style="font-size:13px;font-weight:500;">${t('keys.showSidebar')}</div>
                     <p class="field-hint">${t('keys.showSidebarHint')}</p>
                   </div>
-                  <button type="button" class="switch" id="kp-show-sidebar" role="switch" aria-checked="true"></button>
+                  <button type="button" class="switch" id="kp-show-sidebar" role="switch" aria-checked="false"></button>
                 </div>
               </div>
             </div>
@@ -1068,11 +1150,11 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                 <div class="policy-sync-grid">
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncExtFull')}</span>
-                    <button type="button" class="switch" data-sync-key="syncExtensions" role="switch" aria-checked="true"></button>
+                    <button type="button" class="switch" data-sync-key="syncExtensions" role="switch" aria-checked="false"></button>
                   </div>
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncBookmarksShort')}</span>
-                    <button type="button" class="switch" data-sync-key="syncBookmarks" role="switch" aria-checked="true"></button>
+                    <button type="button" class="switch" data-sync-key="syncBookmarks" role="switch" aria-checked="false"></button>
                   </div>
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncPasswordsShort')}</span>
@@ -1080,11 +1162,11 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                   </div>
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncHistoryFull')}</span>
-                    <button type="button" class="switch" data-sync-key="syncHistory" role="switch" aria-checked="true"></button>
+                    <button type="button" class="switch" data-sync-key="syncHistory" role="switch" aria-checked="false"></button>
                   </div>
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncTabsShort')}</span>
-                    <button type="button" class="switch" data-sync-key="syncTabs" role="switch" aria-checked="true"></button>
+                    <button type="button" class="switch" data-sync-key="syncTabs" role="switch" aria-checked="false"></button>
                   </div>
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncAutofillFull')}</span>
@@ -1092,7 +1174,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                   </div>
                   <div class="stream-switch-item" data-kp-sync-row>
                     <span style="font-size:12.5px;">${t('keys.syncPrefsFull')}</span>
-                    <button type="button" class="switch" data-sync-key="syncPreferences" role="switch" aria-checked="true"></button>
+                    <button type="button" class="switch" data-sync-key="syncPreferences" role="switch" aria-checked="false"></button>
                   </div>
                 </div>
               </div>
@@ -2097,6 +2179,12 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
     try {
       const data = await api.listKeys();
       if (disposed) return;
+      if (typeof data.publicUrl === 'string') {
+        configuredPublicUrl = data.publicUrl.trim();
+        if (ctx.bootstrap && typeof ctx.bootstrap === 'object') {
+          ctx.bootstrap.publicUrl = data.publicUrl;
+        }
+      }
       allKeys = Array.isArray(data.keys) ? data.keys : [];
       envKey = data.envKey || {
         configured: Boolean(data.envKeyConfigured),

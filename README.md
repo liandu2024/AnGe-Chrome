@@ -269,7 +269,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `ANGE_CHROME_GATEWAY_CONTAINER` | `ange-chrome-gateway` | 否 | 网关容器名称，供宿主机挂载探测使用。仅在宿主机直接运行网关时显式设为空字符串，使用本地数据目录。 |
 | `ANGE_CHROME_POOL_NETWORK` | `ange-chrome-net` | 否 | 网关与动态用户浏览器容器互通的 Docker 桥接网络名称 |
 | `ANGE_CHROME_MAX_ACTIVE_BROWSERS` | `2` | 否 | 初始最大并发运行浏览器容器数（范围 `1..16`，可在 `/admin` 热更新） |
-| `ANGE_CHROME_DEFAULT_UI_MODE` | `standard` | 否 | 初始默认界面模式：`standard` 或 `immersive`（可在 `/admin` 全局或按 Key 覆盖） |
+| `ANGE_CHROME_DEFAULT_UI_MODE` | `immersive` | 否 | 初始默认界面模式：`immersive` 或 `standard`（可在 `/admin` 全局或按 Key 覆盖） |
 | `ANGE_CHROME_LISTEN` | `:8080` | 否 | 网关容器内 HTTP 监听地址 |
 | `ANGE_CHROME_TLS_LISTEN` | 空（Compose 设 `:8443`） | 否 | 内置 HTTPS 监听地址（强制 HTTP/1.1 以兼容 WebSocket Upgrade） |
 | `ANGE_CHROME_TLS_CERT` / `ANGE_CHROME_TLS_KEY` | 空 | 否 | 自定义 TLS 证书与私钥路径；留空时自动在内存生成 ECDSA P-256 自签证书 |

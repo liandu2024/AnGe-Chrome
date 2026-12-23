@@ -200,7 +200,10 @@ func NewPoolManager(opts PoolOptions) (*PoolManager, error) {
 	if maxAct > store.MaxMaxActiveBrowsers {
 		maxAct = store.MaxMaxActiveBrowsers
 	}
-	defMode, _ := store.NormalizeUIMode(rt.DefaultUIMode, store.UIModeStandard)
+	defMode, _ := store.NormalizeUIMode(rt.DefaultUIMode, store.UIModeImmersive)
+	if rt.ImmersiveShellDisabled && defMode == store.UIModeImmersive {
+		defMode = store.UIModeStandard
+	}
 
 	p := &PoolManager{
 		cfg:              opts.Config,
@@ -266,7 +269,7 @@ func (p *PoolManager) UpdateRuntimeSettings(rt store.RuntimeSettings) {
 	if maxAct > store.MaxMaxActiveBrowsers {
 		maxAct = store.MaxMaxActiveBrowsers
 	}
-	defMode, _ := store.NormalizeUIMode(rt.DefaultUIMode, store.UIModeStandard)
+	defMode, _ := store.NormalizeUIMode(rt.DefaultUIMode, store.UIModeImmersive)
 	if rt.ImmersiveShellDisabled && defMode == store.UIModeImmersive {
 		defMode = store.UIModeStandard
 	}
@@ -1245,7 +1248,10 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 	eff := p.store.ResolveEffectivePolicy(id.Namespace)
 	cleanMode, modeErr := store.NormalizeUIMode(uiMode, eff.DefaultUIMode)
 	if modeErr != nil {
-		cleanMode = store.UIModeStandard
+		cleanMode = eff.DefaultUIMode
+		if cleanMode != store.UIModeStandard && cleanMode != store.UIModeImmersive {
+			cleanMode = store.UIModeImmersive
+		}
 	}
 	wantKiosk := cleanMode == store.UIModeImmersive && store.NormalizeImmersiveMethod(eff.ImmersiveMethod) == store.ImmersiveMethodKiosk
 	kioskEnv := "false"

@@ -269,7 +269,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		PoolEnabled:         true,
 		PoolNetwork:         getStr("POOL_NETWORK", "ange-chrome-net"),
 		MaxActiveBrowsers:   DefaultMaxActiveBrowsers,
-		DefaultUIMode:       strings.ToLower(getStr("DEFAULT_UI_MODE", UIModeStandard)),
+		DefaultUIMode:       strings.ToLower(getStr("DEFAULT_UI_MODE", UIModeImmersive)),
 		HostDataDir:         getStr("HOST_DATA_DIR", ""),
 		HostFontsDir:        getStr("HOST_FONTS_DIR", ""),
 		HostInitDir:         getStr("HOST_INIT_DIR", ""),

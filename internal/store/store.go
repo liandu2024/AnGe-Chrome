@@ -367,19 +367,19 @@ type ChromeSyncSettings struct {
 	SyncPreferences bool `json:"syncPreferences"` // false -> "preferences", "themes"
 }
 
-// DefaultChromeSyncSettings returns the default ChromeSyncSettings with all sign-in & sync categories enabled.
+// DefaultChromeSyncSettings returns the default ChromeSyncSettings with sign-in, sync, passwords, and autofill enabled.
 func DefaultChromeSyncSettings() ChromeSyncSettings {
 	return ChromeSyncSettings{
 		Configured:      true,
 		AllowSignin:     true,
 		SyncEnabled:     true,
-		SyncExtensions:  true,
-		SyncBookmarks:   true,
+		SyncExtensions:  false,
+		SyncBookmarks:   false,
 		SyncPasswords:   true,
-		SyncHistory:     true,
-		SyncTabs:        true,
+		SyncHistory:     false,
+		SyncTabs:        false,
 		SyncAutofill:    true,
-		SyncPreferences: true,
+		SyncPreferences: false,
 	}
 }
 
@@ -465,14 +465,15 @@ type RuntimeSettings struct {
 	AllowedProbeProxies    []string `json:"allowedProbeProxies"`
 	StandaloneLoginEnabled bool     `json:"standaloneLoginEnabled"`
 	ImmersiveShellDisabled bool     `json:"immersiveShellDisabled,omitempty"`
-	HideSelkiesSidebar     bool     `json:"hideSelkiesSidebar,omitempty"`
-	DefaultUIMode          string   `json:"defaultUiMode,omitempty"`
-	ImmersiveMethod        string   `json:"immersiveMethod"`
-	NewTabMediaPolicy      string   `json:"newTabMediaPolicy"`
-	ScrollbarStyle         string   `json:"scrollbarStyle"`
-	FontFallback           string   `json:"fontFallback"`
-	FontRevision           int64    `json:"fontRevision,omitempty"`
-	MobileAutoAdapt        bool     `json:"mobileAutoAdapt"`
+	HideSelkiesSidebar     bool     `json:"hideSelkiesSidebar"`
+	hideSelkiesSidebarSet  bool
+	DefaultUIMode          string `json:"defaultUiMode,omitempty"`
+	ImmersiveMethod        string `json:"immersiveMethod"`
+	NewTabMediaPolicy      string `json:"newTabMediaPolicy"`
+	ScrollbarStyle         string `json:"scrollbarStyle"`
+	FontFallback           string `json:"fontFallback"`
+	FontRevision           int64  `json:"fontRevision,omitempty"`
+	MobileAutoAdapt        bool   `json:"mobileAutoAdapt"`
 	mobileAutoAdaptSet     bool
 	UILang                 string `json:"uiLang"`
 	UIRadius               int    `json:"uiRadius"`
@@ -484,18 +485,29 @@ type RuntimeSettings struct {
 	Updates                UpdateSettings           `json:"updates"`
 }
 
-// DefaultRuntimeSettings returns the baseline RuntimeSettings with AllowNotifications disabled by default.
+// DefaultRuntimeSettings returns the baseline RuntimeSettings with immersive UI mode, hidden Selkies sidebar, and disabled notifications.
 func DefaultRuntimeSettings() RuntimeSettings {
 	return normalizeDefaultSettings(RuntimeSettings{
-		AllowNotifications: false,
-		ScrollbarStyle:     ScrollbarStyleOverlay,
-		FontFallback:       DefaultFontFallback,
-		MobileAutoAdapt:    true,
-		mobileAutoAdaptSet: true,
-		UILang:             UILangAuto,
-		UIRadius:           DefaultUIRadius,
-		uiRadiusSet:        true,
+		AllowNotifications:    false,
+		HideSelkiesSidebar:    true,
+		hideSelkiesSidebarSet: true,
+		DefaultUIMode:         UIModeImmersive,
+		ImmersiveMethod:       ImmersiveMethodApp,
+		ScrollbarStyle:        ScrollbarStyleOverlay,
+		FontFallback:          DefaultFontFallback,
+		MobileAutoAdapt:       true,
+		mobileAutoAdaptSet:    true,
+		UILang:                UILangAuto,
+		UIRadius:              DefaultUIRadius,
+		uiRadiusSet:           true,
 	}, false)
+}
+
+// WithHideSelkiesSidebar explicitly sets HideSelkiesSidebar (including false to show sidebar) on a Go struct literal.
+func (r RuntimeSettings) WithHideSelkiesSidebar(v bool) RuntimeSettings {
+	r.HideSelkiesSidebar = v
+	r.hideSelkiesSidebarSet = true
+	return r
 }
 
 // WithUIRadius explicitly sets UIRadius (including 0px sharp corners) on a Go struct literal.
@@ -505,22 +517,25 @@ func (r RuntimeSettings) WithUIRadius(v int) RuntimeSettings {
 	return r
 }
 
-// UnmarshalJSON defaults MobileAutoAdapt to true and UIRadius to 16 when omitted in legacy state.json or partial
-// JSON payloads, while preserving explicit "mobileAutoAdapt": false and "uiRadius": 0 values.
+// UnmarshalJSON defaults HideSelkiesSidebar to true, MobileAutoAdapt to true, and UIRadius to 16 when omitted in legacy state.json
+// or partial JSON payloads, while preserving explicit "hideSelkiesSidebar": false, "mobileAutoAdapt": false, and "uiRadius": 0 values.
 func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	type rawRuntimeSettings RuntimeSettings
 	tmp := rawRuntimeSettings{
-		MobileAutoAdapt: true,
-		UIRadius:        DefaultUIRadius,
+		HideSelkiesSidebar: true,
+		MobileAutoAdapt:    true,
+		UIRadius:           DefaultUIRadius,
 	}
 	if err := json.Unmarshal(data, &tmp); err != nil {
 		return err
 	}
 	var rawFields map[string]json.RawMessage
 	_ = json.Unmarshal(data, &rawFields)
+	_, hasHideSelkiesSidebar := rawFields["hideSelkiesSidebar"]
 	_, hasMobileAutoAdapt := rawFields["mobileAutoAdapt"]
 	_, hasUIRadius := rawFields["uiRadius"]
 	*r = RuntimeSettings(tmp)
+	r.hideSelkiesSidebarSet = hasHideSelkiesSidebar
 	r.mobileAutoAdaptSet = hasMobileAutoAdapt
 	r.uiRadiusSet = hasUIRadius
 	return nil
@@ -750,6 +765,8 @@ func NewFromConfig(cfg *config.Config) (*Store, error) {
 			ProbeMaxConcurrency:    cfg.ProbeMaxConcurrency,
 			AllowedProbeProxies:    proxies,
 			StandaloneLoginEnabled: cfg.StandalonePasswordHash != "",
+			HideSelkiesSidebar:     true,
+			hideSelkiesSidebarSet:  true,
 			DefaultUIMode:          cfg.DefaultUIMode,
 			ImmersiveMethod:        ImmersiveMethodApp,
 			MobileAutoAdapt:        true,
@@ -784,11 +801,22 @@ func normalizeDefaultSettings(in RuntimeSettings, envHasPwd bool) RuntimeSetting
 	if envHasPwd {
 		in.StandaloneLoginEnabled = true
 	}
-	if mode, err := NormalizeUIMode(in.DefaultUIMode, UIModeStandard); err == nil {
+	fallbackUIMode := UIModeImmersive
+	if in.ImmersiveShellDisabled {
+		fallbackUIMode = UIModeStandard
+	}
+	if mode, err := NormalizeUIMode(in.DefaultUIMode, fallbackUIMode); err == nil {
 		in.DefaultUIMode = mode
 	} else {
+		in.DefaultUIMode = fallbackUIMode
+	}
+	if in.ImmersiveShellDisabled && in.DefaultUIMode == UIModeImmersive {
 		in.DefaultUIMode = UIModeStandard
 	}
+	if !in.hideSelkiesSidebarSet && !in.HideSelkiesSidebar {
+		in.HideSelkiesSidebar = true
+	}
+	in.hideSelkiesSidebarSet = true
 	in.ImmersiveMethod = NormalizeImmersiveMethod(in.ImmersiveMethod)
 	in.NewTabMediaPolicy = NormalizeNewTabMediaPolicy(in.NewTabMediaPolicy)
 	in.ScrollbarStyle = NormalizeScrollbarStyle(in.ScrollbarStyle)
@@ -923,11 +951,15 @@ func (s *Store) loadOrInitStateFile() error {
 	if mode, err := NormalizeUIMode(loaded.Settings.DefaultUIMode, s.opts.DefaultSettings.DefaultUIMode); err == nil {
 		loaded.Settings.DefaultUIMode = mode
 	} else {
-		loaded.Settings.DefaultUIMode = UIModeStandard
+		loaded.Settings.DefaultUIMode = UIModeImmersive
 	}
 	if loaded.Settings.ImmersiveShellDisabled && loaded.Settings.DefaultUIMode == UIModeImmersive {
 		loaded.Settings.DefaultUIMode = UIModeStandard
 	}
+	if !loaded.Settings.hideSelkiesSidebarSet && !loaded.Settings.HideSelkiesSidebar {
+		loaded.Settings.HideSelkiesSidebar = true
+	}
+	loaded.Settings.hideSelkiesSidebarSet = true
 	loaded.Settings.ImmersiveMethod = NormalizeImmersiveMethod(loaded.Settings.ImmersiveMethod)
 	loaded.Settings.NewTabMediaPolicy = NormalizeNewTabMediaPolicy(loaded.Settings.NewTabMediaPolicy)
 	loaded.Settings.ScrollbarStyle = NormalizeScrollbarStyle(loaded.Settings.ScrollbarStyle)
@@ -1804,7 +1836,11 @@ func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
 	} else if in.MaxActiveBrowsers < MinMaxActiveBrowsers || in.MaxActiveBrowsers > MaxMaxActiveBrowsers {
 		return in, fmt.Errorf("maxActiveBrowsers must be between %d and %d", MinMaxActiveBrowsers, MaxMaxActiveBrowsers)
 	}
-	cleanUIMode, err := NormalizeUIMode(in.DefaultUIMode, UIModeStandard)
+	fallbackUIMode := UIModeImmersive
+	if in.ImmersiveShellDisabled {
+		fallbackUIMode = UIModeStandard
+	}
+	cleanUIMode, err := NormalizeUIMode(in.DefaultUIMode, fallbackUIMode)
 	if err != nil {
 		return in, err
 	}
@@ -1812,6 +1848,10 @@ func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
 	if in.DefaultUIMode == UIModeImmersive {
 		in.ImmersiveShellDisabled = false
 	}
+	if !in.hideSelkiesSidebarSet && !in.HideSelkiesSidebar {
+		in.HideSelkiesSidebar = true
+	}
+	in.hideSelkiesSidebarSet = true
 	if strings.TrimSpace(in.ImmersiveMethod) == "" {
 		in.ImmersiveMethod = ImmersiveMethodApp
 	} else {
@@ -1930,7 +1970,18 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 		} else if prev.DefaultUIMode == UIModeImmersive || prev.DefaultUIMode == UIModeStandard {
 			in.DefaultUIMode = prev.DefaultUIMode
 		} else {
-			in.DefaultUIMode = UIModeStandard
+			in.DefaultUIMode = UIModeImmersive
+		}
+	}
+	if !in.hideSelkiesSidebarSet {
+		if in.HideSelkiesSidebar {
+			in.hideSelkiesSidebarSet = true
+		} else if prev.hideSelkiesSidebarSet {
+			in.HideSelkiesSidebar = prev.HideSelkiesSidebar
+			in.hideSelkiesSidebarSet = true
+		} else {
+			in.HideSelkiesSidebar = true
+			in.hideSelkiesSidebarSet = true
 		}
 	}
 	if strings.TrimSpace(in.ImmersiveMethod) == "" {

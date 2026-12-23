@@ -155,6 +155,7 @@ func New(deps Dependencies) (*Server, error) {
 				ProbeMaxConcurrency:    deps.Config.ProbeMaxConcurrency,
 				AllowedProbeProxies:    append([]string(nil), deps.Config.AllowedProbeProxies...),
 				StandaloneLoginEnabled: deps.Config.StandalonePasswordHash != "",
+				HideSelkiesSidebar:     true,
 				DefaultUIMode:          deps.Config.DefaultUIMode,
 				MobileAutoAdapt:        true,
 				MaxActiveBrowsers:      deps.Config.MaxActiveBrowsers,

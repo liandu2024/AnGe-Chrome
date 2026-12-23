@@ -548,9 +548,9 @@ func (s *Store) GetWorkspaceBySlug(slug string) (WorkspaceRecord, bool) {
 			}
 		}
 		sw := StandaloneWorkspace()
-		defMode := s.state.Settings.DefaultUIMode
-		if defMode != UIModeImmersive {
-			defMode = UIModeStandard
+		defMode := UIModeStandard
+		if s.state.Settings.DefaultUIMode == UIModeImmersive && !s.state.Settings.ImmersiveShellDisabled {
+			defMode = UIModeImmersive
 		}
 		return WorkspaceRecord{
 			WorkspaceKey:  sw.WorkspaceKey,
@@ -630,9 +630,9 @@ func (s *Store) RevokeWorkspaceSessions(id WorkspaceIdentity) (WorkspaceRecord, 
 
 	rec, exists := s.state.Workspaces[id.WorkspaceKey]
 	if !exists {
-		defaultMode := s.state.Settings.DefaultUIMode
-		if defaultMode != UIModeImmersive {
-			defaultMode = UIModeStandard
+		defaultMode := UIModeStandard
+		if s.state.Settings.DefaultUIMode == UIModeImmersive && !s.state.Settings.ImmersiveShellDisabled {
+			defaultMode = UIModeImmersive
 		}
 		rec = WorkspaceRecord{
 			WorkspaceKey:  id.WorkspaceKey,

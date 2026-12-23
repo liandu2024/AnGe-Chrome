@@ -77,6 +77,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ProbeMaxConcurrency != 2 {
 		t.Errorf("ProbeMaxConcurrency = %d, want 2", cfg.ProbeMaxConcurrency)
 	}
+	if cfg.DefaultUIMode != UIModeImmersive {
+		t.Errorf("DefaultUIMode = %q, want %q", cfg.DefaultUIMode, UIModeImmersive)
+	}
 	if !cfg.AllowPrivateURLs || !cfg.TrustProxy || cfg.InsecureCookie {
 		t.Errorf("unexpected boolean defaults: AllowPrivateURLs=%v TrustProxy=%v InsecureCookie=%v",
 			cfg.AllowPrivateURLs, cfg.TrustProxy, cfg.InsecureCookie)

@@ -402,7 +402,7 @@ export function renderSettingsView(container, ctx) {
     ? clampUIRadius(bootstrap.uiRadius)
     : DEFAULT_UI_RADIUS;
 
-  let defaultUiMode = 'standard';
+  let defaultUiMode = 'immersive';
   let immersiveMethod = 'app';
   let newTabMediaPolicy = 'pause';
   let scrollbarStyle = 'overlay';
@@ -413,7 +413,7 @@ export function renderSettingsView(container, ctx) {
   let allowPrivateUrls = true;
   let allowNotifications = false;
   let standaloneLoginEnabled = false;
-  let showSelkiesSidebar = true;
+  let showSelkiesSidebar = false;
   let mobileAutoAdapt = true;
   let allowedProxies = [];
 
@@ -425,13 +425,13 @@ export function renderSettingsView(container, ctx) {
   let chromeSync = {
     allowSignin: true,
     syncEnabled: true,
-    syncExtensions: true,
-    syncBookmarks: true,
+    syncExtensions: false,
+    syncBookmarks: false,
     syncPasswords: true,
-    syncHistory: true,
-    syncTabs: true,
+    syncHistory: false,
+    syncTabs: false,
     syncAutofill: true,
-    syncPreferences: true,
+    syncPreferences: false,
   };
 
   let chromeExtensions = defaultChromeExtensionsList();
@@ -551,8 +551,8 @@ export function renderSettingsView(container, ctx) {
             </div>
             <div class="setting-ctrl">
               <div class="seg-group" id="st-ui-mode-seg" role="radiogroup" data-i18n-aria="st.defaultUiName">
-                <button type="button" class="seg-btn" data-uimode="immersive" data-i18n="mode.immersiveSlash"></button>
-                <button type="button" class="seg-btn is-active" data-uimode="standard" data-i18n="mode.standard"></button>
+                <button type="button" class="seg-btn is-active" data-uimode="immersive" data-i18n="mode.immersiveSlash"></button>
+                <button type="button" class="seg-btn" data-uimode="standard" data-i18n="mode.standard"></button>
               </div>
             </div>
           </div>
@@ -627,7 +627,7 @@ export function renderSettingsView(container, ctx) {
               <div class="setting-desc" data-i18n="st.showSidebarDesc"></div>
             </div>
             <div class="setting-ctrl">
-              <button type="button" class="switch" id="st-show-sidebar" role="switch" aria-checked="true"></button>
+              <button type="button" class="switch" id="st-show-sidebar" role="switch" aria-checked="false"></button>
             </div>
           </div>
 
@@ -1016,11 +1016,11 @@ export function renderSettingsView(container, ctx) {
           <div class="stream-switch-grid" id="st-sync-items-grid">
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="keys.syncExtFull"></span>
-              <button type="button" class="switch" id="st-sync-extensions" role="switch" aria-checked="true"></button>
+              <button type="button" class="switch" id="st-sync-extensions" role="switch" aria-checked="false"></button>
             </div>
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="st.syncBookmarksFull"></span>
-              <button type="button" class="switch" id="st-sync-bookmarks" role="switch" aria-checked="true"></button>
+              <button type="button" class="switch" id="st-sync-bookmarks" role="switch" aria-checked="false"></button>
             </div>
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="st.syncPasswordsFull"></span>
@@ -1028,11 +1028,11 @@ export function renderSettingsView(container, ctx) {
             </div>
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="keys.syncHistoryFull"></span>
-              <button type="button" class="switch" id="st-sync-history" role="switch" aria-checked="true"></button>
+              <button type="button" class="switch" id="st-sync-history" role="switch" aria-checked="false"></button>
             </div>
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="st.syncTabsFull"></span>
-              <button type="button" class="switch" id="st-sync-tabs" role="switch" aria-checked="true"></button>
+              <button type="button" class="switch" id="st-sync-tabs" role="switch" aria-checked="false"></button>
             </div>
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="keys.syncAutofillFull"></span>
@@ -1040,7 +1040,7 @@ export function renderSettingsView(container, ctx) {
             </div>
             <div class="stream-switch-item" data-sync-item>
               <span style="font-size:13px;font-weight:500;" data-i18n="keys.syncPrefsFull"></span>
-              <button type="button" class="switch" id="st-sync-preferences" role="switch" aria-checked="true"></button>
+              <button type="button" class="switch" id="st-sync-preferences" role="switch" aria-checked="false"></button>
             </div>
           </div>
         </div>
@@ -2466,7 +2466,7 @@ export function renderSettingsView(container, ctx) {
     }
 
     maxActiveInput.value = String(s.maxActiveBrowsers ?? 2);
-    defaultUiMode = s.defaultUiMode === 'immersive' && !s.immersiveShellDisabled ? 'immersive' : 'standard';
+    defaultUiMode = (s.defaultUiMode ?? 'immersive') === 'immersive' && !s.immersiveShellDisabled ? 'immersive' : 'standard';
     immersiveMethod = normalizeImmersiveMethod(s.immersiveMethod);
     newTabMediaPolicy = normalizeNewTabMediaPolicy(s.newTabMediaPolicy);
     scrollbarStyle = normalizeScrollbarStyle(s.scrollbarStyle);
@@ -2482,7 +2482,7 @@ export function renderSettingsView(container, ctx) {
     allowPrivateUrls = Boolean(s.allowPrivateUrls);
     allowNotifications = Boolean(s.allowNotifications);
     standaloneLoginEnabled = Boolean(s.standaloneLoginEnabled);
-    showSelkiesSidebar = !Boolean(s.hideSelkiesSidebar);
+    showSelkiesSidebar = !(s.hideSelkiesSidebar ?? true);
     mobileAutoAdapt = s.mobileAutoAdapt !== false;
     allowedProxies = Array.isArray(s.allowedProbeProxies) ? [...s.allowedProbeProxies] : [];
 
@@ -2501,13 +2501,13 @@ export function renderSettingsView(container, ctx) {
     chromeSync = {
       allowSignin: cs.allowSignin ?? true,
       syncEnabled: cs.syncEnabled ?? true,
-      syncExtensions: cs.syncExtensions ?? true,
-      syncBookmarks: cs.syncBookmarks ?? true,
+      syncExtensions: cs.syncExtensions ?? false,
+      syncBookmarks: cs.syncBookmarks ?? false,
       syncPasswords: cs.syncPasswords ?? true,
-      syncHistory: cs.syncHistory ?? true,
-      syncTabs: cs.syncTabs ?? true,
+      syncHistory: cs.syncHistory ?? false,
+      syncTabs: cs.syncTabs ?? false,
       syncAutofill: cs.syncAutofill ?? true,
-      syncPreferences: cs.syncPreferences ?? true,
+      syncPreferences: cs.syncPreferences ?? false,
     };
     paintChromeSyncControls();
 

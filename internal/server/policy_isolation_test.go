@@ -151,6 +151,12 @@ func TestPerAPIKeyNamespaceRuntimePoliciesIsolationAndHotReload(t *testing.T) {
 		t.Fatalf("store.NewFromConfig: %v", err)
 	}
 	defer st.Close()
+	// Pin global baseline HideSelkiesSidebar=false alongside DefaultUIMode=standard so Key A's false->true->reset override check tests full transitions.
+	initBase := st.GetSettings()
+	initBase.HideSelkiesSidebar = false
+	if _, err := st.UpdateSettings(initBase, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateSettings(initBase): %v", err)
+	}
 
 	memDocker := newMemPoolDocker(hostDataRoot)
 

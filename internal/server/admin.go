@@ -198,6 +198,7 @@ func (s *Server) handleAdminBootstrap(w http.ResponseWriter, r *http.Request) {
 		"driver":                 s.driverName(),
 	}
 	if authenticated {
+		payload["publicUrl"] = s.cfg.PublicURL
 		payload["runtimeOS"] = runtime.GOOS
 		payload["runtimeArch"] = runtime.GOARCH
 		payload["goVersion"] = runtime.Version()
@@ -1141,6 +1142,7 @@ func (s *Server) handleAdminKeysRoot(w http.ResponseWriter, r *http.Request) {
 		keys, envStatus := s.store.ListAPIKeys()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"keys":               keys,
+			"publicUrl":          s.cfg.PublicURL,
 			"envKeyConfigured":   envStatus.Configured,
 			"envKeyMasked":       envStatus.Masked,
 			"envKeySecretLength": envStatus.SecretLength,

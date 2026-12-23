@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"ange-chrome/internal/config"
 )
 
 func TestSealKeyCreateReloadAndNeverOverwrite(t *testing.T) {
@@ -537,25 +539,25 @@ func TestHideSelkiesSidebarPersistenceAndRevisionIncrement(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	// Default on fresh initialization is false (sidebar visible)
+	// Default on fresh initialization is true (sidebar hidden by default)
 	cur := st.GetSettings()
-	if cur.HideSelkiesSidebar {
-		t.Fatalf("default HideSelkiesSidebar = true, want false")
+	if !cur.HideSelkiesSidebar {
+		t.Fatalf("default HideSelkiesSidebar = false, want true")
 	}
 	rev0 := cur.Stream.Revision
 
-	// 1. Toggling HideSelkiesSidebar=true increments Stream.Revision and records 侧边栏=隐藏 in audit log
-	cur.HideSelkiesSidebar = true
+	// 1. Toggling HideSelkiesSidebar=false increments Stream.Revision and records 侧边栏=显示 in audit log
+	cur.HideSelkiesSidebar = false
 	saved1, err := st.UpdateSettings(cur, "127.0.0.1")
 	if err != nil {
-		t.Fatalf("UpdateSettings(HideSelkiesSidebar=true): %v", err)
+		t.Fatalf("UpdateSettings(HideSelkiesSidebar=false): %v", err)
 	}
-	if !saved1.HideSelkiesSidebar || saved1.Stream.Revision != rev0+1 {
-		t.Fatalf("saved1 = %+v, want HideSelkiesSidebar=true Revision=%d", saved1, rev0+1)
+	if saved1.HideSelkiesSidebar || saved1.Stream.Revision != rev0+1 {
+		t.Fatalf("saved1 = %+v, want HideSelkiesSidebar=false Revision=%d", saved1, rev0+1)
 	}
 	audits := st.ListAudit(AuditCategoryControl, 5)
-	if len(audits) == 0 || !strings.Contains(audits[0].Detail, "侧边栏=隐藏") {
-		t.Fatalf("expected audit detail to include 侧边栏=隐藏, got %+v", audits)
+	if len(audits) == 0 || !strings.Contains(audits[0].Detail, "侧边栏=显示") {
+		t.Fatalf("expected audit detail to include 侧边栏=显示, got %+v", audits)
 	}
 
 	// 2. Saving again with HideSelkiesSidebar unchanged does NOT bump Stream.Revision
@@ -570,7 +572,7 @@ func TestHideSelkiesSidebarPersistenceAndRevisionIncrement(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// 3. Reload from disk preserves HideSelkiesSidebar=true and Revision
+	// 3. Reload from disk preserves explicit HideSelkiesSidebar=false (zero bounce-back!) and Revision
 	st2, err := Open(Options{DataDir: dir, FlushInterval: time.Hour})
 	if err != nil {
 		t.Fatalf("Open reload: %v", err)
@@ -578,22 +580,22 @@ func TestHideSelkiesSidebarPersistenceAndRevisionIncrement(t *testing.T) {
 	defer st2.Close()
 
 	reloaded := st2.GetSettings()
-	if !reloaded.HideSelkiesSidebar || reloaded.Stream.Revision != rev0+1 {
-		t.Fatalf("reloaded = %+v, want HideSelkiesSidebar=true Revision=%d", reloaded, rev0+1)
+	if reloaded.HideSelkiesSidebar || reloaded.Stream.Revision != rev0+1 {
+		t.Fatalf("reloaded = %+v, want HideSelkiesSidebar=false Revision=%d", reloaded, rev0+1)
 	}
 
-	// 4. Toggling back to false increments Stream.Revision again and records 侧边栏=显示
-	reloaded.HideSelkiesSidebar = false
+	// 4. Toggling back to true increments Stream.Revision again and records 侧边栏=隐藏
+	reloaded.HideSelkiesSidebar = true
 	saved2, err := st2.UpdateSettings(reloaded, "127.0.0.1")
 	if err != nil {
-		t.Fatalf("UpdateSettings(HideSelkiesSidebar=false): %v", err)
+		t.Fatalf("UpdateSettings(HideSelkiesSidebar=true): %v", err)
 	}
-	if saved2.HideSelkiesSidebar || saved2.Stream.Revision != rev0+2 {
-		t.Fatalf("saved2 = %+v, want HideSelkiesSidebar=false Revision=%d", saved2, rev0+2)
+	if !saved2.HideSelkiesSidebar || saved2.Stream.Revision != rev0+2 {
+		t.Fatalf("saved2 = %+v, want HideSelkiesSidebar=true Revision=%d", saved2, rev0+2)
 	}
 	audits2 := st2.ListAudit(AuditCategoryControl, 5)
-	if len(audits2) == 0 || !strings.Contains(audits2[0].Detail, "侧边栏=显示") {
-		t.Fatalf("expected audit detail to include 侧边栏=显示, got %+v", audits2)
+	if len(audits2) == 0 || !strings.Contains(audits2[0].Detail, "侧边栏=隐藏") {
+		t.Fatalf("expected audit detail to include 侧边栏=隐藏, got %+v", audits2)
 	}
 }
 
@@ -604,19 +606,48 @@ func TestChromeSyncSettingsBackfillPersistenceAndManagedPolicyMapping(t *testing
 		t.Fatalf("Open: %v", err)
 	}
 
-	// 1. Fresh store defaults to DefaultChromeSyncSettings() (all true)
+	// 1. Fresh store defaults to DefaultChromeSyncSettings() (only AllowSignin, SyncEnabled, SyncPasswords, SyncAutofill = true)
 	def := st.GetSettings().ChromeSync
 	if def != DefaultChromeSyncSettings() {
 		t.Fatalf("fresh ChromeSync = %+v, want %+v", def, DefaultChromeSyncSettings())
 	}
-
-	// BuildChromeManagedPolicy when all enabled -> BrowserSignin=1, SyncDisabled=false, SyncTypesListDisabled=[]
-	polAll := BuildChromeManagedPolicy(def)
-	if polAll["BrowserSignin"] != 1 || polAll["SyncDisabled"] != false {
-		t.Fatalf("polAll = %+v", polAll)
+	if !def.Configured || !def.AllowSignin || !def.SyncEnabled || !def.SyncPasswords || !def.SyncAutofill ||
+		def.SyncExtensions || def.SyncBookmarks || def.SyncHistory || def.SyncTabs || def.SyncPreferences {
+		t.Fatalf("unexpected DefaultChromeSyncSettings fields: %+v", def)
 	}
+
+	// BuildChromeManagedPolicy on DefaultChromeSyncSettings() -> disables the 5 non-password/autofill categories
+	polDef := BuildChromeManagedPolicy(def)
+	if polDef["BrowserSignin"] != 1 || polDef["SyncDisabled"] != false {
+		t.Fatalf("polDef = %+v", polDef)
+	}
+	wantDefDisabled := []string{
+		"extensions", "apps",
+		"bookmarks", "readingList",
+		"typedUrls",
+		"tabs",
+		"preferences", "themes",
+	}
+	gotDefDisabled, ok := polDef["SyncTypesListDisabled"].([]string)
+	if !ok || strings.Join(gotDefDisabled, ",") != strings.Join(wantDefDisabled, ",") {
+		t.Fatalf("default SyncTypesListDisabled = %v, want %v", polDef["SyncTypesListDisabled"], wantDefDisabled)
+	}
+
+	// BuildChromeManagedPolicy when all 7 categories are enabled -> SyncTypesListDisabled=[]
+	polAll := BuildChromeManagedPolicy(ChromeSyncSettings{
+		Configured:      true,
+		AllowSignin:     true,
+		SyncEnabled:     true,
+		SyncExtensions:  true,
+		SyncBookmarks:   true,
+		SyncPasswords:   true,
+		SyncHistory:     true,
+		SyncTabs:        true,
+		SyncAutofill:    true,
+		SyncPreferences: true,
+	})
 	if list, ok := polAll["SyncTypesListDisabled"].([]string); !ok || len(list) != 0 {
-		t.Fatalf("expected empty []string for SyncTypesListDisabled, got %#v", polAll["SyncTypesListDisabled"])
+		t.Fatalf("expected empty []string for all-enabled SyncTypesListDisabled, got %#v", polAll["SyncTypesListDisabled"])
 	}
 
 	// 2. Simulate legacy state.json without chromeSync field -> reload auto-backfills DefaultChromeSyncSettings()
@@ -650,8 +681,18 @@ func TestChromeSyncSettingsBackfillPersistenceAndManagedPolicyMapping(t *testing
 
 	// 3. Per-category mapping check across all 7 categories + audit log summary
 	cur := st2.GetSettings()
-	cur.ChromeSync.SyncExtensions = false
-	cur.ChromeSync.SyncBookmarks = false
+	cur.ChromeSync = ChromeSyncSettings{
+		Configured:      true,
+		AllowSignin:     true,
+		SyncEnabled:     true,
+		SyncExtensions:  false,
+		SyncBookmarks:   false,
+		SyncPasswords:   true,
+		SyncHistory:     true,
+		SyncTabs:        true,
+		SyncAutofill:    true,
+		SyncPreferences: true,
+	}
 	savedPartial, err := st2.UpdateSettings(cur, "127.0.0.1")
 	if err != nil {
 		t.Fatalf("UpdateSettings partial sync: %v", err)
@@ -715,5 +756,118 @@ func TestChromeSyncSettingsBackfillPersistenceAndManagedPolicyMapping(t *testing
 	reloaded := st3.GetSettings().ChromeSync
 	if !reloaded.Configured || !reloaded.AllowSignin || reloaded.SyncEnabled || reloaded.SyncPasswords {
 		t.Fatalf("reloaded ChromeSync = %+v, want AllowSignin=true SyncEnabled=false SyncPasswords=false", reloaded)
+	}
+}
+
+func TestThreeGlobalDefaultsAndZeroBounceBackPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.LoadFromLookup(func(k string) (string, bool) {
+		if k == "ANGE_CHROME_DATA_DIR" {
+			return dir, true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("config.LoadFromLookup: %v", err)
+	}
+	if cfg.DefaultUIMode != UIModeImmersive {
+		t.Fatalf("cfg.DefaultUIMode = %q, want %q", cfg.DefaultUIMode, UIModeImmersive)
+	}
+
+	st, err := NewFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewFromConfig: %v", err)
+	}
+
+	// 1. Verify all three global defaults on fresh NewFromConfig
+	if gotMode := st.DefaultUIMode(); gotMode != UIModeImmersive {
+		t.Fatalf("fresh st.DefaultUIMode() = %q, want %q", gotMode, UIModeImmersive)
+	}
+	initSettings := st.GetSettings()
+	if initSettings.DefaultUIMode != UIModeImmersive || initSettings.ImmersiveMethod != ImmersiveMethodApp || initSettings.ImmersiveShellDisabled {
+		t.Fatalf("fresh UI settings = %+v, want DefaultUIMode=immersive ImmersiveMethod=app ImmersiveShellDisabled=false", initSettings)
+	}
+	if !initSettings.HideSelkiesSidebar {
+		t.Fatalf("fresh HideSelkiesSidebar = false, want true (hidden by default)")
+	}
+	syncCfg := initSettings.ChromeSync
+	if !syncCfg.Configured || !syncCfg.AllowSignin || !syncCfg.SyncEnabled ||
+		!syncCfg.SyncPasswords || !syncCfg.SyncAutofill ||
+		syncCfg.SyncExtensions || syncCfg.SyncBookmarks || syncCfg.SyncHistory || syncCfg.SyncTabs || syncCfg.SyncPreferences {
+		t.Fatalf("fresh ChromeSync = %+v, want only AllowSignin/SyncEnabled/SyncPasswords/SyncAutofill=true", syncCfg)
+	}
+	pol := BuildChromeManagedPolicy(syncCfg)
+	wantDisabled := []string{
+		"extensions", "apps",
+		"bookmarks", "readingList",
+		"typedUrls",
+		"tabs",
+		"preferences", "themes",
+	}
+	gotDisabled, _ := pol["SyncTypesListDisabled"].([]string)
+	if strings.Join(gotDisabled, ",") != strings.Join(wantDisabled, ",") {
+		t.Fatalf("BuildChromeManagedPolicy SyncTypesListDisabled = %v, want %v", gotDisabled, wantDisabled)
+	}
+
+	// 2. Simulate admin saving DefaultUIMode="standard" and HideSelkiesSidebar=false via JSON payload (same path as PUT /admin/api/settings)
+	payload := initSettings
+	payload.DefaultUIMode = UIModeStandard
+	payload.ImmersiveShellDisabled = true
+	payload.HideSelkiesSidebar = false
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("json.Marshal(payload): %v", err)
+	}
+	if !strings.Contains(string(bodyBytes), `"hideSelkiesSidebar":false`) {
+		t.Fatalf("marshaled RuntimeSettings must explicitly include hideSelkiesSidebar:false (no omitempty), got: %s", string(bodyBytes))
+	}
+	var decoded RuntimeSettings
+	if err := json.Unmarshal(bodyBytes, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(RuntimeSettings): %v", err)
+	}
+	saved, err := st.UpdateSettings(decoded, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpdateSettings(standard + showSidebar): %v", err)
+	}
+	if saved.DefaultUIMode != UIModeStandard || saved.HideSelkiesSidebar {
+		t.Fatalf("saved settings = %+v, want DefaultUIMode=standard HideSelkiesSidebar=false", saved)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Verify raw state.json on disk explicitly persisted "hideSelkiesSidebar": false
+	stateBytes, err := os.ReadFile(filepath.Join(dir, stateFileName))
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	if !strings.Contains(string(stateBytes), `"hideSelkiesSidebar": false`) {
+		t.Fatalf("state.json missing explicit hideSelkiesSidebar: false:\n%s", string(stateBytes))
+	}
+
+	// 3. Reopen the same DataDir via NewFromConfig(cfg) (where cfg.DefaultUIMode is still "immersive" and default HideSelkiesSidebar is true)
+	stReopen, err := NewFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewFromConfig reopen: %v", err)
+	}
+	defer stReopen.Close()
+
+	if gotMode := stReopen.DefaultUIMode(); gotMode != UIModeStandard {
+		t.Fatalf("reopened st.DefaultUIMode() = %q, want %q (zero bounce-back)", gotMode, UIModeStandard)
+	}
+	reopened := stReopen.GetSettings()
+	if reopened.DefaultUIMode != UIModeStandard || reopened.HideSelkiesSidebar {
+		t.Fatalf("reopened settings = %+v, want DefaultUIMode=standard HideSelkiesSidebar=false", reopened)
+	}
+	eff := stReopen.ResolveEffectivePolicy(StandaloneNamespace)
+	if eff.DefaultUIMode != UIModeStandard || eff.HideSelkiesSidebar {
+		t.Fatalf("ResolveEffectivePolicy(standalone) = %+v, want DefaultUIMode=standard HideSelkiesSidebar=false", eff)
+	}
+	ws, err := stReopen.EnsureWorkspace(StandaloneWorkspace(), "")
+	if err != nil {
+		t.Fatalf("EnsureWorkspace(standalone): %v", err)
+	}
+	if ws.UIMode != UIModeStandard {
+		t.Fatalf("EnsureWorkspace(standalone).UIMode = %q, want %q", ws.UIMode, UIModeStandard)
 	}
 }
