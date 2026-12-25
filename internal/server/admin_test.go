@@ -219,7 +219,7 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		Version       string `json:"version"`
 	}
 	_ = json.Unmarshal(bootBytes, &bootData)
-	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.4.0" {
+	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.4.1" {
 		t.Fatalf("unexpected initial bootstrap: %+v", bootData)
 	}
 
@@ -505,25 +505,15 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		t.Fatalf("expected KEY_REVEAL in audit log, got status=%d body=%s", auditResp.StatusCode, auditBytes)
 	}
 
-	// 12. Verify OD-3 One-Click Proxy Allowlist in POST /admin/api/probe & Hot-Reload PUT /admin/api/settings
+	// 12. Verify POST /admin/api/probe allows dynamic proxyServer without allowlist & Hot-Reload PUT /admin/api/settings
 	lanProxy := "socks5://" + strings.Join([]string{"127", "0", "0", "1"}, ".") + ":1080"
-	admProbeBlocked, admProbeBlockedBytes := doAdmin(http.MethodPost, "/admin/api/probe", adminCookie, csrfHdr, map[string]any{
+	admProbeOK, admProbeOKBytes := doAdmin(http.MethodPost, "/admin/api/probe", adminCookie, csrfHdr, map[string]any{
 		"url":         googleURL,
 		"waitMs":      0,
 		"proxyServer": lanProxy,
 	})
-	if admProbeBlocked.StatusCode != http.StatusForbidden || !strings.Contains(string(admProbeBlockedBytes), "proxy_not_allowed") {
-		t.Fatalf("expected 403 proxy_not_allowed before allowlisting, got %d: %s", admProbeBlocked.StatusCode, admProbeBlockedBytes)
-	}
-
-	admProbeAddAndRun, admProbeAddBytes := doAdmin(http.MethodPost, "/admin/api/probe", adminCookie, csrfHdr, map[string]any{
-		"url":                 googleURL,
-		"waitMs":              0,
-		"proxyServer":         lanProxy,
-		"addProxyToAllowlist": true,
-	})
-	if admProbeAddAndRun.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK with addProxyToAllowlist=true, got %d: %s", admProbeAddAndRun.StatusCode, admProbeAddBytes)
+	if admProbeOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK without proxy allowlist, got %d: %s", admProbeOK.StatusCode, admProbeOKBytes)
 	}
 
 	// Hot-update settings: idleTimeoutMin=30, allowPrivateUrls=false, standaloneLoginEnabled=true

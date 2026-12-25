@@ -21,9 +21,9 @@ func TestValidateProbeProxyServerMatrix(t *testing.T) {
 	otherIP := strings.Join([]string{"10", "0", "0", "9"}, ".")
 	imdsIP := strings.Join([]string{"169", "254", "169", "254"}, ".")
 
-	// 1. Default empty allowlist denies all dynamic proxies
-	if _, err := ValidateProbeProxyServer("socks5://"+loopbackIP+":7890", nil); !errors.Is(err, ErrProbeProxyNotAllowed) {
-		t.Fatalf("expected ErrProbeProxyNotAllowed when allowlist empty, got %v", err)
+	// 1. Default empty allowlist allows all valid dynamic proxies
+	if got, err := ValidateProbeProxyServer("socks5://"+loopbackIP+":7890", nil); err != nil || got != "socks5://"+loopbackIP+":7890" {
+		t.Fatalf("expected valid proxy allowed when allowlist empty, got (%q, %v)", got, err)
 	}
 
 	allow := []string{loopbackIP, "192.168.1.0/24", "openbox.lan:7890", "*.corp.internal"}
@@ -36,23 +36,14 @@ func TestValidateProbeProxyServerMatrix(t *testing.T) {
 		{raw: joinURL("HTTP", "://", lanIP+":7891", ""), want: joinURL("http", "://", lanIP+":7891", "")},
 		{raw: "socks4://openbox.lan:7890", want: "socks4://openbox.lan:7890"},
 		{raw: joinURL("https", "://", "gw1.corp.internal:8443", ""), want: joinURL("https", "://", "gw1.corp.internal:8443", "")},
+		{raw: "socks5://" + otherIP + ":7890", want: "socks5://" + otherIP + ":7890"},
+		{raw: "socks5://openbox.lan:9999", want: "socks5://openbox.lan:9999"},
+		{raw: "socks5://proxy.example.com:1080", want: "socks5://proxy.example.com:1080"},
 	}
 	for _, tc := range validCases {
 		got, err := ValidateProbeProxyServer(tc.raw, allow)
 		if err != nil || got != tc.want {
 			t.Fatalf("ValidateProbeProxyServer(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
-		}
-	}
-
-	// Disallowed by allowlist -> ErrProbeProxyNotAllowed
-	disallowed := []string{
-		"socks5://" + otherIP + ":7890",
-		"socks5://openbox.lan:9999", // port mismatch
-		"socks5://evil.example.com:1080",
-	}
-	for _, raw := range disallowed {
-		if _, err := ValidateProbeProxyServer(raw, allow); !errors.Is(err, ErrProbeProxyNotAllowed) {
-			t.Fatalf("expected ErrProbeProxyNotAllowed for %q, got %v", raw, err)
 		}
 	}
 

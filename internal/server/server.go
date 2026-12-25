@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.0"
+	Version = "0.4.1"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -2280,7 +2280,6 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 		return
 	}
 
-	allowedProxies := pol.AllowedProbeProxies
 	var cleanProxy string
 	if strings.TrimSpace(body.ProxyServer) != "" {
 		if body.KeepTab {
@@ -2290,16 +2289,8 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 			})
 			return
 		}
-		cleanProxy, err = cdp.ValidateProbeProxyServer(body.ProxyServer, allowedProxies)
+		cleanProxy, err = cdp.ValidateProbeProxyServer(body.ProxyServer, nil)
 		if err != nil {
-			if errors.Is(err, cdp.ErrProbeProxyNotAllowed) {
-				writeJSON(w, http.StatusForbidden, map[string]any{
-					"error":     "proxy_not_allowed",
-					"proxyHost": extractProxyHostForAllowlist(body.ProxyServer),
-					"message":   err.Error(),
-				})
-				return
-			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error":   "invalid_proxy_server",
 				"message": err.Error(),
@@ -2370,7 +2361,6 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 		WaitMs:         waitMs,
 		Screenshot:     body.Screenshot,
 		ProxyServer:    cleanProxy,
-		AllowedProxies: allowedProxies,
 		KeepTab:        body.KeepTab,
 		SingleTabMode:  pol.SingleTabMode,
 		OnKeepTab: func(id string) {

@@ -348,13 +348,13 @@ func TestWorkspaceProxyAPI_VerifyBindManagedPolicyAndSleepCleanup(t *testing.T) 
 		t.Fatalf("expected 403 for read-only key, got %d", resp.StatusCode)
 	}
 
-	// 2. Disallowed proxy host -> 403 proxy_not_allowed.
+	// 2. Cloud metadata proxy host is still rejected with 400 invalid_proxy_server.
 	resp, body := doReq(openBoxPlainKey, http.MethodPut, "/api/v1/workspaces/proxy", map[string]any{
 		"userId":      "openbox-diag",
-		"proxyServer": socksPrefix + "obuser:obpass@192.168.99.1:1080",
+		"proxyServer": socksPrefix + "obuser:obpass@169.254.169.254:1080",
 	})
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "proxy_not_allowed") {
-		t.Fatalf("expected 403 proxy_not_allowed, got %d: %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "invalid_proxy_server") {
+		t.Fatalf("expected 400 invalid_proxy_server for metadata proxy, got %d: %s", resp.StatusCode, body)
 	}
 
 	// 3. Unreachable upstream -> 502 upstream_proxy_unreachable.

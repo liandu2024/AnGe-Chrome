@@ -144,9 +144,10 @@ func ValidateProbeProxyAllowlist(entries []string) error {
 	return nil
 }
 
-// ValidateProbeProxyServer validates an optional single-hop proxyServer URL (http, https, socks5, socks4)
-// and enforces matching against allowlist (empty allowlist denies all dynamic proxyServer values).
-func ValidateProbeProxyServer(rawProxy string, allowlist []string) (string, error) {
+// ValidateProbeProxyServer validates an optional single-hop proxyServer URL (http, https, socks5, socks4).
+// All syntactically valid proxy targets are allowed by default (allowlist parameter is kept only for backwards compatibility),
+// while cloud metadata, link-local, unspecified, and multicast addresses remain permanently blocked.
+func ValidateProbeProxyServer(rawProxy string, _ []string) (string, error) {
 	if rawProxy == "" {
 		return "", nil
 	}
@@ -211,43 +212,21 @@ func ValidateProbeProxyServer(rawProxy string, allowlist []string) (string, erro
 		return "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
 	}
 	if isIP {
-		// Always block cloud metadata, link-local, unspecified, and multicast IPs even if allowlist is "*".
+		// Always block cloud metadata, link-local, unspecified, and multicast IPs.
 		if err := checkIPAllowed(addr, true); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
 		}
 		hostLower = addr.String()
 	}
 
-	if len(allowlist) == 0 {
-		return "", fmt.Errorf("%w: dynamic proxyServer is disabled (configure ANGE_CHROME_ALLOWED_PROBE_PROXIES to enable)", ErrProbeProxyNotAllowed)
-	}
-
-	matched := false
-	for _, rawEntry := range allowlist {
-		entry := strings.TrimSpace(rawEntry)
-		if entry == "" {
-			continue
-		}
-		rule, err := parseProxyAllowRule(entry)
-		if err != nil {
-			continue
-		}
-		if rule.matches(hostLower, addr, isIP, port) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		return "", fmt.Errorf("%w: proxy target %s is not in ANGE_CHROME_ALLOWED_PROBE_PROXIES", ErrProbeProxyNotAllowed, net.JoinHostPort(hostLower, strconv.Itoa(port)))
-	}
-
 	return scheme + "://" + net.JoinHostPort(hostLower, strconv.Itoa(port)), nil
 }
 
 // ValidateWorkspaceUpstreamProxy validates an upstream workspace proxy URL (socks5 or http, with optional user:pass),
-// enforces cloud-metadata and allowlist policies, and returns the parsed canonical *url.URL (preserving credentials)
+// allowing all valid proxy targets by default (allowlist parameter is kept only for backwards compatibility) while
+// retaining cloud-metadata/link-local safety checks, and returns the parsed canonical *url.URL (preserving credentials)
 // alongside a credential-redacted canonical "scheme://host:port" string safe for logs and API responses.
-func ValidateWorkspaceUpstreamProxy(rawProxy string, allowlist []string) (*url.URL, string, error) {
+func ValidateWorkspaceUpstreamProxy(rawProxy string, _ []string) (*url.URL, string, error) {
 	if rawProxy == "" {
 		return nil, "", fmt.Errorf("%w: proxyServer must not be empty", ErrInvalidProbeProxy)
 	}
@@ -322,29 +301,6 @@ func ValidateWorkspaceUpstreamProxy(rawProxy string, allowlist []string) (*url.U
 			return nil, "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
 		}
 		hostLower = addr.String()
-	}
-
-	if len(allowlist) == 0 {
-		return nil, "", fmt.Errorf("%w: dynamic proxyServer is disabled (configure ANGE_CHROME_ALLOWED_PROBE_PROXIES to enable)", ErrProbeProxyNotAllowed)
-	}
-
-	matched := false
-	for _, rawEntry := range allowlist {
-		entry := strings.TrimSpace(rawEntry)
-		if entry == "" {
-			continue
-		}
-		rule, err := parseProxyAllowRule(entry)
-		if err != nil {
-			continue
-		}
-		if rule.matches(hostLower, addr, isIP, port) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		return nil, "", fmt.Errorf("%w: proxy target %s is not in ANGE_CHROME_ALLOWED_PROBE_PROXIES", ErrProbeProxyNotAllowed, net.JoinHostPort(hostLower, strconv.Itoa(port)))
 	}
 
 	canonicalHostPort := net.JoinHostPort(hostLower, strconv.Itoa(port))

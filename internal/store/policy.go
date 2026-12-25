@@ -55,7 +55,6 @@ func (p AppPolicy) IsEmpty() bool {
 		p.AllowPrivateURLs == nil &&
 		p.AllowNotifications == nil &&
 		p.SingleTabMode == nil &&
-		p.AllowedProbeProxies == nil &&
 		p.FrameAncestors == nil &&
 		p.IdleTimeoutMin == nil &&
 		p.KeepAliveMaxMin == nil
@@ -440,14 +439,6 @@ func SummarizeAppPolicy(p AppPolicy) []string {
 			summary = append(summary, "单页签:开")
 		} else {
 			summary = append(summary, "单页签:关")
-		}
-	}
-
-	if p.AllowedProbeProxies != nil {
-		if len(*p.AllowedProbeProxies) == 0 {
-			summary = append(summary, "禁探针代理")
-		} else {
-			summary = append(summary, fmt.Sprintf("代理白名单:%d项", len(*p.AllowedProbeProxies)))
 		}
 	}
 

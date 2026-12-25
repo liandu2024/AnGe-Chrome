@@ -874,3 +874,114 @@ func TestTelemetryCollector_BootstrapFailureNoDeadlockAndCanceledIgnored(t *test
 		t.Fatalf("expected user/navigation canceled request to keep FailCount=0, got %+v", snap.Domains)
 	}
 }
+
+func TestTelemetryCollector_SchemePortAndRecoveredMediaHealth(t *testing.T) {
+	tc := NewTelemetryCollector(nil)
+
+	// 1. Explicit non-standard port & scheme are captured on DomainTelemetry.
+	reqCustomPort, _ := json.Marshal(map[string]any{
+		"requestId": "req-port",
+		"timestamp": 1.0,
+		"type":      "Document",
+		"request":   map[string]any{"url": "https://panel.example.cn:4433/home"},
+	})
+	respCustomPort, _ := json.Marshal(map[string]any{
+		"requestId": "req-port",
+		"timestamp": 1.02,
+		"type":      "Document",
+		"response":  map[string]any{"url": "https://panel.example.cn:4433/home", "status": 200},
+	})
+	tc.handleRequestWillBeSent("s1", json.RawMessage(reqCustomPort))
+	tc.handleResponseReceived("s1", json.RawMessage(respCustomPort))
+
+	// 2. HTTP 206 media range abort & ERR_CACHE_OPERATION_NOT_SUPPORTED must NOT count as failures.
+	reqMedia1, _ := json.Marshal(map[string]any{
+		"requestId": "req-m1",
+		"timestamp": 2.0,
+		"type":      "Media",
+		"request":   map[string]any{"url": "https://v3-web.vod.example.com/seg1.mp4"},
+	})
+	respMedia1, _ := json.Marshal(map[string]any{
+		"requestId": "req-m1",
+		"timestamp": 2.02,
+		"type":      "Media",
+		"response":  map[string]any{"url": "https://v3-web.vod.example.com/seg1.mp4", "status": 206},
+	})
+	failMedia1, _ := json.Marshal(map[string]any{
+		"requestId": "req-m1",
+		"timestamp": 2.05,
+		"type":      "Media",
+		"errorText": "net::ERR_FAILED",
+		"canceled":  false,
+	})
+	reqMedia2, _ := json.Marshal(map[string]any{
+		"requestId": "req-m2",
+		"timestamp": 2.1,
+		"type":      "Media",
+		"request":   map[string]any{"url": "https://v3-web.vod.example.com/seg2.mp4"},
+	})
+	failMedia2, _ := json.Marshal(map[string]any{
+		"requestId": "req-m2",
+		"timestamp": 2.12,
+		"type":      "Media",
+		"errorText": "net::ERR_CACHE_OPERATION_NOT_SUPPORTED",
+		"canceled":  false,
+	})
+	tc.handleRequestWillBeSent("s1", json.RawMessage(reqMedia1))
+	tc.handleResponseReceived("s1", json.RawMessage(respMedia1))
+	tc.handleLoadingFailed("s1", json.RawMessage(failMedia1))
+	tc.handleRequestWillBeSent("s1", json.RawMessage(reqMedia2))
+	tc.handleLoadingFailed("s1", json.RawMessage(failMedia2))
+
+	// 3. Transient failure followed by healthy 206 response clears stale LastError.
+	reqRec1, _ := json.Marshal(map[string]any{
+		"requestId": "req-r1",
+		"timestamp": 3.0,
+		"type":      "Media",
+		"request":   map[string]any{"url": "http://recover.example.com/video.mp4"},
+	})
+	failRec1, _ := json.Marshal(map[string]any{
+		"requestId": "req-r1",
+		"timestamp": 3.05,
+		"type":      "Media",
+		"errorText": "net::ERR_CONNECTION_RESET",
+		"canceled":  false,
+	})
+	reqRec2, _ := json.Marshal(map[string]any{
+		"requestId": "req-r2",
+		"timestamp": 3.1,
+		"type":      "Media",
+		"request":   map[string]any{"url": "http://recover.example.com/video.mp4"},
+	})
+	respRec2, _ := json.Marshal(map[string]any{
+		"requestId": "req-r2",
+		"timestamp": 3.12,
+		"type":      "Media",
+		"response":  map[string]any{"url": "http://recover.example.com/video.mp4", "status": 206},
+	})
+	finRec2, _ := json.Marshal(map[string]any{
+		"requestId": "req-r2",
+		"timestamp": 3.15,
+	})
+	tc.handleRequestWillBeSent("s1", json.RawMessage(reqRec1))
+	tc.handleLoadingFailed("s1", json.RawMessage(failRec1))
+	tc.handleRequestWillBeSent("s1", json.RawMessage(reqRec2))
+	tc.handleResponseReceived("s1", json.RawMessage(respRec2))
+	tc.handleLoadingFinished("s1", json.RawMessage(finRec2))
+
+	snap := tc.Snapshot(0)
+	byDom := make(map[string]DomainTelemetry, len(snap.Domains))
+	for _, d := range snap.Domains {
+		byDom[d.Domain] = d
+	}
+
+	if d := byDom["panel.example.cn"]; d.Scheme != "https" || d.Port != 4433 {
+		t.Fatalf("panel.example.cn scheme/port = (%q, %d), want (https, 4433)", d.Scheme, d.Port)
+	}
+	if d := byDom["v3-web.vod.example.com"]; d.FailCount != 0 || d.LastError != "" || d.LastStatus != 206 {
+		t.Fatalf("v3-web.vod.example.com should stay healthy, got %+v", d)
+	}
+	if d := byDom["recover.example.com"]; d.Scheme != "http" || d.Port != 80 || d.LastStatus != 206 || d.LastError != "" {
+		t.Fatalf("recover.example.com should clear LastError after healthy 206, got %+v", d)
+	}
+}

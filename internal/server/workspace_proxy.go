@@ -219,17 +219,8 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 	ns := vk.EffectiveNamespace()
 	pol := s.effectivePolicy(ns)
 
-	upstreamURL, redactedUpstream, err := cdp.ValidateWorkspaceUpstreamProxy(body.ProxyServer, pol.AllowedProbeProxies)
+	upstreamURL, redactedUpstream, err := cdp.ValidateWorkspaceUpstreamProxy(body.ProxyServer, nil)
 	if err != nil {
-		if errors.Is(err, cdp.ErrProbeProxyNotAllowed) {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"ok":        false,
-				"error":     "proxy_not_allowed",
-				"proxyHost": extractProxyHostForAllowlist(body.ProxyServer),
-				"message":   err.Error(),
-			})
-			return
-		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"ok":      false,
 			"error":   "invalid_proxy_server",

@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.0</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.1</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.4.0`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.4.1`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
 网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过细粒度权限范围（`Scopes`）的 HTTP JSON API 接入。
 
@@ -84,7 +84,7 @@
 - **独立管理平面与零 CLI 初始化**：`/admin` 与 `/admin/api/*` 仅接受独立 HMAC 子密钥签名的 `ange_chrome_admin_sid` Cookie（`Path=/admin`），拒绝任何 Bearer API Key 与普通桌面会话 `ange_chrome_sid` 访问；所有写请求强制校验 `X-AnGe-Admin: 1` 头与同源 `Origin`/`Referer`。首次部署无需命令行预生成哈希，打开 `/admin` 即可通过初始化向导设置管理员口令。
 - **界面定制与多语言**：支持跟随系统 / 简体中文 / 繁體中文 / English 三语词典切换、浅色 / 深色 / 跟随系统主题切换，以及 `0px–28px` 全局界面圆角比例调节。
 - **多 API Key 细粒度鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，按 `browser:read`、`browser:launch`、`browser:control`、`browser:probe` 四项权限最小化授权。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
-- **真浏览器排错实验室与安全审计**：内置可视化排错工作台（对应开放接口 `POST /api/v1/probe`），可在无 Cookie 隔离 `BrowserContext` 中按可选白名单 `proxyServer` 测试目标 URL，采集最终重定向 URL、HTTP 状态码、远端 IP、标题与正文摘要、失败子资源、Console 报错与 PNG 网页截图，或通过 `keepTab: true` 签发 30 秒一次性 `launchPath`（`/launch?ticket=...`）转交远程 Chrome 桌面人工处理验证码；内置 500 条定长环形审计日志。
+- **真浏览器排错实验室与安全审计**：内置可视化排错工作台（对应开放接口 `POST /api/v1/probe`），可在无 Cookie 隔离 `BrowserContext` 中按可选 `proxyServer` 测试目标 URL，采集最终重定向 URL、HTTP 状态码、远端 IP、标题与正文摘要、失败子资源、Console 报错与 PNG 网页截图，或通过 `keepTab: true` 签发 30 秒一次性 `launchPath`（`/launch?ticket=...`）转交远程 Chrome 桌面人工处理验证码；内置 500 条定长环形审计日志。
 
 ### 4. 通用 Chrome 插件、预置开源字体与滚动条管理
 
@@ -99,7 +99,7 @@
 
 ### 6. 零重启工作区代理桥、CDP 脱敏遥测与双模受控嵌入
 
-- **零重启工作区代理桥（`proxybridge`）**：通过 `PUT / DELETE /api/v1/workspaces/proxy` 为指定命名空间绑定或热切换 `socks5` / `http` 上游代理（需命中白名单，支持 `verifyOnly` 连通性预检）。网关在本地维护免密 SOCKS5 代理桥并同步写入 Chrome Managed Policy（同时关闭 QUIC 与非代理 WebRTC UDP），切换或解绑时即时切断存量在途连接，无需重启浏览器容器，租约到期或工作区休眠后自动回收。
+- **零重启工作区代理桥（`proxybridge`）**：通过 `PUT / DELETE /api/v1/workspaces/proxy` 为指定命名空间绑定或热切换 `socks5` / `http` 上游代理（默认放行所有合法代理地址，支持 `verifyOnly` 连通性预检）。网关在本地维护免密 SOCKS5 代理桥并同步写入 Chrome Managed Policy（同时关闭 QUIC 与非代理 WebRTC UDP），切换或解绑时即时切断存量在途连接，无需重启浏览器容器，租约到期或工作区休眠后自动回收。
 - **Browser 级多 Target 脱敏 CDP 遥测与清痕重置**：通过 `GET /api/v1/workspaces/telemetry`（支持快照与 `stream=1` 节流 SSE 流）跨 `page`、跨源 `iframe` 及各类 `Worker` 聚合脱敏域名访问与失败统计（剥离账密、Query、Cookie 与请求体，环形上限 `200` 域名）；配套 `/telemetry/clear`、`/reload`（硬刷新 / 前进 / 后退）及 `/reset`（清空 Cookie/缓存/站点存储、解绑代理并休眠）。
 - **双模受控嵌入与反代兼容**：支持跨源受控 `<iframe>`（`AppPolicy.frameAncestors` 动态下发 CSP 与 CHIPS `Partitioned` Cookie）以及同源零拷贝子路径反代（`X-AnGe-Embed-*` HMAC-SHA256 验签、`<base>` 与子路径重写垫片、排错轻量流档位）；管理后台支持受信任反代 `X-Forwarded-Host` 与非标端口 CSRF 校验，API 密钥页接入地址自动跟随当前浏览器地址栏。
 
@@ -113,7 +113,7 @@
   - `POST`：仅限 `ange-chrome-u-[a-z0-9-]+` 命名的受控用户浏览器容器创建、受控浏览器容器 `start` / `stop`、以及 `images/create` 镜像拉取；
   - `DELETE`：仅限 `ange-chrome-u-[a-z0-9-]+` 容器回收，以及按 `sha256` 摘要且 `force=false` 的未引用旧镜像清理；
   - 永久拒绝 `exec`、`attach`、`volumes`、`networks`、未命名/非受控容器创建与 `force=true` 强制删镜像。
-- **调试端口阻断与反 SSRF 校验**：浏览器容器串流端口与 CDP 调试端口不对宿主机暴露，且网关反代层对 `/json*`、`/devtools*` 直接返回 `403 Forbidden`。所有外部传入的目标 URL 与 `proxyServer` 均经过协议限制、非标准 IP 编码拦截与云厂商链路本地元数据网段（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254` 等）永久拦截；探针动态 `proxyServer` 默认禁用，仅放行命中 `allowedProbeProxies` 白名单的地址。
+- **调试端口阻断与反 SSRF 校验**：浏览器容器串流端口与 CDP 调试端口不对宿主机暴露，且网关反代层对 `/json*`、`/devtools*` 直接返回 `403 Forbidden`。所有外部传入的目标 URL 与 `proxyServer` 均经过协议限制、非标准 IP 编码拦截与云厂商链路本地元数据网段（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254` 等）永久拦截；已鉴权 API Key 可自由指定合法的 `socks5`/`http` 动态上游 `proxyServer`，无需配置白名单。
 - **上游桌面权限锁定**：默认对浏览器容器注入 `DISABLE_SUDO=true`、`DISABLE_TERMINALS=true`、`DISABLE_OPEN_TOOLS=true`、`HARDEN_KEYBINDS=true`、`NO_DECOR=true`、`SELKIES_ENABLE_SHARING=false`、`SELKIES_ENABLE_COLLAB=false`。
 
 相关设计文档：
@@ -249,7 +249,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | 方法与路径 | 所需权限 Scope | 功能说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes`、`capabilities` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.0`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.1`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
 | `PUT / DELETE /api/v1/workspaces/proxy` | `browser:control` | 零重启热切/验证/解绑工作区 SOCKS5 代理桥并同步 Chrome 托管策略 |
@@ -263,7 +263,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `POST /api/v1/wake` | `browser:control` | 异步预热唤醒对应工作区浏览器容器 |
 | `POST /api/v1/sleep` | `browser:control` | 立即断开活跃流、经 CDP `Browser.close` 刷盘并停止对应工作区容器释放内存 |
 | `POST /api/v1/keepalive` | `browser:control` | 设置（`minutes > 0`）或清除（`minutes: 0`）对应工作区的临时免休眠保活锁 |
-| `POST /api/v1/probe` | `browser:probe`（`keepTab: true` 需同时具备 `browser:launch`） | 真浏览器无痕排错诊断：隔离 `BrowserContext`、可选白名单 `proxyServer`、PNG `screenshot` 及 `keepTab` 桌面接管票据 |
+| `POST /api/v1/probe` | `browser:probe`（`keepTab: true` 需同时具备 `browser:launch`） | 真浏览器无痕排错诊断：隔离 `BrowserContext`、可选 `proxyServer`、PNG `screenshot` 及 `keepTab` 桌面接管票据 |
 
 ---
 
@@ -294,7 +294,6 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `ANGE_CHROME_DISCONNECT_GRACE` | `120s` | 否 | 初始断线重连宽限期（可在 `/admin` 热更新） |
 | `ANGE_CHROME_KEEPALIVE_MAX_MIN` | `360` | 否 | 单次保活锁最大允许分钟数（可在 `/admin` 热更新） |
 | `ANGE_CHROME_ALLOW_PRIVATE_URLS` | `true` | 否 | 是否允许访问私网地址（云厂商元数据网段始终硬拦截；可在 `/admin` 热更新） |
-| `ANGE_CHROME_ALLOWED_PROBE_PROXIES` | 空 | 否 | 探针 `proxyServer` 允许使用的代理白名单（逗号分隔 IP / CIDR / `host:port` / `*.domain`；可在 `/admin` 热更新） |
 | `ANGE_CHROME_PROBE_MAX_CONCURRENCY` | `2` | 否 | 真浏览器探针最大并发数（范围 `1..32`；可在 `/admin` 热更新） |
 | `ANGE_CHROME_STANDALONE_PASSWORD_HASH` | 空 | 否 | 可选预置管理员与 `/login` 直连登录口令的 PBKDF2-SHA256 哈希 |
 

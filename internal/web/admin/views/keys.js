@@ -780,11 +780,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           customScrollbar: ov.scrollbarStyle !== undefined,
           scrollbarStyle: normalizeScrollbar(ov.scrollbarStyle ?? eff.scrollbarStyle),
 
-          customProxies: Array.isArray(ov.allowedProbeProxies),
-          allowedProbeProxies: Array.isArray(ov.allowedProbeProxies)
-            ? [...ov.allowedProbeProxies]
-            : (Array.isArray(eff.allowedProbeProxies) ? [...eff.allowedProbeProxies] : []),
-
           customLifecycle: ov.idleTimeoutMin !== undefined || ov.keepAliveMaxMin !== undefined,
           idleTimeoutMin: (ov.idleTimeoutMin ?? eff.idleTimeoutMin ?? 15),
           keepAliveMaxMin: (ov.keepAliveMaxMin ?? eff.keepAliveMaxMin ?? 360),
@@ -814,9 +809,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         const globalScrollbarDesc = glob.scrollbarStyle === 'classic'
           ? t('keys.globScrollbarClassic')
           : t('keys.globScrollbarOverlay');
-        const globalProxiesDesc = Array.isArray(glob.allowedProbeProxies) && glob.allowedProbeProxies.length > 0
-          ? t('keys.globProxiesList', { count: glob.allowedProbeProxies.length, list: glob.allowedProbeProxies.join(', ') })
-          : t('keys.globProxiesEmpty');
         const globalLifecycleDesc = t('keys.globLifecycle', {
           sleep: (glob.idleTimeoutMin ?? 15) === 0
             ? t('keys.globNoAutoSleep')
@@ -1139,30 +1131,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
               </div>
             </div>
 
-            <!-- 7. Probe Proxy Allowlist -->
-            <div class="policy-block" id="kp-block-proxies">
-              <div class="policy-block-head">
-                <span class="policy-block-title">${t('keys.blkProxiesTitle')}</span>
-                <div class="seg-group" data-mode-toggle="customProxies">
-                  <button type="button" class="seg-btn" data-val="inherit">${inhTxt}</button>
-                  <button type="button" class="seg-btn" data-val="custom">${cusTxt}</button>
-                </div>
-              </div>
-              <div class="policy-inherit-bar" data-inherit-for="customProxies">
-                ${inhPre}<strong id="kp-inh-proxies"></strong>
-              </div>
-              <div class="policy-block-body" data-body-for="customProxies">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                  <label class="field-label" for="kp-proxy-input">${t('keys.proxyInputLabel')}</label>
-                  <button type="button" class="text-act-btn" id="kp-proxy-clear">${t('common.clear')}</button>
-                </div>
-                <div class="tag-box" id="kp-proxy-tags">
-                  <input type="text" class="tag-inline-input mono" id="kp-proxy-input" placeholder="${t('keys.proxyInputPlaceholder')}" />
-                </div>
-              </div>
-            </div>
-
-            <!-- 8. Google Account & Cloud Sync -->
+            <!-- 7. Google Account & Cloud Sync -->
             <div class="policy-block" id="kp-block-sync">
               <div class="policy-block-head">
                 <span class="policy-block-title">${t('keys.blkSyncTitle')}</span>
@@ -1249,7 +1218,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         dialog.querySelector('#kp-inh-notifications').textContent = globalNotificationsDesc;
         dialog.querySelector('#kp-inh-single-tab').textContent = globalSingleTabDesc;
         dialog.querySelector('#kp-inh-scrollbar').textContent = globalScrollbarDesc;
-        dialog.querySelector('#kp-inh-proxies').textContent = globalProxiesDesc;
         dialog.querySelector('#kp-inh-lifecycle').textContent = globalLifecycleDesc;
         dialog.querySelector('#kp-inh-media-policy').textContent = globalNewTabMediaDesc;
         dialog.querySelector('#kp-inh-extensions').textContent = globalExtensionsDesc;
@@ -1270,8 +1238,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         const allowNotificationsSw = dialog.querySelector('#kp-allow-notifications');
         const singleTabModeSw = dialog.querySelector('#kp-single-tab-mode');
         const scrollbarSegBtns = Array.from(dialog.querySelectorAll('#kp-scrollbar-seg .seg-btn'));
-        const proxyTagBox = dialog.querySelector('#kp-proxy-tags');
-        const proxyInput = dialog.querySelector('#kp-proxy-input');
         const idleInput = dialog.querySelector('#kp-idle-min');
         const keepInput = dialog.querySelector('#kp-keep-max');
 
@@ -1289,7 +1255,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           ['customSingleTab', '#kp-block-single-tab'],
           ['customScrollbar', '#kp-block-scrollbar'],
           ['customLifecycle', '#kp-block-lifecycle'],
-          ['customProxies', '#kp-block-proxies'],
           ['customSync', '#kp-block-sync'],
         ];
 
@@ -1401,39 +1366,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           });
         };
 
-        const paintProxyChips = () => {
-          proxyTagBox.querySelectorAll('.proxy-chip').forEach((el) => el.remove());
-          state.allowedProbeProxies.forEach((entry, idx) => {
-            const chip = document.createElement('span');
-            chip.className = 'proxy-chip mono';
-            const txt = document.createElement('span');
-            txt.textContent = entry;
-            const del = document.createElement('button');
-            del.type = 'button';
-            del.className = 'chip-del';
-            del.innerHTML = icons.close;
-            del.onclick = () => {
-              state.allowedProbeProxies.splice(idx, 1);
-              paintProxyChips();
-            };
-            chip.append(txt, del);
-            proxyTagBox.insertBefore(chip, proxyInput);
-          });
-        };
-
-        const commitProxyInput = () => {
-          const raw = proxyInput.value.trim();
-          if (!raw) return;
-          raw.split(',').forEach((part) => {
-            const item = part.trim();
-            if (item && !state.allowedProbeProxies.includes(item)) {
-              state.allowedProbeProxies.push(item);
-            }
-          });
-          proxyInput.value = '';
-          paintProxyChips();
-        };
-
         const paintAll = () => {
           blockPairs.forEach(([flag, blockSel]) => {
             const isCustom = Boolean(state[flag]);
@@ -1494,7 +1426,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             b.classList.toggle('is-active', active);
             b.setAttribute('aria-checked', String(active));
           });
-          paintProxyChips();
         };
 
         dialog.querySelectorAll('[data-mode-toggle]').forEach((grp) => {
@@ -1591,22 +1522,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           };
         });
 
-        proxyInput.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ',') {
-            e.preventDefault();
-            commitProxyInput();
-          } else if (e.key === 'Backspace' && !proxyInput.value && state.allowedProbeProxies.length > 0) {
-            state.allowedProbeProxies.pop();
-            paintProxyChips();
-          }
-        });
-        proxyInput.addEventListener('blur', commitProxyInput);
-        dialog.querySelector('#kp-proxy-clear').onclick = () => {
-          state.allowedProbeProxies = [];
-          proxyInput.value = '';
-          paintProxyChips();
-        };
-
         const resetAllBtn = dialog.querySelector('#kp-reset-all-btn');
         resetAllBtn.onclick = async () => {
           blockPairs.forEach(([flag]) => {
@@ -1642,7 +1557,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
 
         dialog.querySelector('#kp-form').addEventListener('submit', async (e) => {
           e.preventDefault();
-          if (state.customProxies) commitProxyInput();
           const payload = {};
           if (state.customSync) {
             payload.chromeSync = {
@@ -1689,9 +1603,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           }
           if (state.customScrollbar) {
             payload.scrollbarStyle = normalizeScrollbar(state.scrollbarStyle);
-          }
-          if (state.customProxies) {
-            payload.allowedProbeProxies = [...state.allowedProbeProxies];
           }
           if (state.customLifecycle) {
             const idleVal = parseInt(idleInput.value, 10);

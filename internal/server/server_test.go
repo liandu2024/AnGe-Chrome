@@ -733,14 +733,14 @@ func TestOpenAPITabsOpenProbeConcurrencyAndTakeover(t *testing.T) {
 		t.Fatalf("tabs response leaked webSocketDebuggerUrl: %s", body)
 	}
 
-	// 5. POST /api/v1/probe rejects dynamic proxyServer when AllowedProbeProxies is empty
+	// 5. POST /api/v1/probe allows valid dynamic proxyServer even when AllowedProbeProxies is empty
 	loopbackProxy := "socks5://" + strings.Join([]string{"127", "0", "0", "1"}, ".") + ":7890"
 	resp, body = doAPI(http.MethodPost, "/api/v1/probe", map[string]any{
 		"url":         buildTestURL("https", "://", "example.com", ""),
 		"proxyServer": loopbackProxy,
 	})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 when AllowedProbeProxies is empty, got %d: %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 when AllowedProbeProxies is empty, got %d: %s", resp.StatusCode, body)
 	}
 
 	// 6. POST /api/v1/probe with keepTab=true issues a working one-time launchPath!

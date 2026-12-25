@@ -416,7 +416,6 @@ export function renderSettingsView(container, ctx) {
   let standaloneLoginEnabled = false;
   let showSelkiesSidebar = false;
   let mobileAutoAdapt = true;
-  let allowedProxies = [];
 
   let streamUsePaintOver = true;
   let streamVideoFullcolor = false;
@@ -955,21 +954,6 @@ export function renderSettingsView(container, ctx) {
             </div>
           </div>
 
-          <div class="setting-row" style="align-items:flex-start;flex-direction:column;gap:8px;">
-            <div class="setting-info" style="width:100%;">
-              <div class="setting-name" data-i18n="st.proxyAllowName"></div>
-              <div class="setting-desc" data-i18n="st.proxyAllowDesc"></div>
-            </div>
-            <div class="tag-box" id="st-proxy-tags" style="width:100%;">
-              <input
-                type="text"
-                class="tag-inline-input mono"
-                id="st-proxy-input"
-                data-i18n-placeholder="st.proxyPlaceholder"
-              />
-            </div>
-          </div>
-
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-name" data-i18n="st.standaloneLoginName"></div>
@@ -1149,9 +1133,6 @@ export function renderSettingsView(container, ctx) {
     ['syncPreferences', '#st-sync-preferences'],
   ];
 
-  const proxyTagBox = container.querySelector('#st-proxy-tags');
-  const proxyInput = container.querySelector('#st-proxy-input');
-
   const fontFallbackSelect = container.querySelector('#st-font-fallback');
   const scrollbarBtns = Array.from(container.querySelectorAll('#st-scrollbar-style-seg .seg-btn'));
   const fontBuiltinBadge = container.querySelector('#st-font-builtin-badge');
@@ -1217,8 +1198,6 @@ export function renderSettingsView(container, ctx) {
     standaloneLoginEnabled,
     showSelkiesSidebar,
     mobileAutoAdapt,
-    allowedProxies,
-    pendingProxyText: proxyInput.value.trim(),
     stream: readStreamForm(),
     chromeSync,
     chromeExtensions,
@@ -1292,7 +1271,6 @@ export function renderSettingsView(container, ctx) {
           disabled: saving || !isDirty,
           onClick: () => {
             if (!loadedSnapshot) return;
-            proxyInput.value = '';
             extInput.value = '';
             extNameInput.value = '';
             applySettingsSnapshot(loadedSnapshot, { restorePreview: true });
@@ -1655,42 +1633,6 @@ export function renderSettingsView(container, ctx) {
       const itemBox = sw.closest('.stream-switch-item');
       if (itemBox) itemBox.classList.toggle('is-disabled', itemsDisabled);
     });
-  };
-
-  const paintProxyChips = () => {
-    proxyTagBox.querySelectorAll('.proxy-chip').forEach((el) => el.remove());
-    allowedProxies.forEach((entry, idx) => {
-      const chip = document.createElement('span');
-      chip.className = 'proxy-chip mono';
-      const txt = document.createElement('span');
-      txt.textContent = entry;
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'chip-del';
-      del.title = t('common.remove');
-      del.innerHTML = icons.close;
-      del.onclick = () => {
-        allowedProxies.splice(idx, 1);
-        paintProxyChips();
-        recomputeDirty();
-      };
-      chip.append(txt, del);
-      proxyTagBox.insertBefore(chip, proxyInput);
-    });
-  };
-
-  const commitProxyInput = () => {
-    const raw = proxyInput.value.trim();
-    if (!raw) return;
-    raw.split(',').forEach((part) => {
-      const item = part.trim();
-      if (item && !allowedProxies.includes(item)) {
-        allowedProxies.push(item);
-      }
-    });
-    proxyInput.value = '';
-    paintProxyChips();
-    recomputeDirty();
   };
 
   const getBuiltinRoleAndLicenseSubtitle = (item) => {
@@ -2195,7 +2137,6 @@ export function renderSettingsView(container, ctx) {
     paintChromeExtensions();
     paintFontsPanel();
     paintStreamControls();
-    paintProxyChips();
     paintReadonlyEnv();
     syncTopbar();
   };
@@ -2447,19 +2388,6 @@ export function renderSettingsView(container, ctx) {
     };
   });
 
-  proxyInput.addEventListener('input', recomputeDirty);
-  proxyInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ',') {
-      e.preventDefault();
-      commitProxyInput();
-    } else if (e.key === 'Backspace' && !proxyInput.value && allowedProxies.length > 0) {
-      allowedProxies.pop();
-      paintProxyChips();
-      recomputeDirty();
-    }
-  });
-  proxyInput.addEventListener('blur', commitProxyInput);
-
   container.querySelector('#st-open-google-login').onclick = () => {
     launchCloudBrowser('https://accounts.google.com/', 'standalone/admin');
   };
@@ -2506,14 +2434,12 @@ export function renderSettingsView(container, ctx) {
     standaloneLoginEnabled = Boolean(s.standaloneLoginEnabled);
     showSelkiesSidebar = !(s.hideSelkiesSidebar ?? true);
     mobileAutoAdapt = s.mobileAutoAdapt !== false;
-    allowedProxies = Array.isArray(s.allowedProbeProxies) ? [...s.allowedProbeProxies] : [];
 
     paintAppearanceControls();
     paintUiModeAndMethod();
     paintNewTabMediaPolicy();
     paintFontsPanel();
     paintBasicSwitches();
-    paintProxyChips();
 
     const st = s.stream || STREAM_PRESETS.medium;
     lastStreamRevision = typeof st.revision === 'number' ? st.revision : 0;
@@ -2573,7 +2499,6 @@ export function renderSettingsView(container, ctx) {
 
   const handleSaveSettings = async () => {
     if (saving) return;
-    commitProxyInput();
     if (extInput.value.trim()) {
       if (!commitExtensionInput(true)) {
         switchToSubTab('extensions');
@@ -2681,7 +2606,6 @@ export function renderSettingsView(container, ctx) {
       hideSelkiesSidebar: !showSelkiesSidebar,
       mobileAutoAdapt,
       probeMaxConcurrency: parsedConc,
-      allowedProbeProxies: allowedProxies,
       stream: {
         preset: detectStreamPreset(streamForm),
         ...streamForm,

@@ -36,7 +36,6 @@ Content-Type: application/json
 | :---: | :--- | :--- |
 | `400` | `invalid_json` / `invalid_target_url` / `invalid_wait_ms` / `invalid_timeout_ms` / `invalid_proxy_server` / `invalid_probe_options` / `invalid_keepalive` | 请求 JSON 格式错误、目标 URL 非 Web 协议或命中 SSRF 拦截、参数超出允许区间 |
 | `401` | `unauthorized` | `Authorization: Bearer <secret>` 缺失或不匹配（计入 IP 失败滑窗） |
-| `403` | `proxy_not_allowed` | `probe` 请求传入了 `proxyServer`，但未配置 `ANGE_CHROME_ALLOWED_PROBE_PROXIES` 或目标代理不在白名单内 |
 | `405` | `method_not_allowed` | HTTP 方法不匹配（如对 `POST` 端点发起 `GET`） |
 | `409` | `browser_not_ready` | 调用 `POST /api/v1/open` 且显式指定 `"wakeNow": false` 时，浏览器容器当前处于休眠态 |
 | `429` | `rate_limited` / `probe_concurrency_exceeded` | 鉴权连续失败触发 IP 临时锁定，或并发 `probe` 超过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY`（默认 `2`）；请按 `Retry-After` 头退避重试 |
@@ -78,7 +77,7 @@ Content-Type: application/json
   ```json
   {
     "ok": true,
-    "version": "0.4.0",
+    "version": "0.4.1",
     "driver": "selkies",
     "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",
@@ -182,7 +181,7 @@ Content-Type: application/json
 | `waitMs` | `int` | `1500` | 页面 `Page.loadEventFired` 触发后额外等待 JS 渲染与异步请求的毫秒数，范围 `[0, 10000]` |
 | `timeoutMs` | `int` | `20000` | 单次探针执行超时（不含容器首次冷启动耗时），范围 `[3000, 45000]` |
 | `screenshot` | `bool` | `false` | 是否抓取渲染完成后的视口 PNG 截图（Base64 编码返回于 `screenshotBase64`） |
-| `proxyServer` | `string` | `""` | 可选单次隔离代理（格式：`<scheme>://<host>:<port>`，协议支持 `http`、`https`、`socks5`、`socks4`）。**必须命中网关环境变量 `ANGE_CHROME_ALLOWED_PROBE_PROXIES` 白名单**（默认为空即禁止动态指定代理）；不可与 `keepTab: true` 同时使用 |
+| `proxyServer` | `string` | `""` | 可选单次隔离代理（格式：`<scheme>://<host>:<port>`，协议支持 `http`、`https`、`socks5`、`socks4`）。默认放行所有合法代理地址（云元数据与链路本地网段始终硬拦截）；不可与 `keepTab: true` 同时使用 |
 | `keepTab` | `bool` | `false` | `false`（默认）：创建无 Cookie 的隔离无痕 `BrowserContext`，探测完毕立即销毁上下文与标签页，零状态残留、不污染主浏览器；`true`（要求 `proxyServer == ""`）：在主浏览器打开并保留该标签页，同时在响应中签发 30 秒一次性 `launchPath` 供人工一键接管 |
 | `caller` | `string` | `""` | 调用方标识（如 `"open-box"`、`"ange-panel"`、`"cli"`），用于接管票据会话标记 |
 
@@ -272,7 +271,7 @@ Content-Type: application/json
     "verifyOnly": false
   }
   ```
-  - `proxyServer`：支持 `socks5` 与 `http` 上游（可内嵌 `user:pass@host:port`），必须命中当前命名空间 `AllowedProbeProxies` 白名单（未命中返回 `403 proxy_not_allowed`，不可达返回 `502 upstream_proxy_unreachable`）。
+  - `proxyServer`：支持 `socks5` 与 `http` 上游（可内嵌 `user:pass@host:port`），默认放行所有合法代理地址（云元数据与链路本地网段始终硬拦截，不可达返回 `502 upstream_proxy_unreachable`）。
   - `verifyOnly: true`：仅验证网关到上游代理的 TCP / 握手可达性，不修改工作区代理绑定与 Managed Policy，返回脱敏地址 `{ "ok": true, "verified": true, "upstream": "..." }`。
   - `verifyOnly: false`：在网关侧绑定/原子热更新本地免密 SOCKS5 代理桥（主动切断存量在途连接，迫使 Chrome 立即放弃旧 HTTP/2 连接池），同时将 `ProxySettings`、`QuicAllowed: false`、`WebRtcIPHandling: "disable_non_proxied_udp"` 写入命名空间 `ange-chrome.json`，Chrome `inotify` 1 秒内零重启热生效。所有日志与响应均自动抹除账密。
 - **`DELETE /api/v1/workspaces/proxy`**：立即解绑当前命名空间代理桥、切断在途连接并从 `ange-chrome.json` 移除代理策略恢复直连。租约到期（且无活跃桌面 WebSocket）或工作区 `sleep`/`reset` 后空闲时亦会自动解绑回收。
@@ -310,14 +309,9 @@ Content-Type: application/json
 
 通过对接 AnGe-Chrome，Open-Box 可以提供 **「一键真浏览器诊断 + 远程桌面接管」** 两段式闭环体验：
 
-### 第一步：部署准备（放行 Open-Box 代理白名单）
+### 第一步：部署准备（无需配置代理白名单）
 
-如果希望在诊断时由 Open-Box 动态指定某个节点本地监听端口（而不影响全局透明代理），在 AnGe-Chrome 的 `.env` 中将 Open-Box 所在主机或内网段加入白名单：
-
-```dotenv
-# 仅允许探针使用本机或局域网路由器代理端口，杜绝被滥用为公网开放跳板
-ANGE_CHROME_ALLOWED_PROBE_PROXIES=127.0.0.1,192.168.1.0/24
-```
+`v0.4.1` 起已取消动态上游代理白名单限制，已鉴权 API Key 可在诊断时由 Open-Box 直接指定路由器本地或内网代理端口，开箱即用（云元数据与链路本地网段仍受底层硬拦截保护）。
 
 ### 第二步：后台自动无痕诊断（`keepTab: false`）
 

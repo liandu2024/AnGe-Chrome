@@ -66,14 +66,14 @@ func TestValidateWorkspaceUpstreamProxy(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects disallowed host against allowlist", func(t *testing.T) {
-		_, _, err := ValidateWorkspaceUpstreamProxy("socks5://u:p@10.0.0.2:1080", allowlist)
-		if !errors.Is(err, ErrProbeProxyNotAllowed) {
-			t.Fatalf("err = %v, want ErrProbeProxyNotAllowed", err)
+	t.Run("allows any valid proxy host without allowlist", func(t *testing.T) {
+		_, redacted, err := ValidateWorkspaceUpstreamProxy("socks5://u:p@10.0.0.2:1080", allowlist)
+		if err != nil || redacted != "socks5://10.0.0.2:1080" {
+			t.Fatalf("got (%q, %v), want (socks5://10.0.0.2:1080, nil)", redacted, err)
 		}
-		_, _, err = ValidateWorkspaceUpstreamProxy("socks5://u:p@192.168.3.35:17080", nil)
-		if !errors.Is(err, ErrProbeProxyNotAllowed) {
-			t.Fatalf("empty allowlist err = %v, want ErrProbeProxyNotAllowed", err)
+		_, redacted, err = ValidateWorkspaceUpstreamProxy("socks5://u:p@192.168.3.35:17080", nil)
+		if err != nil || redacted != "socks5://192.168.3.35:17080" {
+			t.Fatalf("empty allowlist got (%q, %v), want (socks5://192.168.3.35:17080, nil)", redacted, err)
 		}
 	})
 

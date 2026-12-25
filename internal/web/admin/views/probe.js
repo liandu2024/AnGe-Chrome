@@ -68,7 +68,7 @@ export function renderProbeView(container, ctx) {
           icon: icons.play,
           primary: true,
           disabled: running,
-          onClick: () => executeProbe({ keepTab: false, addProxyToAllowlist: false }),
+          onClick: () => executeProbe({ keepTab: false }),
         },
       ],
     });
@@ -151,24 +151,6 @@ export function renderProbeView(container, ctx) {
   consoleCb.onchange = () => {
     recordConsole = consoleCb.checked;
   };
-
-  // Pre-populate allowed proxy suggestions
-  api.getSettings().then((data) => {
-    if (disposed || !data || !data.settings) return;
-    const dl = container.querySelector('#probe-proxy-datalist');
-    dl.innerHTML = '';
-    (data.settings.allowedProbeProxies || []).forEach((entry) => {
-      const opt = document.createElement('option');
-      if (entry.includes('://')) {
-        opt.value = entry;
-      } else if (entry.includes(':')) {
-        opt.value = `http://${entry}`;
-      } else if (!entry.includes('/')) {
-        opt.value = `socks5://${entry}:1080`;
-      }
-      if (opt.value) dl.appendChild(opt);
-    });
-  }).catch(() => {});
 
   const openScreenshotLightbox = (b64, title) => {
     openModal((dialog) => {
@@ -485,7 +467,7 @@ export function renderProbeView(container, ctx) {
     paintDiagTab();
   };
 
-  const executeProbe = async ({ keepTab = false, addProxyToAllowlist = false } = {}) => {
+  const executeProbe = async ({ keepTab = false } = {}) => {
     if (running) return;
     const url = container.querySelector('#probe-url').value.trim();
     if (!url) {
@@ -519,7 +501,6 @@ export function renderProbeView(container, ctx) {
         screenshot: wantScreenshot,
         proxyServer,
         keepTab,
-        addProxyToAllowlist,
       });
       if (disposed) return;
       running = false;
@@ -534,34 +515,7 @@ export function renderProbeView(container, ctx) {
     } catch (err) {
       if (disposed) return;
       running = false;
-      if (err.code === 'proxy_not_allowed' && proxyServer) {
-        const candidate = (err.payload && err.payload.proxyHost) || proxyServer;
-        promptBox.innerHTML = `
-          <div class="card card-pad" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;border-color:var(--warn);">
-            <div style="font-size:13px;color:var(--ink);" data-od3-msg></div>
-            <button type="button" class="btn btn-primary btn-sm" id="od3-approve-run">
-              ${icons.plus}
-              <span>${t('probe.allowAndRun')}</span>
-            </button>
-          </div>
-        `;
-        const msgDiv = promptBox.querySelector('[data-od3-msg]');
-        const hostCode = document.createElement('code');
-        hostCode.className = 'mono';
-        hostCode.id = 'od3-host';
-        hostCode.textContent = candidate;
-        msgDiv.append(
-          document.createTextNode(t('probe.proxyNotAllowedPre')),
-          hostCode,
-          document.createTextNode(t('probe.proxyNotAllowedPost')),
-        );
-        promptBox.querySelector('#od3-approve-run').onclick = () =>
-          executeProbe({ keepTab: false, addProxyToAllowlist: true });
-        promptBox.hidden = false;
-        showToast(t('probe.proxyAllowWarn'), 'warn');
-      } else {
-        showToast(err.message || t('probe.runFail'), 'err');
-      }
+      showToast(err.message || t('probe.runFail'), 'err');
     } finally {
       if (!disposed) {
         running = false;
@@ -573,11 +527,11 @@ export function renderProbeView(container, ctx) {
 
   container.querySelector('#probe-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    executeProbe({ keepTab: false, addProxyToAllowlist: false });
+    executeProbe({ keepTab: false });
   });
 
   container.querySelector('#probe-takeover-btn').onclick = () => {
-    executeProbe({ keepTab: true, addProxyToAllowlist: false });
+    executeProbe({ keepTab: true });
   };
 
   return () => {

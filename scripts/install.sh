@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AnGe-Chrome v0.4.0 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
+# AnGe-Chrome v0.4.1 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
 # 支持本地克隆仓库执行，或通过 curl -fsSL .../install.sh | sudo bash 单脚本在线部署
 # ==============================================================================
 set -euo pipefail
@@ -510,7 +510,6 @@ services:
       - ANGE_CHROME_SESSION_TTL=${ANGE_CHROME_SESSION_TTL:-12h}
       - ANGE_CHROME_KEEPALIVE_MAX_MIN=${ANGE_CHROME_KEEPALIVE_MAX_MIN:-360}
       - ANGE_CHROME_ALLOW_PRIVATE_URLS=${ANGE_CHROME_ALLOW_PRIVATE_URLS:-true}
-      - ANGE_CHROME_ALLOWED_PROBE_PROXIES=${ANGE_CHROME_ALLOWED_PROBE_PROXIES:-}
       - ANGE_CHROME_PROBE_MAX_CONCURRENCY=${ANGE_CHROME_PROBE_MAX_CONCURRENCY:-2}
       - ANGE_CHROME_TRUST_PROXY=${ANGE_CHROME_TRUST_PROXY:-true}
       - ANGE_CHROME_INSECURE_COOKIE=${ANGE_CHROME_INSECURE_COOKIE:-false}
@@ -860,7 +859,6 @@ BROWSER_MEM_LIMIT=2g
 BROWSER_CPUS=2.0
 
 ANGE_CHROME_ALLOW_PRIVATE_URLS=true
-ANGE_CHROME_ALLOWED_PROBE_PROXIES=
 ANGE_CHROME_PROBE_MAX_CONCURRENCY=2
 ANGE_CHROME_TRUST_PROXY=true
 ANGE_CHROME_INSECURE_COOKIE=false
@@ -898,7 +896,7 @@ fi
 HTTP_SCHEME="http"
 HTTPS_SCHEME="https"
 
-log_info "AnGe-Chrome v0.4.0 deployment complete!"
+log_info "AnGe-Chrome v0.4.1 deployment complete!"
 printf '  - Deploy directory : %s\n' "${DEPLOY_DIR}"
 printf '  - Gateway Data Dir : %s/data/gateway\n' "${DEPLOY_DIR}"
 printf '  - Fonts Dir        : %s/data/fonts\n' "${DEPLOY_DIR}"

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,8 @@ const (
 // DomainTelemetry summarizes sanitized network activity aggregated by normalized domain across all browser targets.
 type DomainTelemetry struct {
 	Domain         string   `json:"domain"`
+	Scheme         string   `json:"scheme,omitempty"`
+	Port           int      `json:"port,omitempty"`
 	ResourceTypes  []string `json:"resourceTypes"`
 	TotalCount     int      `json:"totalCount"`
 	FailCount      int      `json:"failCount"`
@@ -69,10 +72,14 @@ type WorkspaceTroubleshooter interface {
 }
 
 type inFlightTelemetryReq struct {
-	domain    string
-	resType   string
-	startSec  float64
-	createdMs int64
+	domain         string
+	scheme         string
+	port           int
+	resType        string
+	startSec       float64
+	createdMs      int64
+	gotHealthyResp bool
+	lastRespStatus int
 }
 
 type trackedPageTarget struct {
@@ -924,10 +931,10 @@ func sanitizeActivePageURL(raw string) string {
 	return u.String()
 }
 
-func parseSanitizedTelemetryURL(raw string) (domain string, samplePath string, ok bool) {
+func parseSanitizedTelemetryURL(raw string) (domain string, scheme string, port int, samplePath string, ok bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", "", false
+		return "", "", 0, "", false
 	}
 	lower := strings.ToLower(trimmed)
 	for _, ignoredPrefix := range []string{
@@ -941,20 +948,32 @@ func parseSanitizedTelemetryURL(raw string) (domain string, samplePath string, o
 		"file:",
 	} {
 		if strings.HasPrefix(lower, ignoredPrefix) {
-			return "", "", false
+			return "", "", 0, "", false
 		}
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", "", false
+		return "", "", 0, "", false
 	}
-	scheme := strings.ToLower(u.Scheme)
+	scheme = strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
-		return "", "", false
+		return "", "", 0, "", false
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	if host == "" {
-		return "", "", false
+		return "", "", 0, "", false
+	}
+	if portStr := strings.TrimSpace(u.Port()); portStr != "" {
+		if p, pErr := strconv.Atoi(portStr); pErr == nil && p >= 1 && p <= 65535 {
+			port = p
+		}
+	}
+	if port == 0 {
+		if scheme == "https" || scheme == "wss" {
+			port = 443
+		} else {
+			port = 80
+		}
 	}
 	cleanPath := u.Path
 	if cleanPath == "" {
@@ -965,7 +984,16 @@ func parseSanitizedTelemetryURL(raw string) (domain string, samplePath string, o
 	if len(cleanPath) > 160 {
 		cleanPath = cleanPath[:160]
 	}
-	return host, cleanPath, true
+	return host, scheme, port, cleanPath, true
+}
+
+func isBenignTelemetryError(errText string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(errText))
+	if upper == "" {
+		return false
+	}
+	return strings.Contains(upper, "ERR_ABORTED") ||
+		strings.Contains(upper, "ERR_CACHE_OPERATION_NOT_SUPPORTED")
 }
 
 func normalizeTelemetryResourceType(raw string) string {
@@ -1129,6 +1157,9 @@ func (c *TelemetryCollector) handleRequestWillBeSent(sessionID string, rawParams
 			if dom, exists := c.domains[prev.domain]; exists {
 				if ev.RedirectResponse.Status > 0 {
 					dom.LastStatus = ev.RedirectResponse.Status
+					if ev.RedirectResponse.Status >= 200 && ev.RedirectResponse.Status < 400 {
+						dom.LastError = ""
+					}
 				}
 				if ev.RedirectResponse.FromDiskCache || ev.RedirectResponse.FromServiceWorker || ev.RedirectResponse.FromPrefetchCache {
 					dom.FromCacheCount++
@@ -1147,7 +1178,7 @@ func (c *TelemetryCollector) handleRequestWillBeSent(sessionID string, rawParams
 		}
 	}
 
-	domain, samplePath, ok := parseSanitizedTelemetryURL(ev.Request.URL)
+	domain, scheme, port, samplePath, ok := parseSanitizedTelemetryURL(ev.Request.URL)
 	if !ok {
 		delete(c.inFlight, key)
 		c.mu.Unlock()
@@ -1160,6 +1191,12 @@ func (c *TelemetryCollector) handleRequestWillBeSent(sessionID string, rawParams
 	resType := normalizeTelemetryResourceType(ev.Type)
 	dom := c.getOrCreateDomainLocked(domain, nowMs)
 	dom.TotalCount++
+	if scheme != "" {
+		dom.Scheme = scheme
+	}
+	if port > 0 {
+		dom.Port = port
+	}
 	dom.ResourceTypes = addUniqueStringCapped(dom.ResourceTypes, resType, 16)
 	dom.SamplePaths = addUniqueStringCapped(dom.SamplePaths, samplePath, MaxTelemetrySamplePaths)
 	dom.UpdatedAtMs = nowMs
@@ -1168,6 +1205,8 @@ func (c *TelemetryCollector) handleRequestWillBeSent(sessionID string, rawParams
 
 	c.putInFlightLocked(key, inFlightTelemetryReq{
 		domain:    domain,
+		scheme:    scheme,
+		port:      port,
 		resType:   resType,
 		startSec:  ev.Timestamp,
 		createdMs: nowMs,
@@ -1194,10 +1233,12 @@ func (c *TelemetryCollector) handleResponseReceived(sessionID string, rawParams 
 	c.mu.Lock()
 	req, hasReq := c.inFlight[key]
 	domain := req.domain
+	scheme := req.scheme
+	port := req.port
 	var samplePath string
 	if domain == "" {
 		var ok bool
-		domain, samplePath, ok = parseSanitizedTelemetryURL(ev.Response.URL)
+		domain, scheme, port, samplePath, ok = parseSanitizedTelemetryURL(ev.Response.URL)
 		if !ok {
 			c.mu.Unlock()
 			return
@@ -1211,11 +1252,29 @@ func (c *TelemetryCollector) handleResponseReceived(sessionID string, rawParams 
 			dom.SamplePaths = addUniqueStringCapped(dom.SamplePaths, samplePath, MaxTelemetrySamplePaths)
 		}
 	}
+	if scheme != "" {
+		dom.Scheme = scheme
+	}
+	if port > 0 {
+		dom.Port = port
+	}
 	if ev.Type != "" {
 		dom.ResourceTypes = addUniqueStringCapped(dom.ResourceTypes, normalizeTelemetryResourceType(ev.Type), 16)
 	}
 	if ev.Response.Status > 0 {
 		dom.LastStatus = ev.Response.Status
+		if ev.Response.Status >= 200 && ev.Response.Status < 400 {
+			// Latest response succeeded: clear stale transient error text so recovered hosts are not stuck as failing.
+			dom.LastError = ""
+			if hasReq {
+				req.gotHealthyResp = true
+				req.lastRespStatus = ev.Response.Status
+				c.inFlight[key] = req
+			}
+		} else if hasReq {
+			req.lastRespStatus = ev.Response.Status
+			c.inFlight[key] = req
+		}
 	}
 	if ev.Response.FromDiskCache || ev.Response.FromServiceWorker || ev.Response.FromPrefetchCache {
 		dom.FromCacheCount++
@@ -1258,6 +1317,9 @@ func (c *TelemetryCollector) handleLoadingFinished(sessionID string, rawParams j
 
 	mutated := false
 	if dom, exists := c.domains[req.domain]; exists {
+		if req.gotHealthyResp {
+			dom.LastError = ""
+		}
 		if el := computeElapsedMs(req.startSec, ev.Timestamp); el > dom.MaxElapsedMs {
 			dom.MaxElapsedMs = el
 		}
@@ -1297,10 +1359,17 @@ func (c *TelemetryCollector) handleLoadingFailed(sessionID string, rawParams jso
 	}
 	delete(c.inFlight, key)
 
-	// Routine browser cancellations (SPA route swaps, AbortController, video ABR switch) are not network failures.
-	if ev.Canceled && strings.TrimSpace(ev.BlockedReason) == "" {
-		c.mu.Unlock()
-		return
+	// Routine browser cancellations (SPA route swaps, AbortController, video ABR switch, HTTP 206 media range abort,
+	// or Chrome cache-operation noise) are not network failures.
+	if strings.TrimSpace(ev.BlockedReason) == "" {
+		if ev.Canceled || isBenignTelemetryError(ev.ErrorText) {
+			c.mu.Unlock()
+			return
+		}
+		if req.lastRespStatus == 206 {
+			c.mu.Unlock()
+			return
+		}
 	}
 
 	dom := c.getOrCreateDomainLocked(req.domain, nowMs)

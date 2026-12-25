@@ -369,7 +369,6 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	settings := s.store.GetSettings()
 	var (
 		snap       lifecycle.StatusSnapshot
 		tabs       = []cdp.TabInfo{}
@@ -485,11 +484,6 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			"id":    "env_key",
 			"ok":    envOK,
 			"label": envNotice,
-		},
-		{
-			"id":    "proxy_whitelist",
-			"ok":    true,
-			"label": fmt.Sprintf("探针动态上游代理白名单已管控 (%d 项放行规则)", len(settings.AllowedProbeProxies)),
 		},
 	}
 
@@ -1478,26 +1472,6 @@ func (s *Server) handleAdminProbe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
-	if body.AddProxyToAllowlist && strings.TrimSpace(body.ProxyServer) != "" {
-		proxyHost := extractProxyHostForAllowlist(body.ProxyServer)
-		if proxyHost == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":   "invalid_proxy_server",
-				"message": "无法解析要加入白名单的代理主机地址",
-			})
-			return
-		}
-		updated, err := s.store.AddAllowedProbeProxy(proxyHost, ip)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":   "allowlist_update_failed",
-				"message": err.Error(),
-			})
-			return
-		}
-		s.applyRuntimeSettings(updated)
-	}
-
 	s.executeProbeRequest(w, r, store.StandaloneWorkspace(), body, "管理员 Web 会话", ip)
 }
 

@@ -8,7 +8,6 @@ const BASELINE_SHORT_KEYS = {
   metadata_block: 'ov.secMetadataBlock',
   aes_seal: 'ov.secAesSeal',
   env_key: 'ov.secEnvKey',
-  proxy_whitelist: 'ov.secProxyWhitelist',
 };
 
 function stateLabelText(stateName) {

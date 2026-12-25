@@ -639,14 +639,14 @@ func TestPerAPIKeyNamespaceRuntimePoliciesIsolationAndHotReload(t *testing.T) {
 		t.Fatalf("Session B /shell/api/tabs/open must allow private LAN URL, got %d", shellPrivB.StatusCode)
 	}
 
-	// 7. Verify POST /api/v1/probe enforces per-Key AllowPrivateURLs & AllowedProbeProxies
-	probeProxyAResp, _ := doJSON(http.MethodPost, "/api/v1/probe", nil, authA, map[string]any{
+	// 7. Verify POST /api/v1/probe enforces per-Key AllowPrivateURLs while allowing valid dynamic proxyServer without allowlist
+	probeProxyAResp, probeProxyABytes := doJSON(http.MethodPost, "/api/v1/probe", nil, authA, map[string]any{
 		"userId":      "u1",
 		"url":         publicTarget,
 		"proxyServer": proxyGlobal,
 	})
-	if probeProxyAResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("Key A with empty AllowedProbeProxies must forbid global proxy 127.0.0.1:1080 with 403, got %d", probeProxyAResp.StatusCode)
+	if probeProxyAResp.StatusCode != http.StatusOK {
+		t.Fatalf("Key A probe with dynamic proxy must succeed without allowlist, got %d: %s", probeProxyAResp.StatusCode, probeProxyABytes)
 	}
 
 	probeOKBResp, probeOKBBytes := doJSON(http.MethodPost, "/api/v1/probe", nil, authB, map[string]any{
@@ -655,15 +655,15 @@ func TestPerAPIKeyNamespaceRuntimePoliciesIsolationAndHotReload(t *testing.T) {
 		"proxyServer": proxyCustomB,
 	})
 	if probeOKBResp.StatusCode != http.StatusOK {
-		t.Fatalf("Key B probe with whitelisted proxy & LAN URL failed: %d %s", probeOKBResp.StatusCode, probeOKBBytes)
+		t.Fatalf("Key B probe with dynamic proxy & LAN URL failed: %d %s", probeOKBResp.StatusCode, probeOKBBytes)
 	}
-	probeUnallowedBResp, _ := doJSON(http.MethodPost, "/api/v1/probe", nil, authB, map[string]any{
+	probeGlobalBResp, probeGlobalBBytes := doJSON(http.MethodPost, "/api/v1/probe", nil, authB, map[string]any{
 		"userId":      "u1",
 		"url":         publicTarget,
 		"proxyServer": proxyGlobal,
 	})
-	if probeUnallowedBResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("Key B probe with non-whitelisted proxy must return 403, got %d", probeUnallowedBResp.StatusCode)
+	if probeGlobalBResp.StatusCode != http.StatusOK {
+		t.Fatalf("Key B probe with any valid proxy must succeed without allowlist, got %d: %s", probeGlobalBResp.StatusCode, probeGlobalBBytes)
 	}
 	probeMetaBResp, _ := doJSON(http.MethodPost, "/api/v1/probe", nil, authB, map[string]any{
 		"userId": "u1",
@@ -673,20 +673,20 @@ func TestPerAPIKeyNamespaceRuntimePoliciesIsolationAndHotReload(t *testing.T) {
 		t.Fatalf("Key B probe to 169.254.169.254 must return 400, got %d", probeMetaBResp.StatusCode)
 	}
 
-	// Admin /admin/api/probe uses standalone/global allowlist (127.0.0.1:1080 allowed, 127.0.0.1:7890 forbidden)
+	// Admin /admin/api/probe allows any valid dynamic proxy without allowlist restriction
 	adminProbeOK, _ := doJSON(http.MethodPost, "/admin/api/probe", adminCookie, csrf, map[string]any{
 		"url":         publicTarget,
 		"proxyServer": proxyGlobal,
 	})
 	if adminProbeOK.StatusCode != http.StatusOK {
-		t.Fatalf("admin probe with global whitelisted proxy 127.0.0.1:1080 failed: %d", adminProbeOK.StatusCode)
+		t.Fatalf("admin probe with proxy 127.0.0.1:1080 failed: %d", adminProbeOK.StatusCode)
 	}
-	adminProbeForbidden, _ := doJSON(http.MethodPost, "/admin/api/probe", adminCookie, csrf, map[string]any{
+	adminProbeOther, _ := doJSON(http.MethodPost, "/admin/api/probe", adminCookie, csrf, map[string]any{
 		"url":         publicTarget,
 		"proxyServer": proxyCustomB,
 	})
-	if adminProbeForbidden.StatusCode != http.StatusForbidden {
-		t.Fatalf("admin probe must not inherit Key B's proxy allowlist, got %d", adminProbeForbidden.StatusCode)
+	if adminProbeOther.StatusCode != http.StatusOK {
+		t.Fatalf("admin probe with other valid proxy must succeed without allowlist, got %d", adminProbeOther.StatusCode)
 	}
 
 	// 8. Live Hot-Update without Container Restart & Full Reset ({}) to Global Inheritance

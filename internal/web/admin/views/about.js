@@ -186,7 +186,7 @@ export function renderAboutView(container, ctx) {
 
   const version = (typeof boot.version === 'string' && boot.version.trim())
     ? boot.version.trim()
-    : '0.4.0';
+    : '0.4.1';
   const brandName = (typeof boot.brandName === 'string' && boot.brandName.trim())
     ? boot.brandName.trim()
     : 'AnGe-Chrome';
