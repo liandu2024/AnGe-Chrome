@@ -238,10 +238,26 @@ func (s *Server) readAndCacheCursorMapFile(cleanPath string) ([]byte, string, bo
 // to default latencyHint:'interactive', silently auto-resume on construction, capture-phase passive user gestures,
 // and foreground lifecycle events (visibilitychange/focus/pageshow) without showing any UI pill or blocking input,
 // while obeying same-origin postMessage({type:'ange-audio-control', action:'suspend'|'resume'|'unlock'}) from shell.html.
+// In plain HTTP insecure contexts where browsers hide [SecureContext] AudioWorklet / AudioWorkletNode APIs, it also
+// provides a zero-dependency feature-detected AudioBufferSourceNode playback fallback for Selkies' 'audio-frame-processor'.
 func buildAudioUnlockAndControlJS() string {
 	return `try{(function(){` +
 		`var agAudioContexts=[];` +
 		`var agAudioMutedByShell=false;` +
+		`var flushCtxWorklets=function(c){` +
+		`if(!c||!Array.isArray(c.__angeWorkletFlushes))return;` +
+		`for(var fi=0;fi<c.__angeWorkletFlushes.length;fi++){` +
+		`try{c.__angeWorkletFlushes[fi]();}catch(e){}` +
+		`}` +
+		`};` +
+		`var registerCtxWorkletFlush=function(c,fn){` +
+		`if(!c||typeof fn!=='function')return;` +
+		`if(!Array.isArray(c.__angeWorkletFlushes)){` +
+		`var arr=[];` +
+		`try{Object.defineProperty(c,'__angeWorkletFlushes',{value:arr,configurable:true});}catch(e){try{c.__angeWorkletFlushes=arr;}catch(e2){return;}}` +
+		`}` +
+		`c.__angeWorkletFlushes.push(fn);` +
+		`};` +
 		`var pruneAudioContexts=function(){` +
 		`for(var i=agAudioContexts.length-1;i>=0;i--){` +
 		`var c=agAudioContexts[i];` +
@@ -266,7 +282,9 @@ func buildAudioUnlockAndControlJS() string {
 		`pruneAudioContexts();` +
 		`for(var i=0;i<agAudioContexts.length;i++){` +
 		`var c=agAudioContexts[i];` +
-		`if(c&&c.state==='running'){` +
+		`if(!c)continue;` +
+		`flushCtxWorklets(c);` +
+		`if(c.state==='running'){` +
 		`try{var p=c.suspend();if(p&&typeof p.catch==='function')p.catch(function(){});}catch(e){}` +
 		`}` +
 		`}` +
@@ -284,6 +302,10 @@ func buildAudioUnlockAndControlJS() string {
 		`}else{` +
 		`ctx=new Orig(opts);` +
 		`}` +
+		`if(ctx&&!ctx.audioWorklet){` +
+		`var awShim={addModule:function(){return Promise.resolve();}};` +
+		`try{Object.defineProperty(ctx,'audioWorklet',{value:awShim,configurable:true,enumerable:true});}catch(e){try{ctx.audioWorklet=awShim;}catch(e2){}}` +
+		`}` +
 		`pruneAudioContexts();` +
 		`agAudioContexts.push(ctx);` +
 		`var origResume=(ctx&&typeof ctx.resume==='function')?ctx.resume.bind(ctx):null;` +
@@ -297,13 +319,15 @@ func buildAudioUnlockAndControlJS() string {
 		`}` +
 		`if(ctx&&typeof ctx.addEventListener==='function'){` +
 		`ctx.addEventListener('statechange',function(){` +
-		`if(!ctx||ctx.state==='closed'){pruneAudioContexts();return;}` +
+		`if(!ctx||ctx.state==='closed'){flushCtxWorklets(ctx);pruneAudioContexts();return;}` +
 		`if(agAudioMutedByShell&&ctx.state==='running'){` +
+		`flushCtxWorklets(ctx);` +
 		`try{var sp=ctx.suspend();if(sp&&typeof sp.catch==='function')sp.catch(function(){});}catch(e){}` +
 		`}` +
 		`});` +
 		`}` +
 		`if(agAudioMutedByShell){` +
+		`flushCtxWorklets(ctx);` +
 		`try{var sp0=ctx.suspend();if(sp0&&typeof sp0.catch==='function')sp0.catch(function(){});}catch(e){}` +
 		`}else if(typeof document==='undefined'||document.visibilityState!=='hidden'){` +
 		`rawResumeContext(ctx);` +
@@ -317,6 +341,156 @@ func buildAudioUnlockAndControlJS() string {
 		`};` +
 		`wrapAC('AudioContext');` +
 		`wrapAC('webkitAudioContext');` +
+		`if(typeof window.AudioWorkletNode==='undefined'){` +
+		`var toFloat32PCM=function(buf){` +
+		`if(!buf)return null;` +
+		`if(Object.prototype.toString.call(buf)==='[object Float32Array]')return buf;` +
+		`if(buf.buffer&&typeof buf.byteOffset==='number'&&typeof buf.byteLength==='number'){` +
+		`var viewFloats=Math.floor(buf.byteLength/4);` +
+		`if(!(viewFloats>0))return null;` +
+		`if(buf.byteOffset%4===0){return new Float32Array(buf.buffer,buf.byteOffset,viewFloats);}` +
+		`var copyAb=buf.buffer.slice(buf.byteOffset,buf.byteOffset+viewFloats*4);` +
+		`return new Float32Array(copyAb);` +
+		`}` +
+		`if(typeof buf.byteLength==='number'){` +
+		`var abFloats=Math.floor(buf.byteLength/4);` +
+		`if(!(abFloats>0))return null;` +
+		`return new Float32Array(buf,0,abFloats);` +
+		`}` +
+		`return null;` +
+		`};` +
+		`var AudioWorkletNodePolyfill=function(ctx,name,options){` +
+		`if(name!=='audio-frame-processor'){` +
+		`throw new Error('HTTP AudioWorkletNode fallback only supports audio-frame-processor');` +
+		`}` +
+		`if(!ctx||typeof ctx.createGain!=='function'){` +
+		`throw new TypeError('HTTP AudioWorkletNode fallback requires a valid AudioContext');` +
+		`}` +
+		`var rawCh=(options&&options.processorOptions&&options.processorOptions.channels)||(options&&options.outputChannelCount&&options.outputChannelCount[0])||2;` +
+		`var channels=Number(rawCh);` +
+		`if(!(channels>=1)){channels=2;}` +
+		`channels=Math.max(1,Math.min(8,Math.floor(channels)));` +
+		`var outNode=ctx.createGain();` +
+		`var MC=(typeof MessageChannel==='function')?MessageChannel:(window&&window.MessageChannel);` +
+		`var ch=new MC();` +
+		`try{Object.defineProperty(outNode,'port',{value:ch.port1,configurable:true,enumerable:true});}catch(e){outNode.port=ch.port1;}` +
+		`var SAMPLE_RATE=48000;` +
+		`var nextTime=0;` +
+		`var scheduled=0;` +
+		`var droppedOldest=0;` +
+		`var levelAcc=0;` +
+		`var levelCount=0;` +
+		`var pcmPort=null;` +
+		`var closed=false;` +
+		`var activeSources=new Set();` +
+		`var stopActiveSources=function(){` +
+		`activeSources.forEach(function(s){` +
+		`try{s.onended=null;}catch(e){}` +
+		`try{s.stop(0);}catch(e){try{s.stop();}catch(e2){}}` +
+		`try{s.disconnect();}catch(e){}` +
+		`});` +
+		`activeSources.clear();` +
+		`scheduled=0;` +
+		`nextTime=0;` +
+		`};` +
+		`var closePcmPort=function(){` +
+		`if(pcmPort){` +
+		`try{pcmPort.onmessage=null;}catch(e){}` +
+		`try{if(typeof pcmPort.close==='function')pcmPort.close();}catch(e){}` +
+		`pcmPort=null;` +
+		`}` +
+		`};` +
+		`var teardown=function(){` +
+		`if(closed)return;` +
+		`closed=true;` +
+		`stopActiveSources();` +
+		`closePcmPort();` +
+		`try{ch.port2.onmessage=null;}catch(e){}` +
+		`try{if(typeof ch.port2.close==='function')ch.port2.close();}catch(e){}` +
+		`};` +
+		`registerCtxWorkletFlush(ctx,stopActiveSources);` +
+		`if(agAudioContexts.indexOf(ctx)===-1){agAudioContexts.push(ctx);}` +
+		`var enqueue=function(buf,isQuiet){` +
+		`void isQuiet;` +
+		`if(closed||!ctx||ctx.state!=='running'||agAudioMutedByShell){` +
+		`nextTime=0;` +
+		`return;` +
+		`}` +
+		`var pcm=toFloat32PCM(buf);` +
+		`if(!pcm||!(pcm.length>0))return;` +
+		`var frames=Math.floor(pcm.length/channels);` +
+		`if(!(frames>0))return;` +
+		`var now=Number(ctx.currentTime)||0;` +
+		`var wasPriming=(nextTime<now+0.004);` +
+		`if(wasPriming){` +
+		`nextTime=now+0.035;` +
+		`}else if(nextTime-now>0.25){` +
+		`droppedOldest++;` +
+		`return;` +
+		`}` +
+		`var ab=ctx.createBuffer(channels,frames,SAMPLE_RATE);` +
+		`var fadeFrames=wasPriming?Math.min(frames,96):0;` +
+		`for(var c=0;c<channels;c++){` +
+		`var dst=ab.getChannelData(c);` +
+		`for(var f=0,idx=c;f<frames;f++,idx+=channels){` +
+		`var s=pcm[idx];` +
+		`if(f<fadeFrames){s*=((f+1)/(fadeFrames+1));}` +
+		`dst[f]=s;` +
+		`if(c===0){levelAcc+=s*s;}` +
+		`}` +
+		`}` +
+		`levelCount+=frames;` +
+		`var src=ctx.createBufferSource();` +
+		`src.buffer=ab;` +
+		`src.connect(outNode);` +
+		`activeSources.add(src);` +
+		`scheduled++;` +
+		`src.onended=function(){` +
+		`if(activeSources.delete(src)){if(scheduled>0)scheduled--;}` +
+		`try{src.disconnect();}catch(e){}` +
+		`};` +
+		`var dur=(typeof ab.duration==='number'&&ab.duration>0)?ab.duration:(frames/SAMPLE_RATE);` +
+		`try{` +
+		`src.start(nextTime);` +
+		`nextTime+=dur;` +
+		`}catch(e){` +
+		`if(activeSources.delete(src)){if(scheduled>0)scheduled--;}` +
+		`try{src.disconnect();}catch(e2){}` +
+		`}` +
+		`};` +
+		`var receive=function(d){` +
+		`if(!d||typeof d!=='object'||closed)return;` +
+		`if(d.type==='pcmPort'&&d.port){` +
+		`if(pcmPort&&pcmPort!==d.port){closePcmPort();}` +
+		`pcmPort=d.port;` +
+		`pcmPort.onmessage=function(m){if(m&&m.data)receive(m.data);};` +
+		`try{if(typeof pcmPort.start==='function')pcmPort.start();}catch(e){}` +
+		`return;` +
+		`}` +
+		`if(d.type==='getBufferSize'){` +
+		`var nowT=(ctx&&typeof ctx.currentTime==='number')?ctx.currentTime:0;` +
+		`var durMs=(!closed&&ctx&&ctx.state==='running'&&!agAudioMutedByShell&&nextTime>nowT)?Math.max(0,(nextTime-nowT)*1000):0;` +
+		`var lv=levelCount>0?Math.sqrt(levelAcc/levelCount):0;` +
+		`levelAcc=0;` +
+		`levelCount=0;` +
+		`try{ch.port2.postMessage({type:'audioBufferSize',size:scheduled,durationMs:durMs,underrunSamples:0,droppedOldest:droppedOldest,level:lv});}catch(e){}` +
+		`return;` +
+		`}` +
+		`if(d.audioData){enqueue(d.audioData,!!d.quiet);return;}` +
+		`if(d.quiet){return;}` +
+		`};` +
+		`ch.port2.onmessage=function(ev){if(ev&&ev.data)receive(ev.data);};` +
+		`try{if(typeof ch.port2.start==='function')ch.port2.start();}catch(e){}` +
+		`if(typeof ctx.addEventListener==='function'){` +
+		`ctx.addEventListener('statechange',function(){` +
+		`if(!ctx||ctx.state!=='running'){stopActiveSources();}` +
+		`if(!ctx||ctx.state==='closed'){teardown();}` +
+		`});` +
+		`}` +
+		`return outNode;` +
+		`};` +
+		`window.AudioWorkletNode=AudioWorkletNodePolyfill;` +
+		`}` +
 		`var onPassiveGesture=function(){if(!agAudioMutedByShell){resumeTrackedContexts();}};` +
 		`['pointerdown','mousedown','touchstart','keydown','click'].forEach(function(ev){` +
 		`window.addEventListener(ev,onPassiveGesture,{capture:true,passive:true});` +

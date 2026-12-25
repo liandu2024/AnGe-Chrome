@@ -135,7 +135,7 @@ func New(drv driver.BrowserDriver, hooks Hooks) (*Handler, error) {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
 			pr.SetXForwarded()
-			if pr.In.Method == http.MethodGet && isSelkiesEntryPath(pr.In.URL.Path) && h.htmlHeadSnippet() != nil {
+			if pr.In.Method == http.MethodGet && ((isSelkiesEntryPath(pr.In.URL.Path) && h.htmlHeadSnippet() != nil) || isSelkiesCoreJSPath(pr.In.URL.Path)) {
 				pr.Out.Header.Del("Accept-Encoding")
 				pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), ctxKeyOrigRequest{}, pr.In))
 			}
@@ -171,24 +171,62 @@ func isSelkiesEntryPath(rawPath string) bool {
 	return p == "" || p == "/" || p == "/index.html"
 }
 
+func isSelkiesCoreJSPath(rawPath string) bool {
+	p := strings.TrimPrefix(rawPath, "/_s")
+	return p == "/selkies-core.js"
+}
+
+var (
+	selkiesSecureCheckNeedle = []byte("window.isSecureContext?(window.VideoDecoder===void 0?")
+	selkiesSecureCheckPatch  = []byte("(window.isSecureContext||window.__angeAllowInsecureStream)?(window.VideoDecoder===void 0?")
+)
+
 func (h *Handler) modifyResponse(resp *http.Response) error {
 	if resp == nil || resp.Request == nil {
 		return nil
 	}
-	if resp.Request.Method != http.MethodGet || !isSelkiesEntryPath(resp.Request.URL.Path) {
+	if resp.Request.Method != http.MethodGet || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
+		return nil
+	}
+
+	// Patch Selkies preflight secure-context gate so WebKit/iOS Safari (where window.isSecureContext
+	// is non-configurable) can still initialize JPEG video + HTTP audio fallback on LAN HTTP origins.
+	if isSelkiesCoreJSPath(resp.Request.URL.Path) {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if !strings.Contains(ct, "javascript") && !strings.Contains(ct, "ecmascript") {
+			return nil
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTMLInjectBytes+1))
+		if err != nil {
+			return err
+		}
+		if len(body) > maxHTMLInjectBytes {
+			resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), resp.Body))
+			return nil
+		}
+		_ = resp.Body.Close()
+		patched := bytes.Replace(body, selkiesSecureCheckNeedle, selkiesSecureCheckPatch, 1)
+		resp.Body = io.NopCloser(bytes.NewReader(patched))
+		resp.ContentLength = int64(len(patched))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(patched)))
+		if !bytes.Equal(patched, body) {
+			resp.Header.Set("Cache-Control", "no-store")
+			resp.Header.Del("ETag")
+		}
+		return nil
+	}
+
+	if !isSelkiesEntryPath(resp.Request.URL.Path) {
 		return nil
 	}
 	fn := h.htmlHeadSnippet()
 	if fn == nil {
 		return nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
 	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
-		return nil
-	}
-	if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
 		return nil
 	}
 

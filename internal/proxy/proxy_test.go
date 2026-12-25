@@ -302,3 +302,62 @@ func TestProxyHTMLHeadInjectionAndGatewayCookieStripping(t *testing.T) {
 		t.Fatalf("non-HTML asset was unexpectedly modified: %q", string(jsBody))
 	}
 }
+
+func TestProxyPatchesSelkiesCoreJSForInsecureWebKit(t *testing.T) {
+	upstream := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/selkies-core.js", "/_s/selkies-core.js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("ETag", `"core-v1"`)
+			_, _ = w.Write([]byte(`function yu(){return Pc(),window.isSecureContext?(window.VideoDecoder===void 0?bu():0,!0):!1}`))
+		default:
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`window.isSecureContext?(window.VideoDecoder===void 0?1:2):0`))
+		}
+	}))
+	defer upstream.Close()
+
+	drv, err := driver.NewWithDialer(&config.Config{
+		Driver:       config.DriverSelkies,
+		UpstreamAddr: upstream.HostPort,
+		CDPAddr:      "127.0.0.1:9222",
+	}, upstream.Listener.DialContext)
+	if err != nil {
+		t.Fatalf("driver.NewWithDialer: %v", err)
+	}
+	px, err := New(drv, Hooks{Dial: upstream.Listener.DialContext})
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+
+	gw := testpipe.NewServer(px)
+	defer gw.Close()
+	cli := gw.Client()
+
+	for _, p := range []string{"/selkies-core.js", "/_s/selkies-core.js"} {
+		resp, err := cli.Get(gw.BaseURL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		want := `function yu(){return Pc(),(window.isSecureContext||window.__angeAllowInsecureStream)?(window.VideoDecoder===void 0?bu():0,!0):!1}`
+		if string(body) != want {
+			t.Fatalf("GET %s body mismatch:\ngot:  %s\nwant: %s", p, string(body), want)
+		}
+		if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("ETag") != "" {
+			t.Fatalf("GET %s expected no-store & stripped ETag, got cc=%q etag=%q", p, resp.Header.Get("Cache-Control"), resp.Header.Get("ETag"))
+		}
+	}
+
+	// Non-core JS files remain untouched
+	otherResp, err := cli.Get(gw.BaseURL + "/other.js")
+	if err != nil {
+		t.Fatalf("GET /other.js: %v", err)
+	}
+	otherBody, _ := io.ReadAll(otherResp.Body)
+	_ = otherResp.Body.Close()
+	if string(otherBody) != `window.isSecureContext?(window.VideoDecoder===void 0?1:2):0` {
+		t.Fatalf("GET /other.js was unexpectedly modified: %q", string(otherBody))
+	}
+}
