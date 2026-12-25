@@ -106,7 +106,7 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		if isMutatingMethod(r.Method) {
-			if code, msg, ok := verifyAdminCSRF(r); !ok {
+			if code, msg, ok := verifyAdminCSRF(r, s.cfg != nil && s.cfg.TrustProxy); !ok {
 				writeJSON(w, http.StatusForbidden, map[string]any{
 					"error":   code,
 					"message": msg,
@@ -128,20 +128,38 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
-func verifyAdminCSRF(r *http.Request) (string, string, bool) {
+func verifyAdminCSRF(r *http.Request, trustProxy bool) (string, string, bool) {
 	if strings.TrimSpace(r.Header.Get(AdminCSRFHeader)) != "1" {
 		return "csrf_header_required", "missing required X-AnGe-Admin: 1 header", false
 	}
+	var trustedFwdHost string
+	if trustProxy {
+		if rawFwd := r.Header.Get("X-Forwarded-Host"); rawFwd != "" {
+			first := strings.TrimSpace(strings.Split(rawFwd, ",")[0])
+			if first != "" && !strings.ContainsAny(first, " \t\r\n/@\\") {
+				trustedFwdHost = first
+			}
+		}
+	}
+	matchesGatewayHost := func(candidateHost string) bool {
+		if candidateHost == "" {
+			return false
+		}
+		if strings.EqualFold(candidateHost, r.Host) {
+			return true
+		}
+		return trustedFwdHost != "" && strings.EqualFold(candidateHost, trustedFwdHost)
+	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+		if err != nil || !matchesGatewayHost(u.Host) {
 			return "csrf_origin_mismatch", "request Origin does not match gateway Host", false
 		}
 		return "", "", true
 	}
 	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
 		u, err := url.Parse(referer)
-		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+		if err != nil || !matchesGatewayHost(u.Host) {
 			return "csrf_referer_mismatch", "request Referer does not match gateway Host", false
 		}
 	}
@@ -217,7 +235,7 @@ func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "admin_session_required"})
 		return
 	}
-	if code, msg, ok := verifyAdminCSRF(r); !ok {
+	if code, msg, ok := verifyAdminCSRF(r, s.cfg != nil && s.cfg.TrustProxy); !ok {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": code, "message": msg})
 		return
 	}
@@ -279,7 +297,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "admin_session_required"})
 		return
 	}
-	if code, msg, ok := verifyAdminCSRF(r); !ok {
+	if code, msg, ok := verifyAdminCSRF(r, s.cfg != nil && s.cfg.TrustProxy); !ok {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": code, "message": msg})
 		return
 	}
@@ -1291,9 +1309,10 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 			s.pool.UpdateNamespacePolicy(updated.EffectiveNamespace)
 		}
 		if hadPrevKey && prevKey.EffectiveNamespace != updated.EffectiveNamespace {
-			s.hotSwitchImmersiveWorkspaces(r.Context(), updated.EffectiveNamespace)
+			s.hotSwitchUIModeWorkspaces(r.Context(), updated.EffectiveNamespace)
 			s.hotSyncMobileAutoAdaptWorkspaces(r.Context(), updated.EffectiveNamespace)
 			s.hotSyncNewTabMediaPolicyWorkspaces(r.Context(), updated.EffectiveNamespace)
+			s.hotSyncSingleTabModeWorkspaces(r.Context(), updated.EffectiveNamespace)
 			if s.pool != nil {
 				s.pool.ReconcileRuntimeContainersForNamespaces(r.Context(), updated.EffectiveNamespace)
 			}
@@ -1389,8 +1408,11 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 		if s.pool != nil {
 			s.pool.UpdateNamespacePolicy(ns)
 		}
+		defaultUIModeChanged := prevEff.DefaultUIMode != effective.DefaultUIMode
 		immersiveMethodChanged := prevEff.ImmersiveMethod != effective.ImmersiveMethod
-		if immersiveMethodChanged {
+		if defaultUIModeChanged {
+			s.hotSwitchUIModeWorkspaces(r.Context(), ns)
+		} else if immersiveMethodChanged {
 			s.hotSwitchImmersiveWorkspaces(r.Context(), ns)
 		}
 		mobileAutoAdaptChanged := prevEff.MobileAutoAdapt != effective.MobileAutoAdapt
@@ -1400,6 +1422,10 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 		newTabMediaPolicyChanged := prevEff.NewTabMediaPolicy != effective.NewTabMediaPolicy
 		if newTabMediaPolicyChanged {
 			s.hotSyncNewTabMediaPolicyWorkspaces(r.Context(), ns)
+		}
+		singleTabModeChanged := prevEff.SingleTabMode != effective.SingleTabMode
+		if singleTabModeChanged {
+			s.hotSyncSingleTabModeWorkspaces(r.Context(), ns)
 		}
 		extensionsChanged := !store.ChromeExtensionsEqual(prevEff.ChromeExtensions, effective.ChromeExtensions)
 		notificationsChanged := prevEff.AllowNotifications != effective.AllowNotifications
@@ -1422,9 +1448,11 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 			"effective":                effective,
 			"globalDefault":            s.store.ResolveEffectivePolicy(store.StandaloneNamespace),
 			"sidebarChanged":           prevEff.HideSelkiesSidebar != effective.HideSelkiesSidebar,
+			"defaultUiModeChanged":     defaultUIModeChanged,
 			"immersiveMethodChanged":   immersiveMethodChanged,
 			"mobileAutoAdaptChanged":   mobileAutoAdaptChanged,
 			"newTabMediaPolicyChanged": newTabMediaPolicyChanged,
+			"singleTabModeChanged":     singleTabModeChanged,
 			"extensionsChanged":        extensionsChanged,
 			"notificationsChanged":     notificationsChanged,
 			"scrollbarStyleChanged":    scrollbarStyleChanged,
@@ -1515,6 +1543,10 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		if s.updater != nil {
 			s.updater.NotifySettingsChanged(saved.Updates)
 		}
+		defaultUIModeChanged := store.NormalizeUIModeOrDefault(prevSettings.DefaultUIMode) != store.NormalizeUIModeOrDefault(saved.DefaultUIMode)
+		if defaultUIModeChanged {
+			s.hotSwitchUIModeWorkspaces(r.Context(), s.store.NamespacesInheritingDefaultUIMode()...)
+		}
 		if store.NormalizeImmersiveMethod(prevSettings.ImmersiveMethod) != store.NormalizeImmersiveMethod(saved.ImmersiveMethod) {
 			s.hotSwitchImmersiveWorkspaces(r.Context(), s.store.NamespacesInheritingImmersiveMethod()...)
 		}
@@ -1523,6 +1555,9 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if store.NormalizeNewTabMediaPolicy(prevSettings.NewTabMediaPolicy) != store.NormalizeNewTabMediaPolicy(saved.NewTabMediaPolicy) {
 			s.hotSyncNewTabMediaPolicyWorkspaces(r.Context(), s.store.NamespacesInheritingNewTabMediaPolicy()...)
+		}
+		if prevSettings.SingleTabMode != saved.SingleTabMode {
+			s.hotSyncSingleTabModeWorkspaces(r.Context(), s.store.NamespacesInheritingSingleTabMode()...)
 		}
 		scrollbarStyleChanged := store.NormalizeScrollbarStyle(prevSettings.ScrollbarStyle) != store.NormalizeScrollbarStyle(saved.ScrollbarStyle)
 		fontFallbackChanged := store.NormalizeFontFallback(prevSettings.FontFallback) != store.NormalizeFontFallback(saved.FontFallback)
@@ -1537,6 +1572,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                    true,
 			"settings":              saved,
+			"defaultUiModeChanged":  defaultUIModeChanged,
 			"scrollbarStyleChanged": scrollbarStyleChanged,
 			"fontFallbackChanged":   fontFallbackChanged,
 			"reconciledIdleCount":   reconciledIdle,

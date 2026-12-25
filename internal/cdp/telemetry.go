@@ -1560,10 +1560,14 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		return err
 	}
 
+	endTransition := c.BeginManagedSingleTabTransition(5 * time.Second)
+	defer endTransition()
+
 	newTabID, blankWS, blankErr := c.openBlankTabTarget(ctx)
 	if blankErr != nil {
 		return err
 	}
+	c.AllowTemporarySingleTabTarget(newTabID, 5*time.Second)
 	if navErr := c.navigateWithOptionsViaWS(ctx, blankWS, fallbackURL, OpenOptions{
 		InPlace:    true,
 		Async:      true,
@@ -1575,6 +1579,9 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 			cancel()
 		}
 		return navErr
+	}
+	if newTabID != "" {
+		c.SetSingleTabPrimaryTarget(newTabID)
 	}
 	if isValidTabID(retryChosen.ID) && newTabID != "" && newTabID != retryChosen.ID {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -1048,11 +1048,56 @@ func (p *PoolManager) ContainerNeedsImmersiveRecreate(ctx context.Context, inst 
 	return p.ContainerNeedsKioskSwitch(ctx, inst) || p.ContainerNeedsAppLauncherUpgrade(ctx, inst)
 }
 
-// HotSwitchImmersiveKiosk gracefully stops, recreates (preserving /config), and asynchronously re-wakes
-// a running immersive workspace container when its desired kiosk state differs from its live container label
-// or when a legacy token-less container is switched into immersive+app mode.
-func (p *PoolManager) HotSwitchImmersiveKiosk(ctx context.Context, inst *WorkspaceInstance) (bool, error) {
-	if inst == nil || inst.UIMode() != store.UIModeImmersive {
+// SyncTargetUIModeForNamespaces updates in-memory targetUIMode across all initialized workspaces
+// belonging to namespaces (including sleeping ones, without waking them) to match their effective policy DefaultUIMode.
+func (p *PoolManager) SyncTargetUIModeForNamespaces(namespaces ...string) {
+	allowAll := len(namespaces) == 0
+	allowNS := make(map[string]bool, len(namespaces))
+	for _, ns := range namespaces {
+		if clean := strings.ToLower(strings.TrimSpace(ns)); clean != "" {
+			allowNS[clean] = true
+		}
+	}
+
+	p.mu.RLock()
+	matched := make([]*WorkspaceInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		ns := strings.ToLower(strings.TrimSpace(inst.Identity.Namespace))
+		if ns == "" {
+			ns = store.StandaloneNamespace
+		}
+		if allowAll || allowNS[ns] {
+			matched = append(matched, inst)
+		}
+	}
+	p.mu.RUnlock()
+
+	for _, inst := range matched {
+		eff := p.store.ResolveEffectivePolicy(inst.Identity.Namespace)
+		inst.setTargetUIMode(eff.DefaultUIMode)
+	}
+}
+
+// HotSwitchKioskForUIMode sets targetUIMode on inst, persists its WorkspaceRecord UIMode, and
+// smoothly recreates + asynchronously re-wakes a running container (preserving /config) whenever
+// entering/leaving kiosk mode or upgrading a legacy token-less container into immersive+app mode.
+func (p *PoolManager) HotSwitchKioskForUIMode(ctx context.Context, inst *WorkspaceInstance, targetMode string) (bool, error) {
+	if inst == nil {
+		return false, nil
+	}
+	eff := p.store.ResolveEffectivePolicy(inst.Identity.Namespace)
+	cleanMode, err := store.NormalizeUIMode(targetMode, eff.DefaultUIMode)
+	if err != nil {
+		return false, err
+	}
+	inst.setTargetUIMode(cleanMode)
+	_, _ = p.store.EnsureWorkspace(inst.Identity, cleanMode)
+
+	if inst.Manager == nil {
+		return false, nil
+	}
+	st := inst.Manager.State()
+	if st != StateReady && st != StateWaking {
 		return false, nil
 	}
 	if !p.ContainerNeedsImmersiveRecreate(ctx, inst) {
@@ -1064,8 +1109,18 @@ func (p *PoolManager) HotSwitchImmersiveKiosk(ctx context.Context, inst *Workspa
 	}
 	wakeCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, _, _, err := p.TriggerWake(wakeCtx, inst.Identity, store.UIModeImmersive, "", "")
+	_, _, _, err = p.TriggerWake(wakeCtx, inst.Identity, cleanMode, "", "")
 	return true, err
+}
+
+// HotSwitchImmersiveKiosk gracefully stops, recreates (preserving /config), and asynchronously re-wakes
+// a running immersive workspace container when its desired kiosk state differs from its live container label
+// or when a legacy token-less container is switched into immersive+app mode.
+func (p *PoolManager) HotSwitchImmersiveKiosk(ctx context.Context, inst *WorkspaceInstance) (bool, error) {
+	if inst == nil || inst.UIMode() != store.UIModeImmersive {
+		return false, nil
+	}
+	return p.HotSwitchKioskForUIMode(ctx, inst, store.UIModeImmersive)
 }
 
 func (p *PoolManager) expectedPolicyDirLabel(id store.WorkspaceIdentity) string {

@@ -1420,14 +1420,23 @@ const mShort = mod.buildExactMaskedSecret('abcd', '', 'abcd•••••••
 assert.strictEqual(mShort.totalLen, 4);
 assert.strictEqual([...mShort.text].length, 4);
 
-const pubSample = ['https:', '', 'chrome.ange.invalid:4433', ''].join('/');
+const pubLanConfigured = ['https:', '', '192.168.3.21:8443', ''].join('/');
+const domainNonStdOrigin = ['https:', '', 'test-chrome.ok1248.cn:4433', ''].join('/');
+const pubDomainConfigured = ['https:', '', 'chrome.ange.invalid:4433', ''].join('/');
 const lanSample = ['http:', '', '192.168.1.20:8080', ''].join('/');
-assert.strictEqual(mod.formatServiceBaseUrl(pubSample, lanSample), ['https:', '', 'chrome.ange.invalid:4433'].join('/'));
+// 1. Both configuredPublicUrl and currentOrigin present -> always return currentOrigin (stripped of trailing /)
+assert.strictEqual(mod.formatServiceBaseUrl(pubLanConfigured, domainNonStdOrigin), ['https:', '', 'test-chrome.ok1248.cn:4433'].join('/'));
+// 2. Address bar is LAN IP while another publicUrl is configured -> always return currentOrigin LAN IP
+assert.strictEqual(mod.formatServiceBaseUrl(pubDomainConfigured, pubLanConfigured), ['https:', '', '192.168.3.21:8443'].join('/'));
 assert.strictEqual(mod.formatServiceBaseUrl('', lanSample), ['http:', '', '192.168.1.20:8080'].join('/'));
-assert.ok(!mod.formatServiceBaseUrl(pubSample, lanSample).endsWith('/api'));
-const metaPub = mod.resolveSnippetEndpointMeta(mod.formatServiceBaseUrl(pubSample, lanSample), lanSample, '192.168.1.20:8080');
-assert.strictEqual(metaPub.origin, ['https:', '', 'chrome.ange.invalid:4433'].join('/'));
-assert.strictEqual(metaPub.host, 'chrome.ange.invalid:4433');
+// 3. Only when currentOrigin is empty -> fall back to configuredPublicUrl (stripped of trailing ///)
+assert.strictEqual(mod.formatServiceBaseUrl(pubDomainConfigured + '//', ''), ['https:', '', 'chrome.ange.invalid:4433'].join('/'));
+assert.strictEqual(mod.formatServiceBaseUrl(pubDomainConfigured, '   '), ['https:', '', 'chrome.ange.invalid:4433'].join('/'));
+assert.strictEqual(mod.formatServiceBaseUrl('', ''), '');
+assert.ok(!mod.formatServiceBaseUrl(pubLanConfigured, domainNonStdOrigin).endsWith('/api'));
+const metaDomain = mod.resolveSnippetEndpointMeta(mod.formatServiceBaseUrl(pubLanConfigured, domainNonStdOrigin), domainNonStdOrigin, 'test-chrome.ok1248.cn:4433');
+assert.strictEqual(metaDomain.origin, ['https:', '', 'test-chrome.ok1248.cn:4433'].join('/'));
+assert.strictEqual(metaDomain.host, 'test-chrome.ok1248.cn:4433');
 const metaFallback = mod.resolveSnippetEndpointMeta('not a url', lanSample, '192.168.1.20:8080');
 assert.strictEqual(metaFallback.origin, ['http:', '', '192.168.1.20:8080'].join('/'));
 assert.strictEqual(metaFallback.host, '192.168.1.20:8080');
@@ -1453,6 +1462,10 @@ assert.strictEqual(i18n.t('keys.copiedUrlToast'), 'Copied service URL');
 		if out, runErr := cmd.CombinedOutput(); runErr != nil {
 			t.Fatalf("buildExactMaskedSecret & serviceBaseUrl Node verification failed: %v\n%s", runErr, string(out))
 		}
+	}
+	settingsSrc := fileContents[filepath.Join("views", "settings.js")]
+	if !strings.Contains(settingsSrc, "PUBLIC_URL=${publicUrlVal}") {
+		t.Fatal("views/settings.js missing optional PUBLIC_URL display in #st-readonly-env")
 	}
 	auditSrc := fileContents[filepath.Join("views", "audit.js")]
 	if !strings.Contains(auditSrc, `api.listAudit(`) {
@@ -1808,5 +1821,197 @@ func TestAdminAboutSiteIconsAllowlistSVGPriorityCacheAndCSPSandbox(t *testing.T)
 	badResp, _ := doIconReq(http.MethodGet, "badonly", adminCookie)
 	if badResp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 when all icon candidates are invalid/unsafe, got %d", badResp.StatusCode)
+	}
+}
+
+func TestVerifyAdminCSRFTrustedForwardedHostAndNonStandardPort(t *testing.T) {
+	newCSRFReq := func(host string, headers map[string]string) *http.Request {
+		req, err := http.NewRequest(http.MethodPost, buildTestURL("http", "://", host, "/admin/api/keys"), nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest: %v", err)
+		}
+		req.Host = host
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		return req
+	}
+
+	nonStdHost := "test-chrome.ok1248.cn:4433"
+	strippedHost := "test-chrome.ok1248.cn"
+	nonStdOrigin := buildTestURL("https", "://", nonStdHost, "")
+	nonStdReferer := buildTestURL("https", "://", nonStdHost, "/admin")
+	evilOrigin := buildTestURL("https", "://", "evil.invalid:4433", "")
+
+	// 1. TrustProxy=true accepts Origin & Referer matching X-Forwarded-Host (including :4433 and multi-hop CSV first host)
+	for _, tc := range []struct {
+		name    string
+		host    string
+		trust   bool
+		headers map[string]string
+		wantOK  bool
+		wantErr string
+	}{
+		{
+			name:  "trustProxy=true allows non-standard port Origin via X-Forwarded-Host when proxy sends Host $host",
+			host:  strippedHost,
+			trust: true,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost,
+				"Origin":           nonStdOrigin,
+			},
+			wantOK: true,
+		},
+		{
+			name:  "trustProxy=true allows first entry of comma-separated X-Forwarded-Host for Origin",
+			host:  "127.0.0.1:8088",
+			trust: true,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost + ", internal-proxy.local:8080",
+				"Origin":           nonStdOrigin,
+			},
+			wantOK: true,
+		},
+		{
+			name:  "trustProxy=true allows first entry of comma-separated X-Forwarded-Host for Referer",
+			host:  strippedHost,
+			trust: true,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost + ", internal-proxy.local:8080",
+				"Referer":          nonStdReferer,
+			},
+			wantOK: true,
+		},
+		{
+			name:  "trustProxy=true rejects non-first entry in comma-separated X-Forwarded-Host",
+			host:  strippedHost,
+			trust: true,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost + ", internal-proxy.local:8080",
+				"Origin":           buildTestURL("https", "://", "internal-proxy.local:8080", ""),
+			},
+			wantOK:  false,
+			wantErr: "csrf_origin_mismatch",
+		},
+		{
+			name:  "trustProxy=true still rejects cross-site Origin",
+			host:  strippedHost,
+			trust: true,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost,
+				"Origin":           evilOrigin,
+			},
+			wantOK:  false,
+			wantErr: "csrf_origin_mismatch",
+		},
+		{
+			name:  "trustProxy=false rejects Origin that only matches X-Forwarded-Host",
+			host:  "127.0.0.1:8088",
+			trust: false,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost,
+				"Origin":           nonStdOrigin,
+			},
+			wantOK:  false,
+			wantErr: "csrf_origin_mismatch",
+		},
+		{
+			name:  "trustProxy=false rejects Referer that only matches X-Forwarded-Host",
+			host:  "127.0.0.1:8088",
+			trust: false,
+			headers: map[string]string{
+				AdminCSRFHeader:    "1",
+				"X-Forwarded-Host": nonStdHost,
+				"Referer":          nonStdReferer,
+			},
+			wantOK:  false,
+			wantErr: "csrf_referer_mismatch",
+		},
+		{
+			name:  "trustProxy=false still accepts Origin matching r.Host",
+			host:  "192.168.3.21:8443",
+			trust: false,
+			headers: map[string]string{
+				AdminCSRFHeader: "1",
+				"Origin":        buildTestURL("https", "://", "192.168.3.21:8443", ""),
+			},
+			wantOK: true,
+		},
+	} {
+		code, _, ok := verifyAdminCSRF(newCSRFReq(tc.host, tc.headers), tc.trust)
+		if ok != tc.wantOK || code != tc.wantErr {
+			t.Fatalf("%s: got (code=%q, ok=%v), want (code=%q, ok=%v)", tc.name, code, ok, tc.wantErr, tc.wantOK)
+		}
+	}
+
+	// 2. End-to-end HTTP integration through Server with TrustProxy=true vs TrustProxy=false
+	runEndToEnd := func(trustProxy bool) int {
+		st, err := store.Open(store.Options{
+			DataDir:       t.TempDir(),
+			FlushInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer st.Close()
+
+		drv := fakeShellDriver{}
+		ctrl := &fakeTabController{}
+		mgr := lifecycle.NewManager(&fakeShellDocker{running: false}, drv, ctrl, lifecycle.Options{
+			TargetContainer: "ange-chrome-browser",
+			ProbeInterval:   50 * time.Millisecond,
+			IdleCheckTick:   time.Hour,
+		})
+		defer mgr.Close()
+
+		px, err := proxy.New(drv, proxy.Hooks{})
+		if err != nil {
+			t.Fatalf("proxy.New: %v", err)
+		}
+		srv, err := New(Dependencies{
+			Config: &config.Config{
+				SessionTTL:     time.Hour,
+				WakingTimeout:  5 * time.Second,
+				TrustProxy:     trustProxy,
+				InsecureCookie: true,
+			},
+			Driver:    drv,
+			Lifecycle: mgr,
+			Proxy:     px,
+			CDP:       ctrl,
+			Store:     st,
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+		gw := testpipe.NewServer(srv)
+		defer gw.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, gw.BaseURL+"/admin/api/setup", strings.NewReader(`{"password":"ProxyPort-Admin-2026!"}`))
+		req.Host = strippedHost
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(AdminCSRFHeader, "1")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", nonStdHost)
+		req.Header.Set("Origin", nonStdOrigin)
+		resp, err := gw.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST /admin/api/setup (trustProxy=%v): %v", trustProxy, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := runEndToEnd(true); got != http.StatusOK {
+		t.Fatalf("TrustProxy=true POST /admin/api/setup via X-Forwarded-Host %s status=%d, want 200", nonStdHost, got)
+	}
+	if got := runEndToEnd(false); got != http.StatusForbidden {
+		t.Fatalf("TrustProxy=false POST /admin/api/setup with mismatched r.Host and spoofed X-Forwarded-Host status=%d, want 403", got)
 	}
 }

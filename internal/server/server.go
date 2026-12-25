@@ -68,16 +68,16 @@ type workspaceRuntime struct {
 // Dependencies bundles pre-constructed components for Server.
 // Either Pool (multi-user dynamic container pool) or Driver+Lifecycle+Proxy (legacy single-container mode) must be provided.
 type Dependencies struct {
-	Config        *config.Config
-	Pool          *lifecycle.PoolManager
-	Driver        driver.BrowserDriver
-	Lifecycle     *lifecycle.Manager
-	Proxy         *proxy.Handler
-	CDP           cdp.Inspector
-	Store         *store.Store
-	Updater       *updater.Manager
-	Tickets       *auth.TicketStore
-	Sessions      *auth.SessionManager
+	Config              *config.Config
+	Pool                *lifecycle.PoolManager
+	Driver              driver.BrowserDriver
+	Lifecycle           *lifecycle.Manager
+	Proxy               *proxy.Handler
+	CDP                 cdp.Inspector
+	Store               *store.Store
+	Updater             *updater.Manager
+	Tickets             *auth.TicketStore
+	Sessions            *auth.SessionManager
 	AdminSessions       *auth.AdminSessionManager
 	RateLimiter         *auth.RateLimiter
 	ProxyBridgeListenFn func(network, address string) (net.Listener, error)
@@ -268,6 +268,9 @@ func New(deps Dependencies) (*Server, error) {
 		s.tabs.allowPrivateURLs = func() bool {
 			return s.effectivePolicy(store.StandaloneNamespace).AllowPrivateURLs
 		}
+		s.tabs.singleTabMode = func() bool {
+			return s.effectivePolicy(store.StandaloneNamespace).SingleTabMode
+		}
 	}
 	if s.px != nil {
 		s.px.SetHTMLHeadSnippet(s.buildSelkiesHeadSnippet)
@@ -400,6 +403,13 @@ func (s *Server) tabRegistryForWorkspace(id store.WorkspaceIdentity, inspector c
 			}
 			return s.effectivePolicy(ns).AllowPrivateURLs
 		}
+		reg.singleTabMode = func() bool {
+			ns := wsIdentity.Namespace
+			if ns == "" {
+				ns = store.StandaloneNamespace
+			}
+			return s.effectivePolicy(ns).SingleTabMode
+		}
 		if s.pool != nil && wsIdentity.WorkspaceKey != "" {
 			reg.ensureAwake = func(ctx context.Context) error {
 				mode := reg.getFallbackUIMode()
@@ -479,9 +489,26 @@ func (s *Server) runtimeForSession(claims *auth.SessionClaims) (*workspaceRuntim
 	} else if s.pool != nil {
 		id = store.StandaloneWorkspace()
 	}
+	pol := s.effectivePolicy(id.Namespace)
 	uiMode := claims.UIMode
-	if id.WorkspaceKey != "" {
-		if rec, ok := s.store.GetWorkspace(id.WorkspaceKey); ok && uiMode == "" {
+	if strings.HasPrefix(claims.SID, "embed:") && strings.TrimSpace(claims.UIMode) != "" {
+		uiMode = strings.TrimSpace(claims.UIMode)
+		if !pol.AllowClientUIModeOverride {
+			uiMode = pol.DefaultUIMode
+		}
+		if s.store != nil && id.WorkspaceKey != "" {
+			_, _ = s.store.EnsureWorkspace(id, uiMode)
+		}
+	} else if !pol.AllowClientUIModeOverride {
+		uiMode = pol.DefaultUIMode
+	} else if id.WorkspaceKey != "" {
+		if s.pool != nil {
+			if inst, ok := s.pool.Get(id.WorkspaceKey); ok {
+				uiMode = inst.UIMode()
+			} else if rec, ok := s.store.GetWorkspace(id.WorkspaceKey); ok && rec.UIMode != "" {
+				uiMode = rec.UIMode
+			}
+		} else if rec, ok := s.store.GetWorkspace(id.WorkspaceKey); ok && rec.UIMode != "" {
 			uiMode = rec.UIMode
 		}
 	}
@@ -505,7 +532,160 @@ func (s *Server) preparePendingWakeTarget(id store.WorkspaceIdentity, uiMode, ta
 	return rt.tabs
 }
 
+func (s *Server) syncRuntimeSingleTabMode(ctx context.Context, rt *workspaceRuntime) {
+	if rt == nil {
+		return
+	}
+	if rt.tabs != nil {
+		rt.tabs.syncAppLinkInterceptor(ctx)
+		return
+	}
+	if rt.cdp == nil || (rt.mgr != nil && rt.mgr.State() != lifecycle.StateReady) {
+		return
+	}
+	ns := rt.id.Namespace
+	if ns == "" {
+		ns = store.StandaloneNamespace
+	}
+	single := s.effectivePolicy(ns).SingleTabMode
+	if stg, ok := rt.cdp.(cdp.SingleTabGuardController); ok {
+		if single {
+			eCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			_ = stg.EnableSingleTabGuard(eCtx, "")
+			cancel()
+		} else {
+			stg.DisableSingleTabGuard()
+		}
+	}
+}
+
+func (s *Server) ensureWorkspaceStandardWindowReady(ctx context.Context, rt *workspaceRuntime) {
+	if rt == nil || rt.uiMode != store.UIModeStandard || rt.tabs == nil {
+		return
+	}
+	if rt.mgr != nil && rt.mgr.State() != lifecycle.StateReady {
+		return
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_ = rt.tabs.RestoreStandardWindows(opCtx)
+	cancel()
+}
+
+func (s *Server) scheduleSingleTabSyncOnWake(rt *workspaceRuntime, reqID string) {
+	if rt == nil || rt.mgr == nil {
+		return
+	}
+	if rt.mgr.State() == lifecycle.StateReady {
+		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.ensureWorkspaceStandardWindowReady(sCtx, rt)
+		s.syncRuntimeSingleTabMode(sCtx, rt)
+		cancel()
+		return
+	}
+	go func() {
+		waitTimeout := 45 * time.Second
+		if s.cfg != nil && s.cfg.WakingTimeout > 0 {
+			waitTimeout = s.cfg.WakingTimeout + 5*time.Second
+		}
+		wCtx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		snap, ch, unsub := rt.mgr.SubscribeWake(reqID)
+		defer unsub()
+		if snap.Stage == lifecycle.StageReady || rt.mgr.State() == lifecycle.StateReady {
+			s.ensureWorkspaceStandardWindowReady(wCtx, rt)
+			s.syncRuntimeSingleTabMode(wCtx, rt)
+			return
+		}
+		for {
+			select {
+			case <-wCtx.Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				if ev.Stage == lifecycle.StageReady {
+					s.ensureWorkspaceStandardWindowReady(wCtx, rt)
+					s.syncRuntimeSingleTabMode(wCtx, rt)
+					return
+				}
+				if ev.Stage == lifecycle.StageError {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) navigateWorkspaceInPlace(ctx context.Context, rt *workspaceRuntime, cleanURL string, async bool) error {
+	if rt == nil || rt.cdp == nil {
+		return errors.New("workspace cdp client unavailable")
+	}
+	var releaseTask func()
+	if rt.mgr != nil {
+		releaseTask = rt.mgr.BeginTask()
+		defer releaseTask()
+	}
+	s.syncRuntimeSingleTabMode(ctx, rt)
+	if ts, ok := rt.cdp.(cdp.WorkspaceTroubleshooter); ok {
+		tCtx, tCancel := context.WithTimeout(ctx, cdp.DefaultAsyncCommitWait)
+		_ = ts.Telemetry().EnsureStarted(tCtx)
+		tCancel()
+	}
+	if rt.tabs != nil {
+		rt.tabs.MarkPendingWakeURL(cleanURL, defaultPendingOpenTTL)
+	}
+	var err error
+	if optNav, ok := rt.cdp.(cdp.OptionsNavigator); ok {
+		err = optNav.NavigateWithOptions(ctx, cleanURL, cdp.OpenOptions{
+			InPlace:    true,
+			Async:      async,
+			CommitWait: cdp.DefaultAsyncCommitWait,
+		})
+	} else if tc, ok := rt.cdp.(cdp.TabController); ok {
+		if pages, lErr := tc.ListTabs(ctx); lErr == nil && len(pages) > 0 {
+			chosenID := pages[0].ID
+			if rt.tabs != nil {
+				if pref := rt.tabs.preferredSingleTabPrimaryID(); pref != "" {
+					for _, p := range pages {
+						if p.ID == pref {
+							chosenID = pref
+							break
+						}
+					}
+				}
+			}
+			err = tc.NavigateTab(ctx, chosenID, cleanURL)
+			_ = tc.ActivateTab(ctx, chosenID)
+		} else {
+			err = rt.cdp.Navigate(ctx, cleanURL)
+		}
+	} else {
+		err = rt.cdp.Navigate(ctx, cleanURL)
+	}
+	if err != nil && rt.tabs != nil {
+		rt.tabs.ClearPendingWakeURL(cleanURL)
+	}
+	return err
+}
+
 func (s *Server) triggerWorkspaceWake(ctx context.Context, id store.WorkspaceIdentity, uiMode, reqID, targetURL string) (*workspaceRuntime, string, lifecycle.State, error) {
+	pol := s.effectivePolicy(id.Namespace)
+	if pol.SingleTabMode && strings.TrimSpace(targetURL) != "" {
+		if curRT, rErr := s.resolveWorkspaceRuntime(id, uiMode); rErr == nil && curRT != nil && curRT.mgr != nil && curRT.mgr.State() == lifecycle.StateReady {
+			rt, outReq, st, wErr := s.triggerWorkspaceWake(ctx, id, uiMode, reqID, "")
+			if wErr != nil {
+				return rt, outReq, st, wErr
+			}
+			navCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			nErr := s.navigateWorkspaceInPlace(navCtx, rt, targetURL, false)
+			cancel()
+			if nErr != nil {
+				return rt, outReq, st, nErr
+			}
+			return rt, outReq, st, nil
+		}
+	}
 	preTabs := s.preparePendingWakeTarget(id, uiMode, targetURL)
 	if s.pool != nil {
 		inst, outReq, st, err := s.pool.TriggerWake(ctx, id, uiMode, reqID, targetURL)
@@ -519,7 +699,7 @@ func (s *Server) triggerWorkspaceWake(ctx context.Context, id store.WorkspaceIde
 		if strings.TrimSpace(targetURL) != "" && tabs != nil && tabs != preTabs {
 			tabs.MarkPendingWakeURL(targetURL, s.cfg.WakingTimeout+defaultPendingOpenTTL)
 		}
-		return &workspaceRuntime{
+		rtOut := &workspaceRuntime{
 			id:     id,
 			uiMode: inst.UIMode(),
 			drv:    inst.Driver,
@@ -527,7 +707,9 @@ func (s *Server) triggerWorkspaceWake(ctx context.Context, id store.WorkspaceIde
 			px:     inst.Proxy,
 			cdp:    inst.CDP,
 			tabs:   tabs,
-		}, outReq, st, nil
+		}
+		s.scheduleSingleTabSyncOnWake(rtOut, outReq)
+		return rtOut, outReq, st, nil
 	}
 
 	if id.WorkspaceKey != "" {
@@ -544,10 +726,47 @@ func (s *Server) triggerWorkspaceWake(ctx context.Context, id store.WorkspaceIde
 		rt.tabs.MarkPendingWakeURL(targetURL, s.cfg.WakingTimeout+defaultPendingOpenTTL)
 	}
 	outReq, st := rt.mgr.TriggerWake(reqID, targetURL)
+	s.scheduleSingleTabSyncOnWake(rt, outReq)
 	return rt, outReq, st, nil
 }
 
 func (s *Server) ensureWorkspaceAwake(ctx context.Context, id store.WorkspaceIdentity, uiMode, reqID, targetURL string) (*workspaceRuntime, error) {
+	pol := s.effectivePolicy(id.Namespace)
+	if pol.SingleTabMode && strings.TrimSpace(targetURL) != "" {
+		rt, err := s.ensureWorkspaceAwake(ctx, id, uiMode, reqID, "")
+		if err != nil {
+			return rt, err
+		}
+		if err := s.navigateWorkspaceInPlace(ctx, rt, targetURL, false); err != nil {
+			return rt, err
+		}
+		return rt, nil
+	}
+
+	// Pre-heal leftover chromeless --app / fullscreen windows on already-READY containers before Manager.EnsureAwake
+	// runs cdp.Navigate(targetURL), preventing Navigate from reusing a blank --app placeholder window.
+	if strings.TrimSpace(targetURL) != "" {
+		if cleanMode, mErr := store.NormalizeUIMode(uiMode, pol.DefaultUIMode); mErr == nil && cleanMode == store.UIModeStandard {
+			if s.pool != nil {
+				if existing, ok := s.pool.Get(id.WorkspaceKey); ok && existing.Manager != nil && existing.Manager.State() == lifecycle.StateReady {
+					_, _ = s.pool.GetOrCreate(id, store.UIModeStandard)
+					if !s.pool.ContainerNeedsImmersiveRecreate(ctx, existing) {
+						preReg := s.tabRegistryForWorkspace(id, existing.CDP, existing.Manager, store.UIModeStandard)
+						s.ensureWorkspaceStandardWindowReady(ctx, &workspaceRuntime{
+							id:     id,
+							uiMode: store.UIModeStandard,
+							mgr:    existing.Manager,
+							cdp:    existing.CDP,
+							tabs:   preReg,
+						})
+					}
+				}
+			} else if preRT, rErr := s.resolveWorkspaceRuntime(id, store.UIModeStandard); rErr == nil && preRT != nil && preRT.mgr != nil && preRT.mgr.State() == lifecycle.StateReady {
+				s.ensureWorkspaceStandardWindowReady(ctx, preRT)
+			}
+		}
+	}
+
 	preTabs := s.preparePendingWakeTarget(id, uiMode, targetURL)
 	if s.pool != nil {
 		inst, err := s.pool.EnsureAwake(ctx, id, uiMode, reqID, targetURL)
@@ -561,7 +780,7 @@ func (s *Server) ensureWorkspaceAwake(ctx context.Context, id store.WorkspaceIde
 		if strings.TrimSpace(targetURL) != "" && tabs != nil && tabs != preTabs {
 			tabs.MarkPendingWakeURL(targetURL, defaultPendingOpenTTL)
 		}
-		return &workspaceRuntime{
+		rtOut := &workspaceRuntime{
 			id:     id,
 			uiMode: inst.UIMode(),
 			drv:    inst.Driver,
@@ -569,7 +788,10 @@ func (s *Server) ensureWorkspaceAwake(ctx context.Context, id store.WorkspaceIde
 			px:     inst.Proxy,
 			cdp:    inst.CDP,
 			tabs:   tabs,
-		}, nil
+		}
+		s.ensureWorkspaceStandardWindowReady(ctx, rtOut)
+		s.syncRuntimeSingleTabMode(ctx, rtOut)
+		return rtOut, nil
 	}
 
 	if id.WorkspaceKey != "" {
@@ -591,6 +813,8 @@ func (s *Server) ensureWorkspaceAwake(ctx context.Context, id store.WorkspaceIde
 		}
 		return rt, err
 	}
+	s.ensureWorkspaceStandardWindowReady(ctx, rt)
+	s.syncRuntimeSingleTabMode(ctx, rt)
 	return rt, nil
 }
 
@@ -684,6 +908,7 @@ func (s *Server) buildSelkiesHeadSnippet(r *http.Request) string {
 		buildSelkiesStreamLayoutStyle(theme) +
 		`<script data-ange-inject="1">(function(){` +
 		`try{if(!window.isSecureContext&&typeof window.VideoDecoder==='undefined'){Object.defineProperty(window,'isSecureContext',{get:function(){return true;},configurable:true});}}catch(e){}` +
+		`try{window.__angeAllowInsecureStream=true;}catch(e){}` +
 		buildAudioUnlockAndControlJS() +
 		`var data=` + string(raw) + `;` +
 		`try{var cfg=data.stream;if(cfg&&cfg.revision){` +
@@ -790,6 +1015,103 @@ func (s *Server) buildImmersiveStreamGuardsJS(r *http.Request, immersiveMethod s
 			`['mousemove','pointermove','pointerrawupdate','mousedown','mouseup','pointerdown','pointerup'].forEach(function(t){window.addEventListener(t,agBlockTopEdge,true);});}catch(e){}`
 	}
 	return js
+}
+
+// hotSwitchUIModeWorkspaces hot-switches workspaces in namespaces when their effective DefaultUIMode changes
+// between "immersive" and "standard":
+//   - Synchronizes targetUIMode across all initialized instances (including sleeping ones without waking them).
+//   - For running containers entering/leaving kiosk (e.g. immersive+kiosk <-> standard), smoothly recreates
+//     the container without --kiosk while preserving /config.
+//   - For running containers switching immersive+app or immersive+fullscreen -> standard, immediately restores
+//     a maximized regular Chrome window with native tab bar & address bar via CDP and closes --app placeholders.
+//   - For running containers switching standard -> immersive, applies the target ImmersiveMethod immediately.
+func (s *Server) hotSwitchUIModeWorkspaces(ctx context.Context, namespaces ...string) {
+	if len(namespaces) == 0 {
+		return
+	}
+	targetNS := make(map[string]bool, len(namespaces))
+	for _, raw := range namespaces {
+		ns := strings.ToLower(strings.TrimSpace(raw))
+		if ns == "" {
+			ns = store.StandaloneNamespace
+		}
+		targetNS[ns] = true
+	}
+
+	if s.pool != nil {
+		s.pool.SyncTargetUIModeForNamespaces(namespaces...)
+		for _, inst := range s.pool.RunningInstances() {
+			ns := strings.ToLower(strings.TrimSpace(inst.Identity.Namespace))
+			if ns == "" {
+				ns = store.StandaloneNamespace
+			}
+			if !targetNS[ns] {
+				continue
+			}
+			eff := s.effectivePolicy(ns)
+			reg := s.tabRegistryForWorkspace(inst.Identity, inst.CDP, inst.Manager, eff.DefaultUIMode)
+			if eff.DefaultUIMode == store.UIModeStandard {
+				if recreated, _ := s.pool.HotSwitchKioskForUIMode(ctx, inst, store.UIModeStandard); recreated {
+					reg.invalidateMetricsCache()
+					continue
+				}
+				reg.setFallbackUIMode(store.UIModeStandard)
+				_ = reg.RestoreStandardWindows(ctx)
+				reg.SyncSingleTabPolicy(ctx)
+			} else {
+				if recreated, _ := s.pool.HotSwitchKioskForUIMode(ctx, inst, store.UIModeImmersive); recreated {
+					reg.invalidateMetricsCache()
+					continue
+				}
+				reg.setFallbackUIMode(store.UIModeImmersive)
+				_ = reg.ApplyImmersiveMethod(ctx, eff.ImmersiveMethod)
+				reg.SyncSingleTabPolicy(ctx)
+			}
+		}
+		return
+	}
+
+	if s.mgr == nil || s.mgr.State() != lifecycle.StateReady {
+		return
+	}
+	s.wsTabsMu.Lock()
+	regs := make([]*tabRegistry, 0, len(s.wsTabs))
+	for _, reg := range s.wsTabs {
+		regs = append(regs, reg)
+	}
+	s.wsTabsMu.Unlock()
+
+	appliedStandalone := false
+	for _, reg := range regs {
+		ns := strings.ToLower(strings.TrimSpace(reg.namespace))
+		if ns == "" {
+			ns = store.StandaloneNamespace
+		}
+		if !targetNS[ns] {
+			continue
+		}
+		eff := s.effectivePolicy(ns)
+		reg.setFallbackUIMode(eff.DefaultUIMode)
+		if eff.DefaultUIMode == store.UIModeStandard {
+			_ = reg.RestoreStandardWindows(ctx)
+		} else {
+			_ = reg.ApplyImmersiveMethod(ctx, eff.ImmersiveMethod)
+		}
+		reg.SyncSingleTabPolicy(ctx)
+		if ns == store.StandaloneNamespace {
+			appliedStandalone = true
+		}
+	}
+	if !appliedStandalone && targetNS[store.StandaloneNamespace] && s.tabs != nil {
+		eff := s.effectivePolicy(store.StandaloneNamespace)
+		s.tabs.setFallbackUIMode(eff.DefaultUIMode)
+		if eff.DefaultUIMode == store.UIModeStandard {
+			_ = s.tabs.RestoreStandardWindows(ctx)
+		} else {
+			_ = s.tabs.ApplyImmersiveMethod(ctx, eff.ImmersiveMethod)
+		}
+		s.tabs.SyncSingleTabPolicy(ctx)
+	}
 }
 
 // hotSwitchImmersiveWorkspaces hot-switches running immersive workspaces in namespaces:
@@ -908,6 +1230,60 @@ func (s *Server) hotSyncNewTabMediaPolicyWorkspaces(ctx context.Context, namespa
 	}
 	if !synced && targetNS[store.StandaloneNamespace] && s.tabs != nil {
 		s.tabs.SyncMediaGatePolicy(ctx)
+	}
+}
+
+// hotSyncSingleTabModeWorkspaces immediately enables/disables SingleTabGuard (and coordinates AppLinkBridge mutual exclusion
+// plus stock extra-tab convergence) across all running workspaces in the target namespaces.
+func (s *Server) hotSyncSingleTabModeWorkspaces(ctx context.Context, namespaces ...string) {
+	if len(namespaces) == 0 {
+		return
+	}
+	targetNS := make(map[string]bool, len(namespaces))
+	for _, raw := range namespaces {
+		ns := strings.ToLower(strings.TrimSpace(raw))
+		if ns == "" {
+			ns = store.StandaloneNamespace
+		}
+		targetNS[ns] = true
+	}
+
+	if s.pool != nil {
+		for _, inst := range s.pool.RunningInstances() {
+			ns := strings.ToLower(strings.TrimSpace(inst.Identity.Namespace))
+			if ns == "" {
+				ns = store.StandaloneNamespace
+			}
+			if !targetNS[ns] {
+				continue
+			}
+			reg := s.tabRegistryForWorkspace(inst.Identity, inst.CDP, inst.Manager, inst.UIMode())
+			reg.SyncSingleTabPolicy(ctx)
+		}
+		return
+	}
+
+	s.wsTabsMu.Lock()
+	regs := make([]*tabRegistry, 0, len(s.wsTabs))
+	for _, reg := range s.wsTabs {
+		regs = append(regs, reg)
+	}
+	s.wsTabsMu.Unlock()
+
+	synced := false
+	for _, reg := range regs {
+		ns := strings.ToLower(strings.TrimSpace(reg.namespace))
+		if ns == "" {
+			ns = store.StandaloneNamespace
+		}
+		if !targetNS[ns] {
+			continue
+		}
+		reg.SyncSingleTabPolicy(ctx)
+		synced = true
+	}
+	if !synced && targetNS[store.StandaloneNamespace] && s.tabs != nil {
+		s.tabs.SyncSingleTabPolicy(ctx)
 	}
 }
 
@@ -1222,12 +1598,15 @@ func (s *Server) primaryStatusForCaller(vk *store.VerifiedKey, rawUserID string)
 func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
 	vk := verifiedCallerFromCtx(r.Context())
 	_, snap, _ := s.primaryStatusForCaller(vk, r.URL.Query().Get("userId"))
+	basePol := s.effectivePolicy(store.StandaloneNamespace)
 	defMode := s.effectiveDefaultUIMode()
-	mediaPolicy := s.effectivePolicy(store.StandaloneNamespace).NewTabMediaPolicy
+	mediaPolicy := basePol.NewTabMediaPolicy
+	singleTabMode := basePol.SingleTabMode
 	if vk != nil {
 		pol := s.effectivePolicy(vk.EffectiveNamespace())
 		defMode = pol.DefaultUIMode
 		mediaPolicy = pol.NewTabMediaPolicy
+		singleTabMode = pol.SingleTabMode
 	}
 	resp := map[string]any{
 		"ok":                true,
@@ -1239,6 +1618,7 @@ func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
 		"poolEnabled":       s.pool != nil,
 		"defaultUiMode":     defMode,
 		"newTabMediaPolicy": mediaPolicy,
+		"singleTabMode":     singleTabMode,
 		"state":             snap.State,
 		"idleTimeoutSec":    snap.IdleTimeoutSec,
 		"scopes":            []string{},
@@ -1462,12 +1842,13 @@ func (s *Server) handleAPITickets(w http.ResponseWriter, r *http.Request) {
 	s.store.RecordAudit("TICKET_LAUNCH", store.AuditCategoryControl, callerActorName(vk, operator), ip, detail, false)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ticket":       tk.Token,
-		"expiresIn":    int(auth.DefaultTicketTTL.Seconds()),
-		"state":        curState,
-		"launchPath":   "/launch?ticket=" + url.QueryEscape(tk.Token),
-		"workspaceKey": wsID.WorkspaceKey,
-		"uiMode":       uiMode,
+		"ticket":        tk.Token,
+		"expiresIn":     int(auth.DefaultTicketTTL.Seconds()),
+		"state":         curState,
+		"launchPath":    "/launch?ticket=" + url.QueryEscape(tk.Token),
+		"workspaceKey":  wsID.WorkspaceKey,
+		"uiMode":        uiMode,
+		"singleTabMode": pol.SingleTabMode,
 	})
 }
 
@@ -1750,12 +2131,13 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 
 	if !wakeNow && rt.mgr.State() != lifecycle.StateReady {
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"ok":           false,
-			"state":        rt.mgr.State(),
-			"workspaceKey": wsID.WorkspaceKey,
-			"uiMode":       uiMode,
-			"error":        "browser_not_ready",
-			"message":      "browser container is not ready and wakeNow is false",
+			"ok":            false,
+			"state":         rt.mgr.State(),
+			"workspaceKey":  wsID.WorkspaceKey,
+			"uiMode":        uiMode,
+			"singleTabMode": pol.SingleTabMode,
+			"error":         "browser_not_ready",
+			"message":       "browser container is not ready and wakeNow is false",
 		})
 		return
 	}
@@ -1763,11 +2145,14 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 	openCtx, cancel := context.WithTimeout(r.Context(), s.cfg.WakingTimeout+15*time.Second)
 	defer cancel()
 
-	if body.InPlace || body.Async {
+	effectiveInPlace := body.InPlace || pol.SingleTabMode
+	if effectiveInPlace || body.Async {
 		rt, err = s.ensureWorkspaceAwake(openCtx, wsID, uiMode, "", "")
 		if err == nil {
 			if rt == nil || rt.cdp == nil {
 				err = errors.New("workspace cdp client unavailable")
+			} else if pol.SingleTabMode {
+				err = s.navigateWorkspaceInPlace(openCtx, rt, cleanURL, body.Async)
 			} else {
 				var releaseTask func()
 				if rt.mgr != nil {
@@ -1783,7 +2168,7 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 				}
 				if optNav, ok := rt.cdp.(cdp.OptionsNavigator); ok {
 					err = optNav.NavigateWithOptions(openCtx, cleanURL, cdp.OpenOptions{
-						InPlace:    body.InPlace,
+						InPlace:    effectiveInPlace,
 						Async:      body.Async,
 						CommitWait: cdp.DefaultAsyncCommitWait,
 					})
@@ -1826,11 +2211,12 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 	s.store.RecordAudit("BROWSER_OPEN", store.AuditCategoryControl, callerActorName(vk, ""), ip, fmt.Sprintf("调用 API 打开网址 [%s] %s", wsID.WorkspaceKey, sanitizeAuditURL(cleanURL)), false)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"state":        rt.mgr.State(),
-		"url":          cleanURL,
-		"workspaceKey": wsID.WorkspaceKey,
-		"uiMode":       uiMode,
+		"ok":            true,
+		"state":         rt.mgr.State(),
+		"url":           cleanURL,
+		"workspaceKey":  wsID.WorkspaceKey,
+		"uiMode":        uiMode,
+		"singleTabMode": pol.SingleTabMode,
 	})
 }
 
@@ -1986,6 +2372,7 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 		ProxyServer:    cleanProxy,
 		AllowedProxies: allowedProxies,
 		KeepTab:        body.KeepTab,
+		SingleTabMode:  pol.SingleTabMode,
 		OnKeepTab: func(id string) {
 			keptTabID = id
 			if rt.tabs != nil && uiMode == store.UIModeImmersive {
@@ -2490,9 +2877,23 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "browser container is not ready", http.StatusServiceUnavailable)
 		return
 	}
+	if rt.uiMode == store.UIModeStandard && r.Method == http.MethodGet && r.URL.Path == "/" {
+		s.ensureWorkspaceStandardWindowReady(r.Context(), rt)
+	}
+	if stg, ok := rt.cdp.(cdp.SingleTabGuardController); ok {
+		if wantSingle := s.effectivePolicy(rt.id.Namespace).SingleTabMode; wantSingle != stg.IsSingleTabGuardActive() {
+			sCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			s.syncRuntimeSingleTabMode(sCtx, rt)
+			cancel()
+		}
+	}
 	if embedInitURL != "" && rt.cdp != nil {
 		navCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		_ = rt.cdp.Navigate(navCtx, embedInitURL)
+		if s.effectivePolicy(rt.id.Namespace).SingleTabMode {
+			_ = s.navigateWorkspaceInPlace(navCtx, rt, embedInitURL, false)
+		} else {
+			_ = rt.cdp.Navigate(navCtx, embedInitURL)
+		}
 		cancel()
 	}
 

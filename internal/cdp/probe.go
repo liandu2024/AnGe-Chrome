@@ -26,6 +26,7 @@ type ProbeOptions struct {
 	ProxyServer    string
 	AllowedProxies []string
 	KeepTab        bool
+	SingleTabMode  bool
 	OnKeepTab      func(string) `json:"-"` // Synchronous notification before navigating the persistent target.
 }
 
@@ -98,11 +99,21 @@ func (c *Client) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, er
 	}
 
 	if opts.KeepTab {
-		// Manual takeover mode: reuse a single blank initial tab or create a tab in the main persistent profile.
-		if pages, listErr := c.listPages(ctx); listErr == nil && len(pages) == 1 && isReusableInitialURL(pages[0].URL) && pages[0].WebSocketDebuggerURL != "" {
-			targetID = pages[0].ID
-			pageWSURL = pages[0].WebSocketDebuggerURL
-		} else {
+		singleTab := opts.SingleTabMode || c.IsSingleTabGuardActive()
+		if pages, listErr := c.listPages(ctx); listErr == nil && len(pages) > 0 {
+			if singleTab {
+				if chosen := selectReloadPageTarget(pages, c.SingleTabPrimaryTarget()); chosen != nil && chosen.WebSocketDebuggerURL != "" {
+					targetID = chosen.ID
+					pageWSURL = chosen.WebSocketDebuggerURL
+				}
+			} else if len(pages) == 1 && isReusableInitialURL(pages[0].URL) && pages[0].WebSocketDebuggerURL != "" {
+				targetID = pages[0].ID
+				pageWSURL = pages[0].WebSocketDebuggerURL
+			}
+		}
+		if targetID == "" {
+			endTransition := c.BeginManagedSingleTabTransition(5 * time.Second)
+			defer endTransition()
 			bwsURL, err := c.browserWSURL(ctx)
 			if err != nil {
 				return nil, err
@@ -126,6 +137,9 @@ func (c *Client) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, er
 				return nil, errors.New("cdp Target.createTarget returned empty targetId")
 			}
 			targetID = createTargetRes.TargetID
+			if singleTab {
+				c.SetSingleTabPrimaryTarget(targetID)
+			}
 		}
 	} else {
 		// Default isolated mode: create an ephemeral cookie-free BrowserContext and always dispose on exit.
@@ -144,6 +158,7 @@ func (c *Client) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, er
 			}
 			if browserContextID != "" {
 				_ = browserWS.callRPC(nextBrowserID(), "Target.disposeBrowserContext", map[string]any{"browserContextId": browserContextID})
+				c.unregisterEphemeralBrowserContext(browserContextID)
 			}
 			_ = browserWS.writeFrame(0x8, nil)
 			_ = browserWS.Close()
@@ -165,6 +180,7 @@ func (c *Client) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, er
 			return nil, errors.New("cdp Target.createBrowserContext returned empty browserContextId")
 		}
 		browserContextID = createCtxRes.BrowserContextID
+		c.registerEphemeralBrowserContext(browserContextID)
 
 		var createTargetRes struct {
 			TargetID string `json:"targetId"`

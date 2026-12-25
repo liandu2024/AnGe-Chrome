@@ -602,6 +602,7 @@
     let lastAudioUnlockAt = 0;
     let appliedTopBarPx = null;
     let appliedCropCss = null;
+    let singleTabMode = document.documentElement.getAttribute('data-single-tab') === '1';
 
     // Selkies 已同步云端与本地 DPR（1 云端 DIP 恒等于 1 本地 CSS px），裁切高度与窗口尺寸及 DPR 无关。
     function computeTopCropCss(topBar) {
@@ -646,6 +647,17 @@
 
     function ingestChromeMetrics(payload) {
       if (!payload || typeof payload !== 'object') return;
+      if (typeof payload.singleTabMode === 'boolean') {
+        singleTabMode = payload.singleTabMode;
+        try {
+          if (singleTabMode) {
+            document.documentElement.setAttribute('data-single-tab', '1');
+            clearParentTabStack();
+          } else {
+            document.documentElement.removeAttribute('data-single-tab');
+          }
+        } catch {}
+      }
       if (typeof payload.chromeTopBarPx !== 'number' || !Number.isFinite(payload.chromeTopBarPx) || payload.chromeTopBarPx < 0) {
         return;
       }
@@ -1289,6 +1301,14 @@
       if (document.visibilityState !== 'visible') return;
       const popupId = (ev && typeof ev.tabId === 'string') ? ev.tabId.trim() : '';
       const rawUrl = (ev && typeof ev.url === 'string') ? ev.url.trim() : '';
+      if (singleTabMode) {
+        if (rawUrl && /^(https?:|chrome:|chrome-extension:)/i.test(rawUrl)) {
+          if (markFreshPopupHandled(rawUrl)) {
+            navigateCurrent(rawUrl);
+          }
+        }
+        return;
+      }
       if ((ev && ev.openMode === 'fresh') || (!popupId && rawUrl)) {
         if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
         if (!markFreshPopupHandled(rawUrl)) return;

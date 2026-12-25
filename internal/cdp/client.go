@@ -135,6 +135,12 @@ type Client struct {
 	appLinkMu sync.Mutex
 	appLinks  *AppLinkBridge
 
+	singleTabMu    sync.Mutex
+	singleTabGuard *SingleTabGuard
+
+	ephemeralCtxMu sync.RWMutex
+	ephemeralCtxs  map[string]struct{}
+
 	telemetryMu sync.Mutex
 	telemetry   *TelemetryCollector
 
@@ -255,6 +261,9 @@ func (c *Client) ExistingTelemetry() *TelemetryCollector {
 
 // EnableAppLinkIntercept activates pure-navigation target="_blank" link interception in immersive app-window mode.
 func (c *Client) EnableAppLinkIntercept(ctx context.Context, onOpenURL func(sourceTabID, targetURL string)) error {
+	if c.IsSingleTabGuardActive() {
+		return nil
+	}
 	return c.AppLinks().Enable(ctx, onOpenURL)
 }
 
@@ -263,6 +272,106 @@ func (c *Client) DisableAppLinkIntercept() {
 	if ab := c.existingAppLinks(); ab != nil {
 		ab.Disable()
 	}
+}
+
+// SingleTabGuard returns the workspace's persistent Browser-level SingleTabGuard, creating it lazily.
+func (c *Client) SingleTabGuard() *SingleTabGuard {
+	c.singleTabMu.Lock()
+	defer c.singleTabMu.Unlock()
+	if c.singleTabGuard == nil {
+		c.singleTabGuard = NewSingleTabGuard(c)
+	}
+	return c.singleTabGuard
+}
+
+func (c *Client) existingSingleTabGuard() *SingleTabGuard {
+	c.singleTabMu.Lock()
+	sg := c.singleTabGuard
+	c.singleTabMu.Unlock()
+	return sg
+}
+
+// EnableSingleTabGuard disables AppLinkBridge (mutual exclusion) and activates strict Single-Tab Mode on the workspace.
+func (c *Client) EnableSingleTabGuard(ctx context.Context, preferredPrimaryTabID string) error {
+	c.DisableAppLinkIntercept()
+	return c.SingleTabGuard().Enable(ctx, preferredPrimaryTabID)
+}
+
+// DisableSingleTabGuard disarms SingleTabInterceptScript and stops Browser-level single-tab enforcement.
+func (c *Client) DisableSingleTabGuard() {
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		sg.Disable()
+	}
+}
+
+// IsSingleTabGuardActive reports whether strict Single-Tab Mode is currently enabled and active on this client.
+func (c *Client) IsSingleTabGuardActive() bool {
+	sg := c.existingSingleTabGuard()
+	return sg != nil && sg.isEnabled()
+}
+
+// SetSingleTabPrimaryTarget updates the protected unique primary tab ID on the SingleTabGuard if present.
+func (c *Client) SetSingleTabPrimaryTarget(tabID string) {
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		sg.SetPrimaryTarget(tabID)
+	}
+}
+
+// SingleTabPrimaryTarget returns the protected unique primary tab ID when SingleTabGuard is present.
+func (c *Client) SingleTabPrimaryTarget() string {
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		return sg.PrimaryTarget()
+	}
+	return ""
+}
+
+// BeginManagedSingleTabTransition pauses SingleTabGuard auto-closing during internal tab replacement/self-healing.
+func (c *Client) BeginManagedSingleTabTransition(ttl time.Duration) func() {
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		return sg.BeginManagedTransition(ttl)
+	}
+	return func() {}
+}
+
+// AllowTemporarySingleTabTarget exempts a specific temporary targetID from SingleTabGuard closure for ttl.
+func (c *Client) AllowTemporarySingleTabTarget(targetID string, ttl time.Duration) {
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		sg.AllowTemporaryTarget(targetID, ttl)
+	}
+}
+
+func (c *Client) registerEphemeralBrowserContext(ctxID string) {
+	cid := strings.TrimSpace(ctxID)
+	if cid == "" {
+		return
+	}
+	c.ephemeralCtxMu.Lock()
+	if c.ephemeralCtxs == nil {
+		c.ephemeralCtxs = make(map[string]struct{})
+	}
+	c.ephemeralCtxs[cid] = struct{}{}
+	c.ephemeralCtxMu.Unlock()
+}
+
+func (c *Client) unregisterEphemeralBrowserContext(ctxID string) {
+	cid := strings.TrimSpace(ctxID)
+	if cid == "" {
+		return
+	}
+	c.ephemeralCtxMu.Lock()
+	delete(c.ephemeralCtxs, cid)
+	c.ephemeralCtxMu.Unlock()
+}
+
+func (c *Client) isEphemeralBrowserContext(ctxID string) bool {
+	cid := strings.TrimSpace(ctxID)
+	if cid == "" {
+		return false
+	}
+	c.ephemeralCtxMu.RLock()
+	_, ok := c.ephemeralCtxs[cid]
+	c.ephemeralCtxMu.RUnlock()
+	return ok
 }
 
 // ApplyDeviceEmulation reconciles the persistent Browser-level CDP session to (profile, lang).
@@ -306,6 +415,9 @@ func (c *Client) Close() error {
 	c.closeAllMediaGates()
 	if tc := c.ExistingTelemetry(); tc != nil {
 		tc.StopAndRelease()
+	}
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		sg.Close()
 	}
 	if ab := c.existingAppLinks(); ab != nil {
 		ab.Close()
@@ -424,7 +536,11 @@ func (c *Client) validateAndResolveNavigateTarget(ctx context.Context, targetURL
 
 // Navigate validates targetURL and opens it inside Chrome, reusing a single initial blank/newtab page
 // in-place via Page.navigate + Page.bringToFront, or opening a new tab via PUT /json/new (with GET fallback on 405).
+// When strict Single-Tab Mode is active, Navigate always reuses the primary tab in-place.
 func (c *Client) Navigate(ctx context.Context, targetURL string) error {
+	if c.IsSingleTabGuardActive() {
+		return c.NavigateWithOptions(ctx, targetURL, OpenOptions{InPlace: true})
+	}
 	cleanURL, err := c.validateAndResolveNavigateTarget(ctx, targetURL)
 	if err != nil {
 		return err
@@ -443,6 +559,9 @@ func (c *Client) Navigate(ctx context.Context, targetURL string) error {
 // NavigateWithOptions validates targetURL and navigates inside Chrome with optional in-place tab reuse
 // and bounded asynchronous Page.navigate commit waiting so slow/blackholed sites never trigger 502 timeouts.
 func (c *Client) NavigateWithOptions(ctx context.Context, targetURL string, opts OpenOptions) error {
+	if c.IsSingleTabGuardActive() {
+		opts.InPlace = true
+	}
 	cleanURL, err := c.validateAndResolveNavigateTarget(ctx, targetURL)
 	if err != nil {
 		return err
@@ -452,7 +571,7 @@ func (c *Client) NavigateWithOptions(ctx context.Context, targetURL string, opts
 	pages, listErr := c.listPages(ctx)
 	if listErr == nil {
 		if opts.InPlace && len(pages) > 0 {
-			if chosen := selectReloadPageTarget(pages, ""); chosen != nil {
+			if chosen := selectReloadPageTarget(pages, c.SingleTabPrimaryTarget()); chosen != nil {
 				pageWSURL = strings.TrimSpace(chosen.WebSocketDebuggerURL)
 			}
 			if pageWSURL == "" {
@@ -1554,6 +1673,9 @@ func (c *Client) CloseBrowser(ctx context.Context) error {
 	c.closeAllMediaGates()
 	if tc := c.ExistingTelemetry(); tc != nil {
 		tc.StopAndRelease()
+	}
+	if sg := c.existingSingleTabGuard(); sg != nil {
+		sg.Suspend()
 	}
 	if ab := c.existingAppLinks(); ab != nil {
 		ab.Suspend()

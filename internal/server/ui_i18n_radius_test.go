@@ -795,3 +795,217 @@ console.log('ADMIN_ROUTE_FONT_SOURCE_ESM_OK');
 		t.Fatalf("Node ESM route/subtab/font-source verification failed: %v\n%s", runErr, string(out))
 	}
 }
+
+func TestAdminModalThreePartFlexClippingAndScrollableBodyLayout(t *testing.T) {
+	adminDir := filepath.Join("..", "web", "admin")
+	cssBytes, err := os.ReadFile(filepath.Join(adminDir, "admin.css"))
+	if err != nil {
+		t.Fatalf("ReadFile(admin.css): %v", err)
+	}
+	commentRe := regexp.MustCompile(`/\*[\s\S]*?\*/`)
+	cssClean := commentRe.ReplaceAllString(string(cssBytes), "")
+
+	extractRuleBlocks := func(selectorPattern string) []string {
+		re := regexp.MustCompile(selectorPattern + `\s*\{([^}]*)\}`)
+		matches := re.FindAllStringSubmatch(cssClean, -1)
+		out := make([]string, 0, len(matches))
+		for _, m := range matches {
+			out = append(out, m[1])
+		}
+		return out
+	}
+
+	// 1. .modal-dialog must use three-part flex layout with overflow: hidden + border-radius: var(--r-xl), never overflow-y: auto
+	dialogBlocks := extractRuleBlocks(`\.modal-dialog`)
+	if len(dialogBlocks) == 0 {
+		t.Fatal("admin.css missing .modal-dialog rule")
+	}
+	mainDialog := dialogBlocks[0]
+	for _, wantProp := range []string{
+		"overflow: hidden",
+		"display: flex",
+		"flex-direction: column",
+		"border-radius: var(--r-xl)",
+		"padding: 0",
+	} {
+		if !strings.Contains(mainDialog, wantProp) {
+			t.Fatalf(".modal-dialog primary rule missing %q; got:\n%s", wantProp, mainDialog)
+		}
+	}
+	for idx, blk := range dialogBlocks {
+		if strings.Contains(blk, "overflow-y: auto") || strings.Contains(blk, "overflow: auto") {
+			t.Fatalf(".modal-dialog block #%d must not set overflow-y: auto / overflow: auto; got:\n%s", idx, blk)
+		}
+	}
+
+	// 2. .modal-head, .modal-form, .modal-body, .modal-foot must exist with required flex & scroll properties
+	checkSelectorProps := func(name, selectorPattern string, props []string) {
+		t.Helper()
+		blocks := extractRuleBlocks(selectorPattern)
+		if len(blocks) == 0 {
+			t.Fatalf("admin.css missing %s rule", name)
+		}
+		joined := strings.Join(blocks, "\n")
+		for _, p := range props {
+			if !strings.Contains(joined, p) {
+				t.Fatalf("admin.css %s missing %q; got:\n%s", name, p, joined)
+			}
+		}
+	}
+	checkSelectorProps(".modal-head", `\.modal-head`, []string{"flex-shrink: 0", "border-bottom: 1px solid var(--border)"})
+	checkSelectorProps(".modal-form", `\.modal-form`, []string{"display: flex", "flex-direction: column", "min-height: 0", "overflow: hidden"})
+	checkSelectorProps(".modal-body", `\.modal-body`, []string{"overflow-y: auto", "min-height: 0", "scrollbar-width: thin"})
+	checkSelectorProps(".modal-body-stack", `\.modal-body-stack`, []string{"display: flex", "flex-direction: column"})
+	checkSelectorProps(".modal-foot", `\.modal-foot`, []string{"flex-shrink: 0", "border-top: 1px solid var(--border)"})
+	if !strings.Contains(cssClean, ".modal-body::-webkit-scrollbar") {
+		t.Fatal("admin.css missing .modal-body::-webkit-scrollbar thin scrollbar rules")
+	}
+
+	// 3. Verify all 7 admin modals across views/keys.js, views/about.js, views/probe.js, and app.js use .modal-body & .modal-form
+	readAdminJS := func(rel string) string {
+		t.Helper()
+		b, rErr := os.ReadFile(filepath.Join(adminDir, rel))
+		if rErr != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, rErr)
+		}
+		return string(b)
+	}
+
+	keysSrc := readAdminJS(filepath.Join("views", "keys.js"))
+	for _, wantKeys := range []string{
+		`<form id="kp-form" class="modal-form">`,
+		`<form id="edit-key-form" class="modal-form">`,
+		`<form id="create-key-form" class="modal-form">`,
+		`class="modal-body modal-body-stack"`,
+	} {
+		if !strings.Contains(keysSrc, wantKeys) {
+			t.Fatalf("views/keys.js missing expected modal markup %q", wantKeys)
+		}
+	}
+	if got := strings.Count(keysSrc, `<div class="modal-body`); got < 4 {
+		t.Fatalf("views/keys.js expected >= 4 .modal-body containers (policy loading, policy loaded, edit key, create key), got %d", got)
+	}
+	if strings.Contains(keysSrc, `class="modal-foot" style="margin-top:6px;"`) {
+		t.Fatal("views/keys.js still contains legacy inline margin-top on .modal-foot")
+	}
+
+	aboutSrc := readAdminJS(filepath.Join("views", "about.js"))
+	if !strings.Contains(aboutSrc, `<div class="modal-body">`) || !strings.Contains(aboutSrc, `data-license-text`) {
+		t.Fatal("views/about.js license modal must wrap license text inside .modal-body")
+	}
+
+	probeSrc := readAdminJS(filepath.Join("views", "probe.js"))
+	if !strings.Contains(probeSrc, `<div class="modal-body">`) {
+		t.Fatal("views/probe.js screenshot lightbox modal must use .modal-body")
+	}
+	if strings.Contains(probeSrc, "max-height:76dvh") {
+		t.Fatal("views/probe.js screenshot lightbox must not keep nested overflow/max-height:76dvh")
+	}
+
+	appSrc := readAdminJS("app.js")
+	if got := strings.Count(appSrc, `<div class="modal-body">`); got < 2 {
+		t.Fatalf("app.js expected >= 2 .modal-body containers (confirmModal + popup-blocked modal), got %d", got)
+	}
+}
+
+func TestSingleTabModeAdminUIReuseAndTrilingualBadges(t *testing.T) {
+	adminDir := filepath.Join("..", "web", "admin")
+	readAdminFile := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(adminDir, rel))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, err)
+		}
+		return string(b)
+	}
+
+	// 1. settings.js reuses standard .setting-row + button.switch (#st-single-tab-mode) without adding sub-tabs
+	settingsSrc := readAdminFile(filepath.Join("views", "settings.js"))
+	for _, needle := range []string{
+		`id="st-single-tab-mode"`,
+		`data-i18n="st.singleTabModeName"`,
+		`data-i18n="st.singleTabModeDesc"`,
+		`let singleTabMode = false;`,
+		`singleTabMode = Boolean(s.singleTabMode);`,
+		`singleTabSwitch.setAttribute('aria-checked', String(singleTabMode));`,
+	} {
+		if !strings.Contains(settingsSrc, needle) {
+			t.Fatalf("views/settings.js missing single-tab mode wiring %q", needle)
+		}
+	}
+
+	// 2. keys.js reuses standard .policy-block + button.switch (#kp-block-single-tab / #kp-single-tab-mode) inside .policy-blocks-stack
+	keysSrc := readAdminFile(filepath.Join("views", "keys.js"))
+	for _, needle := range []string{
+		`id="kp-block-single-tab"`,
+		`id="kp-single-tab-mode"`,
+		`id="kp-inh-single-tab"`,
+		`data-mode-toggle="customSingleTab"`,
+		`['customSingleTab', '#kp-block-single-tab']`,
+		`payload.singleTabMode = Boolean(state.singleTabMode);`,
+		`res.singleTabModeChanged`,
+	} {
+		if !strings.Contains(keysSrc, needle) {
+			t.Fatalf("views/keys.js missing single-tab policy block wiring %q", needle)
+		}
+	}
+
+	// 3. i18n.js trilingual keys & POLICY_BADGE_EXACT ('单页签:开' / '单页签:关') verified via Node
+	nodePath, lookErr := exec.LookPath("node")
+	if lookErr != nil {
+		t.Skip("node not found in PATH")
+	}
+	i18nAbs, err := filepath.Abs(filepath.Join(adminDir, "i18n.js"))
+	if err != nil {
+		t.Fatalf("Abs(i18n.js): %v", err)
+	}
+	script := `
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+Object.defineProperty(globalThis, 'navigator', {
+  value: { language: 'zh-CN', languages: ['zh-CN'] },
+  configurable: true,
+});
+globalThis.document = {
+  documentElement: { lang: 'zh-CN', setAttribute() {} },
+  querySelectorAll: () => [],
+};
+globalThis.window = { dispatchEvent() {} };
+globalThis.CustomEvent = class { constructor(t, i) { this.type = t; this.detail = i && i.detail; } };
+
+const mod = await import(pathToFileURL(process.env.I18N_PATH).href);
+for (const k of [
+  'st.singleTabModeName',
+  'st.singleTabModeDesc',
+  'keys.blkSingleTabTitle',
+  'keys.singleTabModeHint',
+  'keys.globSingleTabOn',
+  'keys.globSingleTabOff',
+]) {
+  for (const lang of ['zh-CN', 'zh-TW', 'en']) {
+    assert.ok(mod.MESSAGES[lang][k] && mod.MESSAGES[lang][k].trim().length > 0, lang + ' missing ' + k);
+  }
+  assert.ok(!/[\u4e00-\u9fff]/.test(mod.MESSAGES.en[k]), 'EN contains CJK in ' + k + ': ' + mod.MESSAGES.en[k]);
+}
+
+mod.setLangMode('zh-CN', false);
+assert.equal(mod.translatePolicyBadge('单页签:开'), '单页签:开');
+assert.equal(mod.translatePolicyBadge('单页签:关'), '单页签:关');
+
+mod.setLangMode('zh-TW', false);
+assert.equal(mod.translatePolicyBadge('单页签:开'), '單頁籤:開');
+assert.equal(mod.translatePolicyBadge('单页签:关'), '單頁籤:關');
+
+mod.setLangMode('en', false);
+assert.equal(mod.translatePolicyBadge('单页签:开'), 'Single-Tab: On');
+assert.equal(mod.translatePolicyBadge('单页签:关'), 'Single-Tab: Off');
+`
+
+	cmd := exec.Command(nodePath, "--input-type=module", "-e", script)
+	cmd.Env = append(os.Environ(), "I18N_PATH="+i18nAbs)
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("node single-tab i18n/badge check failed: %v\n%s", runErr, string(out))
+	}
+}

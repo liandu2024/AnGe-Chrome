@@ -457,7 +457,9 @@ export function confirmModal({
           <h3 class="modal-title"></h3>
           <button type="button" class="icon-btn" data-close></button>
         </div>
-        <p style="margin:0;color:var(--ink-secondary);font-size:13px;line-height:1.6;" data-msg></p>
+        <div class="modal-body">
+          <p style="margin:0;color:var(--ink-secondary);font-size:13px;line-height:1.6;" data-msg></p>
+        </div>
         <div class="modal-foot">
           <button type="button" class="btn" data-cancel></button>
           <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-ok></button>
@@ -615,7 +617,9 @@ export async function launchCloudBrowser(targetUrl = '', workspaceKey = '', uiMo
             <h3 class="modal-title" data-title></h3>
             <button type="button" class="icon-btn" data-close>${icons.close}</button>
           </div>
-          <p style="margin:0;color:var(--ink-secondary);font-size:13px;line-height:1.6;" data-hint></p>
+          <div class="modal-body">
+            <p style="margin:0;color:var(--ink-secondary);font-size:13px;line-height:1.6;" data-hint></p>
+          </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-close data-cancel-txt></button>
             <a class="btn btn-primary" target="_blank" rel="noopener noreferrer" data-open-link>

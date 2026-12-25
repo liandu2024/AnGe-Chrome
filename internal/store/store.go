@@ -455,12 +455,14 @@ func formatChromeSyncAuditSummary(s ChromeSyncSettings) string {
 
 // RuntimeSettings holds hot-reloadable gateway settings persisted in state.json.
 type RuntimeSettings struct {
-	IdleTimeoutMin         int      `json:"idleTimeoutMin"`
-	AutoSleepDisabled      bool     `json:"autoSleepDisabled,omitempty"`
-	DisconnectGraceSec     int      `json:"disconnectGraceSec"`
-	KeepAliveMaxMin        int      `json:"keepAliveMaxMin"`
-	AllowPrivateURLs       bool     `json:"allowPrivateUrls"`
-	AllowNotifications     bool     `json:"allowNotifications"`
+	IdleTimeoutMin         int  `json:"idleTimeoutMin"`
+	AutoSleepDisabled      bool `json:"autoSleepDisabled,omitempty"`
+	DisconnectGraceSec     int  `json:"disconnectGraceSec"`
+	KeepAliveMaxMin        int  `json:"keepAliveMaxMin"`
+	AllowPrivateURLs       bool `json:"allowPrivateUrls"`
+	AllowNotifications     bool `json:"allowNotifications"`
+	SingleTabMode          bool `json:"singleTabMode"`
+	singleTabModeSet       bool
 	ProbeMaxConcurrency    int      `json:"probeMaxConcurrency"`
 	AllowedProbeProxies    []string `json:"allowedProbeProxies"`
 	StandaloneLoginEnabled bool     `json:"standaloneLoginEnabled"`
@@ -489,6 +491,8 @@ type RuntimeSettings struct {
 func DefaultRuntimeSettings() RuntimeSettings {
 	return normalizeDefaultSettings(RuntimeSettings{
 		AllowNotifications:    false,
+		SingleTabMode:         false,
+		singleTabModeSet:      true,
 		HideSelkiesSidebar:    true,
 		hideSelkiesSidebarSet: true,
 		DefaultUIMode:         UIModeImmersive,
@@ -517,8 +521,15 @@ func (r RuntimeSettings) WithUIRadius(v int) RuntimeSettings {
 	return r
 }
 
+// WithSingleTabMode explicitly sets SingleTabMode on a Go struct literal.
+func (r RuntimeSettings) WithSingleTabMode(v bool) RuntimeSettings {
+	r.SingleTabMode = v
+	r.singleTabModeSet = true
+	return r
+}
+
 // UnmarshalJSON defaults HideSelkiesSidebar to true, MobileAutoAdapt to true, and UIRadius to 16 when omitted in legacy state.json
-// or partial JSON payloads, while preserving explicit "hideSelkiesSidebar": false, "mobileAutoAdapt": false, and "uiRadius": 0 values.
+// or partial JSON payloads, while preserving explicit "hideSelkiesSidebar": false, "mobileAutoAdapt": false, "singleTabMode", and "uiRadius": 0 values.
 func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	type rawRuntimeSettings RuntimeSettings
 	tmp := rawRuntimeSettings{
@@ -533,10 +544,12 @@ func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	_ = json.Unmarshal(data, &rawFields)
 	_, hasHideSelkiesSidebar := rawFields["hideSelkiesSidebar"]
 	_, hasMobileAutoAdapt := rawFields["mobileAutoAdapt"]
+	_, hasSingleTabMode := rawFields["singleTabMode"]
 	_, hasUIRadius := rawFields["uiRadius"]
 	*r = RuntimeSettings(tmp)
 	r.hideSelkiesSidebarSet = hasHideSelkiesSidebar
 	r.mobileAutoAdaptSet = hasMobileAutoAdapt
+	r.singleTabModeSet = hasSingleTabMode
 	r.uiRadiusSet = hasUIRadius
 	return nil
 }
@@ -762,6 +775,8 @@ func NewFromConfig(cfg *config.Config) (*Store, error) {
 			KeepAliveMaxMin:        cfg.KeepAliveMaxMin,
 			AllowPrivateURLs:       cfg.AllowPrivateURLs,
 			AllowNotifications:     false,
+			SingleTabMode:          false,
+			singleTabModeSet:       true,
 			ProbeMaxConcurrency:    cfg.ProbeMaxConcurrency,
 			AllowedProbeProxies:    proxies,
 			StandaloneLoginEnabled: cfg.StandalonePasswordHash != "",
@@ -825,6 +840,7 @@ func normalizeDefaultSettings(in RuntimeSettings, envHasPwd bool) RuntimeSetting
 		in.MobileAutoAdapt = true
 	}
 	in.mobileAutoAdaptSet = true
+	in.singleTabModeSet = true
 	in.UILang = NormalizeUILang(in.UILang)
 	if !in.uiRadiusSet && in.UIRadius == 0 {
 		in.UIRadius = DefaultUIRadius
@@ -971,6 +987,7 @@ func (s *Store) loadOrInitStateFile() error {
 		loaded.Settings.MobileAutoAdapt = true
 	}
 	loaded.Settings.mobileAutoAdaptSet = true
+	loaded.Settings.singleTabModeSet = true
 	loaded.Settings.UILang = NormalizeUILang(loaded.Settings.UILang)
 	if !loaded.Settings.uiRadiusSet {
 		loaded.Settings.UIRadius = s.opts.DefaultSettings.UIRadius
@@ -1888,6 +1905,7 @@ func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
 		in.MobileAutoAdapt = true
 	}
 	in.mobileAutoAdaptSet = true
+	in.singleTabModeSet = true
 	if strings.TrimSpace(in.UILang) == "" {
 		in.UILang = UILangAuto
 	} else {
@@ -2007,6 +2025,16 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 			in.mobileAutoAdaptSet = true
 		}
 	}
+	if !in.singleTabModeSet {
+		if in.SingleTabMode {
+			in.singleTabModeSet = true
+		} else if prev.singleTabModeSet {
+			in.SingleTabMode = prev.SingleTabMode
+			in.singleTabModeSet = true
+		} else {
+			in.singleTabModeSet = true
+		}
+	}
 	if strings.TrimSpace(in.UILang) == "" {
 		in.UILang = NormalizeUILang(prev.UILang)
 	}
@@ -2074,8 +2102,34 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 		clean.FontRevision++
 	}
 
+	prevGlobalMode := s.resolveEffectivePolicyLocked(StandaloneNamespace).DefaultUIMode
 	s.state.Settings = clean
 	s.state.StandaloneLoginEnabled = clean.StandaloneLoginEnabled
+	nextGlobalMode := s.resolveEffectivePolicyLocked(StandaloneNamespace).DefaultUIMode
+
+	var prevWorkspaceModes map[string]string
+	if prevGlobalMode != nextGlobalMode && s.state.Workspaces != nil {
+		for k, rec := range s.state.Workspaces {
+			ns := strings.ToLower(strings.TrimSpace(rec.Namespace))
+			inherits := ns == "" || ns == StandaloneNamespace
+			if !inherits {
+				if s.state.AppPolicies == nil {
+					inherits = true
+				} else if pol, ok := s.state.AppPolicies[ns]; !ok || pol.DefaultUIMode == nil {
+					inherits = true
+				}
+			}
+			if inherits && rec.UIMode != nextGlobalMode {
+				if prevWorkspaceModes == nil {
+					prevWorkspaceModes = make(map[string]string)
+				}
+				prevWorkspaceModes[k] = rec.UIMode
+				rec.UIMode = nextGlobalMode
+				s.state.Workspaces[k] = rec
+			}
+		}
+	}
+
 	idleLabel := fmt.Sprintf("%dm", clean.IdleTimeoutMin)
 	if clean.IdleTimeoutMin == 0 {
 		idleLabel = "已关闭(常驻)"
@@ -2087,6 +2141,10 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 	notifLabel := "关闭"
 	if clean.AllowNotifications {
 		notifLabel = "允许"
+	}
+	singleTabLabel := "关"
+	if clean.SingleTabMode {
+		singleTabLabel = "开"
 	}
 	syncAuditSuffix := ""
 	if prev.ChromeSync != clean.ChromeSync {
@@ -2102,7 +2160,7 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf(
-			"热更新运行配置: 语言=%s, 圆角=%dpx, 闲置休眠=%s, 断线宽限=%ds, 保活上限=%dm, 并发上限=%d, 默认界面=%s, 隐栏=%s, 新页签媒体=%s, 滚动条=%s, 兜底字体=%s, 移动适配=%v, 允许内网=%v, 通知=%s, 独立登录=%v, 纯净宿主壳=%v, 侧边栏=%s, 探针并发=%d, 代理白名单=%d项, 画质=%s(%dfps/CRF%d), %s%s",
+			"热更新运行配置: 语言=%s, 圆角=%dpx, 闲置休眠=%s, 断线宽限=%ds, 保活上限=%dm, 并发上限=%d, 默认界面=%s, 隐栏=%s, 新页签媒体=%s, 滚动条=%s, 兜底字体=%s, 移动适配=%v, 允许内网=%v, 通知=%s, 单页签=%s, 独立登录=%v, 纯净宿主壳=%v, 侧边栏=%s, 探针并发=%d, 代理白名单=%d项, 画质=%s(%dfps/CRF%d), %s%s",
 			clean.UILang,
 			clean.UIRadius,
 			idleLabel,
@@ -2117,6 +2175,7 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 			clean.MobileAutoAdapt,
 			clean.AllowPrivateURLs,
 			notifLabel,
+			singleTabLabel,
 			clean.StandaloneLoginEnabled,
 			!clean.ImmersiveShellDisabled,
 			sidebarLabel,
@@ -2132,6 +2191,12 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 	if err := s.saveLocked(); err != nil {
 		s.state.Settings = prev
 		s.state.StandaloneLoginEnabled = prevStandalone
+		for k, oldMode := range prevWorkspaceModes {
+			if rec, ok := s.state.Workspaces[k]; ok {
+				rec.UIMode = oldMode
+				s.state.Workspaces[k] = rec
+			}
+		}
 		return RuntimeSettings{}, err
 	}
 	out := clean

@@ -92,7 +92,7 @@ Content-Type: application/json
   }
   ```
   - `state` 取值：`SLEEPING` | `WAKING` | `READY` | `DRAINING` | `ERROR`。
-  - `GET /api/v1/whoami`（任意有效 API Key 即可调用）同样返回上述 `capabilities` 数组，并附带 `keyId`、`namespace`、`effectiveNamespace`、`scopes`、`defaultUiMode` 等元数据，供上游面板做无副作用双向能力协商。
+  - `GET /api/v1/whoami`（任意有效 API Key 即可调用）同样返回上述 `capabilities` 数组，并附带 `keyId`、`namespace`、`effectiveNamespace`、`scopes`、`defaultUiMode`、`newTabMediaPolicy`、`singleTabMode` 等元数据，供上游面板做无副作用双向能力协商。
 
 ---
 
@@ -152,7 +152,8 @@ Content-Type: application/json
   {
     "ok": true,
     "state": "READY",
-    "url": "https://www.google.com"
+    "url": "https://www.google.com",
+    "singleTabMode": false
   }
   ```
 
@@ -238,7 +239,8 @@ Content-Type: application/json
     "ticket": "t1_...",
     "expiresIn": 30,
     "state": "WAKING",
-    "launchPath": "/launch?ticket=t1_..."
+    "launchPath": "/launch?ticket=t1_...",
+    "singleTabMode": false
   }
   ```
   外部前端只需在新窗口打开 `<ANGE_CHROME_PUBLIC_URL> + data.launchPath`，网关验证一次性票据后立即 `302` 剥离 URL 票据、种下独立源 `HttpOnly` 会话 Cookie，若容器正在冷启动则自动展示 SSE 实时进度等待页，就绪后无缝切入远程 Chrome 桌面。

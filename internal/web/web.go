@@ -69,6 +69,13 @@ func clampInjectedUIRadius(v int) int {
 	return v
 }
 
+func injectHTMLSingleTabAttr(body []byte, singleTabMode bool) []byte {
+	if !singleTabMode {
+		return body
+	}
+	return bytes.Replace(body, []byte("<html "), []byte(`<html data-single-tab="1" `), 1)
+}
+
 func injectHTMLUIAttrs(body []byte, uiLang string, uiRadius int) []byte {
 	lang := normalizeInjectedUILang(uiLang)
 	rad := clampInjectedUIRadius(uiRadius)
@@ -221,8 +228,14 @@ func ServeShellWithUI(w http.ResponseWriter, theme, immersiveMethod, uiLang stri
 
 // ServeShellWithEmbed writes the immersive browser shell with optional reverse-proxy embedPrefix shim injection.
 func ServeShellWithEmbed(w http.ResponseWriter, theme, immersiveMethod, uiLang string, uiRadius int, embedPrefix string) {
+	ServeShellWithSingleTab(w, theme, immersiveMethod, uiLang, uiRadius, embedPrefix, false)
+}
+
+// ServeShellWithSingleTab writes the immersive browser shell with optional singleTabMode and embedPrefix injection.
+func ServeShellWithSingleTab(w http.ResponseWriter, theme, immersiveMethod, uiLang string, uiRadius int, embedPrefix string, singleTabMode bool) {
 	body := injectHTMLTheme(shellPageBytes, theme)
 	body = injectHTMLImmersiveMethod(body, immersiveMethod)
+	body = injectHTMLSingleTabAttr(body, singleTabMode)
 	body = injectHTMLUIAttrs(body, uiLang, uiRadius)
 	body = injectEmbedHeadAndAssets(body, embedPrefix)
 	writeHTML(w, http.StatusOK, body)

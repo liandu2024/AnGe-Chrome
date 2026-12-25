@@ -42,15 +42,15 @@ var copyBufPool = sync.Pool{
 
 // Options configures a workspace SOCKS5 proxy bridge Manager.
 type Options struct {
-	GatewayHost   string
-	ListenAddr    string
-	SelfPorts     []int
-	SelfHosts     []string
-	DialTimeout   time.Duration
-	SweepInterval time.Duration
-	Now           func() time.Time
-	ListenFunc    func(network, address string) (net.Listener, error)
-	DialContext   func(ctx context.Context, network, address string) (net.Conn, error)
+	GatewayHost      string
+	ListenAddr       string
+	SelfPorts        []int
+	SelfHosts        []string
+	DialTimeout      time.Duration
+	SweepInterval    time.Duration
+	Now              func() time.Time
+	ListenFunc       func(network, address string) (net.Listener, error)
+	DialContext      func(ctx context.Context, network, address string) (net.Conn, error)
 	HasActiveWS      func(namespace string) bool
 	OnExpire         func(namespace string)
 	AllowedClientIPs func(namespace string) []netip.Addr
@@ -81,12 +81,12 @@ type namespaceBridge struct {
 // Manager maintains per-namespace local no-auth SOCKS5 listeners with atomic hot-swappable upstreams,
 // immediate in-flight connection severing on switch/unbind, and TTL lease reclamation.
 type Manager struct {
-	gatewayHost string
-	listenAddr  string
-	dialTimeout time.Duration
-	now         func() time.Time
-	listenFn    func(network, address string) (net.Listener, error)
-	dialFn      func(ctx context.Context, network, address string) (net.Conn, error)
+	gatewayHost      string
+	listenAddr       string
+	dialTimeout      time.Duration
+	now              func() time.Time
+	listenFn         func(network, address string) (net.Listener, error)
+	dialFn           func(ctx context.Context, network, address string) (net.Conn, error)
 	hasActiveWS      func(namespace string) bool
 	onExpire         func(namespace string)
 	allowedClientIPs func(namespace string) []netip.Addr

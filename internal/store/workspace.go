@@ -196,6 +196,15 @@ func NormalizeUIMode(raw, fallback string) (string, error) {
 	}
 }
 
+// NormalizeUIModeOrDefault normalizes raw into "standard" or "immersive", defaulting to "immersive".
+func NormalizeUIModeOrDefault(raw string) string {
+	m, err := NormalizeUIMode(raw, UIModeImmersive)
+	if err != nil {
+		return UIModeImmersive
+	}
+	return m
+}
+
 // NormalizeImmersiveMethod normalizes raw immersive method ("fullscreen" -> "fullscreen", "kiosk" -> "kiosk", "crop" -> "crop"; empty, "app", or any other value -> "app").
 func NormalizeImmersiveMethod(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {

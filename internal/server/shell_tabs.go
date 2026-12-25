@@ -68,6 +68,7 @@ type tabSSEEvent struct {
 	Title             string `json:"title,omitempty"`
 	FaviconVer        string `json:"faviconVer,omitempty"`
 	OpenMode          string `json:"openMode,omitempty"`
+	SingleTabMode     *bool  `json:"singleTabMode,omitempty"`
 	ChromeTopBarPx    *int   `json:"chromeTopBarPx,omitempty"`
 	ChromeOuterHeight *int   `json:"chromeOuterHeight,omitempty"`
 	ChromeInnerHeight *int   `json:"chromeInnerHeight,omitempty"`
@@ -120,6 +121,7 @@ type tabRegistry struct {
 	immersiveMethod     func() string
 	newTabMediaPolicy   func() string
 	allowPrivateURLs    func() bool
+	singleTabMode       func() bool
 	closeGrace          time.Duration
 	pendingOpenTTL      time.Duration
 	pollEvery           time.Duration
@@ -133,7 +135,8 @@ type tabRegistry struct {
 	healedWakeToken int64
 	healedMethod    string
 
-	sweepMu sync.Mutex
+	sweepMu      sync.Mutex
+	stdRestoreMu sync.Mutex
 
 	fallbackMu     sync.RWMutex
 	fallbackUIMode string
@@ -366,6 +369,57 @@ func (r *tabRegistry) effectiveAllowPrivateURLs() bool {
 	return false
 }
 
+func (r *tabRegistry) effectiveSingleTabMode() bool {
+	if r == nil {
+		return false
+	}
+	if r.singleTabMode != nil {
+		return r.singleTabMode()
+	}
+	if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+		return stg.IsSingleTabGuardActive()
+	}
+	return false
+}
+
+func (r *tabRegistry) preferredSingleTabPrimaryID() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	if mt := r.findActiveSubscriberTabLocked(); mt != nil && mt.id != "" {
+		id := mt.id
+		r.mu.Unlock()
+		return id
+	}
+	if r.activeTabID != "" {
+		if _, ok := r.tabs[r.activeTabID]; ok {
+			id := r.activeTabID
+			r.mu.Unlock()
+			return id
+		}
+	}
+	var newestID string
+	var newestAt time.Time
+	for id, mt := range r.tabs {
+		if mt == nil || id == "" {
+			continue
+		}
+		if newestID == "" || mt.createdAt.After(newestAt) {
+			newestID = id
+			newestAt = mt.createdAt
+		}
+	}
+	r.mu.Unlock()
+	if newestID != "" {
+		return newestID
+	}
+	if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+		return stg.SingleTabPrimaryTarget()
+	}
+	return ""
+}
+
 func (r *tabRegistry) canUseAppWindowPlaceholder() bool {
 	if !r.isImmersive() || r.effectiveImmersiveMethod() != store.ImmersiveMethodApp {
 		return false
@@ -380,24 +434,69 @@ func (r *tabRegistry) syncAppLinkInterceptor(ctx context.Context) {
 	if !r.available() {
 		return
 	}
-	ali, ok := r.ctrl.(cdp.AppLinkInterceptor)
-	if !ok {
-		return
-	}
 	if r.mgr != nil && r.mgr.State() != lifecycle.StateReady {
 		return
 	}
-	if r.isImmersive() && r.effectiveImmersiveMethod() == store.ImmersiveMethodApp {
-		eCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = ali.EnableAppLinkIntercept(eCtx, r.handleAppLinkOpen)
+	single := r.effectiveSingleTabMode()
+	if single {
+		if ali, ok := r.ctrl.(cdp.AppLinkInterceptor); ok {
+			ali.DisableAppLinkIntercept()
+		}
+		if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+			pref := r.preferredSingleTabPrimaryID()
+			eCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			_ = stg.EnableSingleTabGuard(eCtx, pref)
+			cancel()
+		}
+		return
+	}
+	if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+		stg.DisableSingleTabGuard()
+	}
+	if ali, ok := r.ctrl.(cdp.AppLinkInterceptor); ok {
+		if r.isImmersive() && r.effectiveImmersiveMethod() == store.ImmersiveMethodApp {
+			eCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = ali.EnableAppLinkIntercept(eCtx, r.handleAppLinkOpen)
+			cancel()
+		} else {
+			ali.DisableAppLinkIntercept()
+		}
+	}
+}
+
+// SyncSingleTabPolicy hot-applies SingleTabGuard / AppLinkBridge mutual exclusion, converges excess stock tabs,
+// and broadcasts updated singleTabMode state to live SSE shell subscribers without restarting the container.
+func (r *tabRegistry) SyncSingleTabPolicy(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	r.syncAppLinkInterceptor(ctx)
+	single := r.effectiveSingleTabMode()
+	r.mu.Lock()
+	for id, mt := range r.tabs {
+		if mt == nil || len(mt.subs) == 0 {
+			continue
+		}
+		sVal := single
+		broadcastTabEventLocked(mt, tabSSEEvent{
+			Type:          "state",
+			TabID:         id,
+			SingleTabMode: &sVal,
+		})
+	}
+	r.mu.Unlock()
+	if single && r.available() && (r.mgr == nil || r.mgr.State() == lifecycle.StateReady) {
+		lCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		pages, err := r.ctrl.ListTabs(lCtx)
 		cancel()
-	} else {
-		ali.DisableAppLinkIntercept()
+		if err == nil {
+			r.reconcilePages(pages)
+		}
 	}
 }
 
 func (r *tabRegistry) handleAppLinkOpen(sourceTabID, targetURL string) {
-	if !r.isImmersive() || r.effectiveImmersiveMethod() != store.ImmersiveMethodApp {
+	if r.effectiveSingleTabMode() || !r.isImmersive() || r.effectiveImmersiveMethod() != store.ImmersiveMethodApp {
 		return
 	}
 	cleanURL, err := cdp.ValidateTargetURL(strings.TrimSpace(targetURL), r.effectiveAllowPrivateURLs())
@@ -859,16 +958,16 @@ func (r *tabRegistry) resolveAnyTabID(ctx context.Context) string {
 // across "fullscreen", "kiosk", "crop", and "app".
 func (r *tabRegistry) ApplyImmersiveMethod(ctx context.Context, rawMethod string) error {
 	if !r.isImmersive() {
-		if ali, ok := r.ctrl.(cdp.AppLinkInterceptor); ok {
-			ali.DisableAppLinkIntercept()
-		}
+		r.syncAppLinkInterceptor(ctx)
 		return nil
 	}
 	if r.mgr != nil && r.mgr.State() != lifecycle.StateReady {
 		return nil
 	}
 	method := store.NormalizeImmersiveMethod(rawMethod)
-	if ali, ok := r.ctrl.(cdp.AppLinkInterceptor); ok {
+	if r.effectiveSingleTabMode() {
+		r.syncAppLinkInterceptor(ctx)
+	} else if ali, ok := r.ctrl.(cdp.AppLinkInterceptor); ok {
 		if method == store.ImmersiveMethodApp {
 			eCtx, eCancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = ali.EnableAppLinkIntercept(eCtx, r.handleAppLinkOpen)
@@ -996,6 +1095,381 @@ func (r *tabRegistry) ApplyImmersiveMethod(ctx context.Context, rawMethod string
 		}
 	}
 	return firstErr
+}
+
+func (r *tabRegistry) cacheStandardTabMetrics(wakeToken int64, tabID string, m cdp.ViewportChromeMetrics) {
+	tabID = strings.TrimSpace(tabID)
+	if tabID == "" || m.TopBarHeight <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.cachedWakeToken != wakeToken {
+		r.resetWakeMetricsLocked(wakeToken)
+	}
+	ts := r.ensureTabViewportStateLocked(tabID)
+	ts.cachedMetrics = m
+	ts.hasCachedMetrics = true
+	ts.lastWindowState = m.WindowState
+	ts.lastOuterHeight = m.OuterHeight
+	ts.lastCheckAt = time.Now()
+	r.mu.Unlock()
+}
+
+// RestoreStandardWindows self-heals a running Chrome container into standard browser window mode
+// (restoring Chrome's native tab bar and address bar with TopBarHeight > 0): disabling AppLinkIntercept,
+// exiting browser fullscreen, migrating non-blank URLs out of chromeless --app windows into a maximized
+// regular Chrome window, and closing all leftover --app windows (including 127.0.0.1:9224/blank placeholders).
+func (r *tabRegistry) RestoreStandardWindows(ctx context.Context) error {
+	if !r.available() {
+		return nil
+	}
+	if r.mgr != nil && r.mgr.State() != lifecycle.StateReady {
+		return nil
+	}
+	if ali, ok := r.ctrl.(cdp.AppLinkInterceptor); ok {
+		ali.DisableAppLinkIntercept()
+	}
+
+	r.stdRestoreMu.Lock()
+	defer r.stdRestoreMu.Unlock()
+
+	if r.mgr != nil && r.mgr.State() != lifecycle.StateReady {
+		return nil
+	}
+
+	// Wait for any in-flight final-tab sweep to settle before inspecting live pages.
+	r.sweepMu.Lock()
+	r.sweepMu.Unlock()
+
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	pages, err := r.ctrl.ListTabs(opCtx)
+	if err != nil {
+		return err
+	}
+
+	wakeToken := r.currentWakeToken()
+	r.healMu.Lock()
+	healedWasFS := r.healedMethod == store.ImmersiveMethodFullscreen
+	r.healMu.Unlock()
+
+	now := time.Now()
+	r.mu.Lock()
+	if r.cachedWakeToken != wakeToken {
+		r.resetWakeMetricsLocked(wakeToken)
+	}
+	for id, ts := range r.recentlyClosed {
+		if now.Sub(ts) > 30*time.Second {
+			delete(r.recentlyClosed, id)
+		}
+	}
+	closingIDs := make(map[string]bool, len(r.recentlyClosed))
+	for id := range r.recentlyClosed {
+		closingIDs[id] = true
+	}
+	knownAppIDs := make(map[string]bool, len(r.appWindowTabIDs))
+	for id := range r.appWindowTabIDs {
+		knownAppIDs[id] = true
+	}
+	cachedNormalIDs := make(map[string]bool, len(r.tabMetrics))
+	for id, ts := range r.tabMetrics {
+		if ts != nil && ts.hasCachedMetrics && ts.cachedMetrics.TopBarHeight > 0 &&
+			!strings.EqualFold(strings.TrimSpace(ts.cachedMetrics.WindowState), "fullscreen") &&
+			!knownAppIDs[id] {
+			cachedNormalIDs[id] = true
+		}
+	}
+	r.mu.Unlock()
+
+	var appTabs []cdp.TabInfo
+	var fullscreenTabs []cdp.TabInfo
+	var normalTabs []cdp.TabInfo
+
+	for _, p := range pages {
+		id := strings.TrimSpace(p.ID)
+		if id == "" || closingIDs[id] {
+			continue
+		}
+		p.ID = id
+		if cdp.IsAppLauncherBlankURL(p.URL) || knownAppIDs[id] {
+			appTabs = append(appTabs, p)
+			continue
+		}
+		if cachedNormalIDs[id] && !healedWasFS {
+			normalTabs = append(normalTabs, p)
+			continue
+		}
+		m, mErr := r.ctrl.GetViewportChromeMetrics(opCtx, id)
+		if mErr == nil {
+			ws := strings.ToLower(strings.TrimSpace(m.WindowState))
+			Switch:
+			switch {
+			case ws == "fullscreen":
+				fullscreenTabs = append(fullscreenTabs, p)
+			case m.OuterHeight > 0 && m.InnerHeight > 0 && m.TopBarHeight == 0:
+				appTabs = append(appTabs, p)
+			default:
+				normalTabs = append(normalTabs, p)
+				if m.TopBarHeight > 0 {
+					r.cacheStandardTabMetrics(wakeToken, id, m)
+				}
+				break Switch
+			}
+			continue
+		}
+		if wbi, ok := r.ctrl.(cdp.WindowBoundsInspector); ok {
+			if b, bErr := wbi.GetWindowBounds(opCtx, id); bErr == nil && strings.EqualFold(strings.TrimSpace(b.WindowState), "fullscreen") {
+				fullscreenTabs = append(fullscreenTabs, p)
+				continue
+			}
+		}
+		normalTabs = append(normalTabs, p)
+	}
+
+	cleanupDetachedImmersiveState := func(primaryID string, closed []cdp.TabInfo) {
+		r.healMu.Lock()
+		r.healInFlight = false
+		r.healedMethod = ""
+		r.healMu.Unlock()
+
+		closedAt := time.Now()
+		r.mu.Lock()
+		clear(r.appWindowTabIDs)
+		if r.recentlyClosed == nil {
+			r.recentlyClosed = make(map[string]time.Time)
+		}
+		for _, ct := range closed {
+			r.recentlyClosed[ct.ID] = closedAt
+			delete(r.tabMetrics, ct.ID)
+			delete(r.knownUnassigned, ct.ID)
+			delete(r.pendingOpen, ct.ID)
+		}
+		if !r.isImmersive() {
+			for id, mt := range r.tabs {
+				if mt != nil && mt.closeTimer != nil {
+					mt.closeTimer.Stop()
+					mt.closeTimer = nil
+				}
+				r.unlinkTabFromGroupLocked(id)
+				delete(r.tabs, id)
+			}
+		} else {
+			for _, ct := range closed {
+				if mt, exists := r.tabs[ct.ID]; exists {
+					if mt != nil && mt.closeTimer != nil {
+						mt.closeTimer.Stop()
+						mt.closeTimer = nil
+					}
+					r.unlinkTabFromGroupLocked(ct.ID)
+					delete(r.tabs, ct.ID)
+				}
+			}
+		}
+		if primaryID != "" {
+			r.activeTabID = primaryID
+		}
+		r.hasCachedMetrics = false
+		r.mu.Unlock()
+	}
+
+	// Steady-state fast path: already at least one regular Chrome window and zero --app / fullscreen windows.
+	if len(appTabs) == 0 && len(fullscreenTabs) == 0 && len(normalTabs) > 0 {
+		cleanupDetachedImmersiveState("", nil)
+		return nil
+	}
+
+	// Step 1: Exit browser-level fullscreen on any fullscreen windows (immersive+fullscreen -> standard).
+	if len(fullscreenTabs) > 0 {
+		for _, ft := range fullscreenTabs {
+			_ = r.ctrl.EnsureNonFullscreenMaximized(opCtx, ft.ID)
+			if wm, ok := r.ctrl.(cdp.WindowMaximizer); ok {
+				_ = wm.EnsureWindowMaximized(opCtx, ft.ID)
+			}
+			m, mErr := r.ctrl.GetViewportChromeMetrics(opCtx, ft.ID)
+			if mErr == nil && !strings.EqualFold(strings.TrimSpace(m.WindowState), "fullscreen") &&
+				m.OuterHeight > 0 && m.InnerHeight > 0 && m.TopBarHeight == 0 {
+				appTabs = append(appTabs, ft)
+				continue
+			}
+			normalTabs = append(normalTabs, ft)
+			if mErr == nil && m.TopBarHeight > 0 {
+				r.cacheStandardTabMetrics(wakeToken, ft.ID, m)
+			}
+		}
+		if len(appTabs) == 0 && len(normalTabs) > 0 {
+			cleanupDetachedImmersiveState(normalTabs[0].ID, nil)
+			return nil
+		}
+	}
+
+	// Step 2: Migrate business URLs out of chromeless --app windows into a regular Chrome window and close --app windows.
+	stg, hasSTG := r.ctrl.(cdp.SingleTabGuardController)
+	if hasSTG {
+		endTransition := stg.BeginManagedSingleTabTransition(8 * time.Second)
+		defer endTransition()
+	}
+
+	stgPrim := ""
+	if hasSTG {
+		stgPrim = strings.TrimSpace(stg.SingleTabPrimaryTarget())
+	}
+	prefID := strings.TrimSpace(r.preferredSingleTabPrimaryID())
+
+	orderedAppTabs := make([]cdp.TabInfo, 0, len(appTabs))
+	usedAppIdx := make([]bool, len(appTabs))
+	appendMatchingApp := func(wantID string) {
+		if wantID == "" {
+			return
+		}
+		for i, at := range appTabs {
+			if !usedAppIdx[i] && at.ID == wantID {
+				usedAppIdx[i] = true
+				orderedAppTabs = append(orderedAppTabs, at)
+			}
+		}
+	}
+	appendMatchingApp(stgPrim)
+	appendMatchingApp(prefID)
+	for i, at := range appTabs {
+		if !usedAppIdx[i] {
+			orderedAppTabs = append(orderedAppTabs, at)
+		}
+	}
+
+	var businessURLs []string
+	for _, at := range orderedAppTabs {
+		u := strings.TrimSpace(at.URL)
+		if u == "" || isBlankLikeURL(u) || cdp.IsAppLauncherBlankURL(u) {
+			continue
+		}
+		businessURLs = append(businessURLs, u)
+	}
+
+	singleMode := r.effectiveSingleTabMode()
+	var primaryNormalID string
+	var createdIDs []string
+
+	selectPreferredNormal := func(cands []cdp.TabInfo) cdp.TabInfo {
+		for _, want := range []string{stgPrim, prefID} {
+			if want == "" {
+				continue
+			}
+			for _, nt := range cands {
+				if nt.ID == want {
+					return nt
+				}
+			}
+		}
+		for _, nt := range cands {
+			u := strings.TrimSpace(nt.URL)
+			if u != "" && !isBlankLikeURL(u) && !cdp.IsAppLauncherBlankURL(u) {
+				return nt
+			}
+		}
+		return cands[0]
+	}
+
+	if singleMode {
+		if len(normalTabs) > 0 {
+			chosen := selectPreferredNormal(normalTabs)
+			primaryNormalID = chosen.ID
+			if (isBlankLikeURL(chosen.URL) || cdp.IsAppLauncherBlankURL(chosen.URL)) && len(businessURLs) > 0 {
+				_ = r.ctrl.NavigateTab(opCtx, chosen.ID, businessURLs[0])
+			}
+		} else {
+			targetURL := "about:blank"
+			if len(businessURLs) > 0 {
+				targetURL = businessURLs[0]
+			}
+			created, cErr := r.ctrl.CreateTab(opCtx, targetURL)
+			if cErr != nil {
+				return cErr
+			}
+			if strings.TrimSpace(created.ID) != "" {
+				created.ID = strings.TrimSpace(created.ID)
+				if hasSTG {
+					stg.AllowTemporarySingleTabTarget(created.ID, 8*time.Second)
+					stg.SetSingleTabPrimaryTarget(created.ID)
+				}
+				normalTabs = append(normalTabs, created)
+				createdIDs = append(createdIDs, created.ID)
+				primaryNormalID = created.ID
+			}
+		}
+	} else {
+		for _, u := range businessURLs {
+			created, cErr := r.ctrl.CreateTab(opCtx, u)
+			if cErr == nil && strings.TrimSpace(created.ID) != "" {
+				created.ID = strings.TrimSpace(created.ID)
+				if hasSTG {
+					stg.AllowTemporarySingleTabTarget(created.ID, 8*time.Second)
+				}
+				normalTabs = append(normalTabs, created)
+				createdIDs = append(createdIDs, created.ID)
+				if primaryNormalID == "" {
+					primaryNormalID = created.ID
+				}
+			}
+		}
+		if len(normalTabs) == 0 {
+			created, cErr := r.ctrl.CreateTab(opCtx, "about:blank")
+			if cErr != nil {
+				return cErr
+			}
+			if strings.TrimSpace(created.ID) != "" {
+				created.ID = strings.TrimSpace(created.ID)
+				if hasSTG {
+					stg.AllowTemporarySingleTabTarget(created.ID, 8*time.Second)
+				}
+				normalTabs = append(normalTabs, created)
+				createdIDs = append(createdIDs, created.ID)
+				primaryNormalID = created.ID
+			}
+		}
+	}
+
+	if len(normalTabs) == 0 {
+		return nil
+	}
+	if primaryNormalID == "" {
+		primaryNormalID = selectPreferredNormal(normalTabs).ID
+	}
+
+	if hasSTG && primaryNormalID != "" {
+		stg.AllowTemporarySingleTabTarget(primaryNormalID, 8*time.Second)
+		stg.SetSingleTabPrimaryTarget(primaryNormalID)
+	}
+	if primaryNormalID != "" {
+		_ = r.ctrl.EnsureNonFullscreenMaximized(opCtx, primaryNormalID)
+		if wm, ok := r.ctrl.(cdp.WindowMaximizer); ok {
+			_ = wm.EnsureWindowMaximized(opCtx, primaryNormalID)
+		}
+		_ = r.ctrl.ActivateTab(opCtx, primaryNormalID)
+		if fc, ok := r.ctrl.(cdp.WindowFocusController); ok {
+			_ = fc.RaiseTabWindow(opCtx, primaryNormalID)
+		}
+	}
+
+	for _, at := range appTabs {
+		r.cleanupTabMediaGate(opCtx, at.ID)
+		r.clearPendingOpen(at.ID)
+		_ = r.ctrl.CloseTab(opCtx, at.ID)
+	}
+	if primaryNormalID != "" && len(appTabs) > 0 {
+		_ = r.ctrl.ActivateTab(opCtx, primaryNormalID)
+		if fc, ok := r.ctrl.(cdp.WindowFocusController); ok {
+			_ = fc.RaiseTabWindow(opCtx, primaryNormalID)
+		}
+	}
+	for _, cid := range createdIDs {
+		if m, mErr := r.ctrl.GetViewportChromeMetrics(opCtx, cid); mErr == nil && m.TopBarHeight > 0 {
+			r.cacheStandardTabMetrics(wakeToken, cid, m)
+		}
+	}
+
+	cleanupDetachedImmersiveState(primaryNormalID, appTabs)
+	return nil
 }
 
 // MeasureViewportMetrics measures Chrome window and visual viewport heights on demand with per-tab isolation
@@ -1415,8 +1889,109 @@ func (r *tabRegistry) OpenOrAttachWithFullOptions(ctx context.Context, wantTabID
 				_ = fc.RaiseTabWindow(ctx, info.ID)
 			}
 		}
+		if r.effectiveSingleTabMode() {
+			if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+				stg.SetSingleTabPrimaryTarget(info.ID)
+			}
+		}
 		r.reconcileImmersiveWindowState(ctx, info.ID)
 		return info
+	}
+
+	singleMode := r.effectiveSingleTabMode()
+	canUseAppCreator := false
+	if r.isImmersive() && r.effectiveImmersiveMethod() == store.ImmersiveMethodApp {
+		if ac, ok := r.ctrl.(cdp.AppWindowTabCreator); ok && ac.HasAppLauncher() {
+			canUseAppCreator = true
+		}
+	}
+
+	// 0. Strict Single-Tab Mode (Scheme A): always reuse the sole primary tab in-place instead of opening a 2nd tab.
+	if singleMode && len(pages) > 0 {
+		var primary *cdp.TabInfo
+		r.mu.Lock()
+		isReusableInSingleMode := func(p cdp.TabInfo) bool {
+			if p.ID == "" {
+				return false
+			}
+			if _, closing := r.recentlyClosed[p.ID]; closing {
+				return false
+			}
+			if canUseAppCreator {
+				_, isManaged := r.tabs[p.ID]
+				_, isAppWin := r.appWindowTabIDs[p.ID]
+				if !isManaged && !isAppWin && !cdp.IsAppLauncherBlankURL(p.URL) && isBlankLikeURL(p.URL) {
+					return false
+				}
+			} else if cdp.IsAppLauncherBlankURL(p.URL) {
+				return false
+			}
+			return true
+		}
+		findPageByID := func(id string) *cdp.TabInfo {
+			if id == "" {
+				return nil
+			}
+			for i := range pages {
+				if pages[i].ID == id && isReusableInSingleMode(pages[i]) {
+					cp := pages[i]
+					return &cp
+				}
+			}
+			return nil
+		}
+		r.mu.Unlock()
+
+		if wantTabID != "" {
+			primary = findPageByID(wantTabID)
+		}
+		if primary == nil {
+			primary = findPageByID(r.preferredSingleTabPrimaryID())
+		}
+		if primary == nil {
+			if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+				primary = findPageByID(stg.SingleTabPrimaryTarget())
+			}
+		}
+		if primary == nil {
+			r.mu.Lock()
+			for i := len(pages) - 1; i >= 0; i-- {
+				if isReusableInSingleMode(pages[i]) {
+					cp := pages[i]
+					primary = &cp
+					break
+				}
+			}
+			r.mu.Unlock()
+		}
+		if primary != nil {
+			isAppBlank := cdp.IsAppLauncherBlankURL(primary.URL)
+			r.mu.Lock()
+			delete(r.knownUnassigned, primary.ID)
+			if wantURL != "" {
+				delete(r.pendingWakeURLs, normalizeCompareURL(wantURL))
+			}
+			r.mu.Unlock()
+			r.markPendingOpen(primary.ID)
+			r.syncTabMediaGateOnMount(ctx, primary.ID)
+			r.cancelCloseTimerAndUnmute(primary.ID)
+			applyTabPrefs(primary.ID)
+			if isAppBlank {
+				if wm, ok := r.ctrl.(cdp.WindowMaximizer); ok {
+					_ = wm.EnsureWindowMaximized(ctx, primary.ID)
+				}
+			}
+			if wantURL != "" && (!isAppBlank || !isBlankLikeURL(wantURL)) && normalizeCompareURL(wantURL) != normalizeCompareURL(primary.URL) {
+				if err := r.ctrl.NavigateTab(ctx, primary.ID, wantURL); err != nil {
+					r.clearPendingOpen(primary.ID)
+					return cdp.TabInfo{}, err
+				}
+				primary.URL = wantURL
+			} else {
+				_ = r.ctrl.ActivateTab(ctx, primary.ID)
+			}
+			return finalizeOpened(*primary), nil
+		}
 	}
 
 	// 1. Re-attach to an existing tab (F5 refresh, popup claim, or /launch handoff).
@@ -1604,6 +2179,20 @@ func (r *tabRegistry) OpenOrAttachWithFullOptions(ctx context.Context, wantTabID
 	// 3. Create a brand new isolated tab in cloud Chrome.
 	// In app-window mode, spawn a standalone 0px --app window via the authenticated in-container launcher
 	// (gracefully falling back to a regular tab if the launcher fails), and immediately mark pendingOpen before navigation.
+	var endSingleCreateTransition func()
+	if singleMode {
+		if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+			endSingleCreateTransition = stg.BeginManagedSingleTabTransition(5 * time.Second)
+		}
+	}
+	finishSingleCreateTransition := func() {
+		if endSingleCreateTransition != nil {
+			endSingleCreateTransition()
+			endSingleCreateTransition = nil
+		}
+	}
+	defer finishSingleCreateTransition()
+
 	var created cdp.TabInfo
 	createdAsAppWindow := false
 	if useAppWindow && appCreator != nil {
@@ -1630,6 +2219,12 @@ func (r *tabRegistry) OpenOrAttachWithFullOptions(ctx context.Context, wantTabID
 		}
 	}
 	if created.ID != "" {
+		if singleMode {
+			if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+				stg.AllowTemporarySingleTabTarget(created.ID, 5*time.Second)
+				stg.SetSingleTabPrimaryTarget(created.ID)
+			}
+		}
 		r.markPendingOpen(created.ID)
 		if wantURL != "" {
 			r.ClearPendingWakeURL(wantURL)
@@ -1927,10 +2522,21 @@ func (r *tabRegistry) ensurePlaceholderTabForMethodLocked(ctx context.Context, t
 		}
 	}
 
+	var endTransition func()
+	stg, hasSTG := r.ctrl.(cdp.SingleTabGuardController)
+	if hasSTG {
+		endTransition = stg.BeginManagedSingleTabTransition(5 * time.Second)
+		defer endTransition()
+	}
+
 	if r.isImmersive() && store.NormalizeImmersiveMethod(method) == store.ImmersiveMethodApp {
 		if ac, ok := r.ctrl.(cdp.AppWindowTabCreator); ok && ac.HasAppLauncher() {
 			appTab, appErr := ac.CreateAppWindowTab(ctx, effTheme)
 			if appErr == nil && appTab.ID != "" {
+				if hasSTG {
+					stg.AllowTemporarySingleTabTarget(appTab.ID, 5*time.Second)
+					stg.SetSingleTabPrimaryTarget(appTab.ID)
+				}
 				if wm, hasWM := r.ctrl.(cdp.WindowMaximizer); hasWM {
 					_ = wm.EnsureWindowMaximized(ctx, appTab.ID)
 				}
@@ -1949,6 +2555,10 @@ func (r *tabRegistry) ensurePlaceholderTabForMethodLocked(ctx context.Context, t
 
 	blank, createErr := r.ctrl.CreateTab(ctx, "about:blank")
 	if createErr == nil && blank.ID != "" {
+		if hasSTG {
+			stg.AllowTemporarySingleTabTarget(blank.ID, 5*time.Second)
+			stg.SetSingleTabPrimaryTarget(blank.ID)
+		}
 		r.mu.Lock()
 		delete(r.recentlyClosed, blank.ID)
 		r.knownUnassigned[blank.ID] = struct{}{}
@@ -2191,8 +2801,15 @@ func (r *tabRegistry) closeTabEnsuringPlaceholderForMethodLocked(ctx context.Con
 			break
 		}
 	}
+	var endCloseTransition func()
 	if surviving == 0 {
+		if stg, ok := r.ctrl.(cdp.SingleTabGuardController); ok {
+			endCloseTransition = stg.BeginManagedSingleTabTransition(5 * time.Second)
+		}
 		if ph, err := r.ensurePlaceholderTabForMethodLocked(ctx, "", method); err != nil || ph.ID == "" {
+			if endCloseTransition != nil {
+				endCloseTransition()
+			}
 			// Even if listing failed, never close the possible last tab without a replacement.
 			navErr := r.ctrl.NavigateTab(ctx, tabID, "about:blank")
 			r.mu.Lock()
@@ -2203,6 +2820,9 @@ func (r *tabRegistry) closeTabEnsuringPlaceholderForMethodLocked(ctx context.Con
 			r.mu.Unlock()
 			return false
 		}
+	}
+	if endCloseTransition != nil {
+		defer endCloseTransition()
 	}
 	r.cleanupTabMediaGate(ctx, tabID)
 	r.clearPendingOpen(tabID)
@@ -2857,6 +3477,7 @@ func (r *tabRegistry) SubscribeWithMetrics(tabID string, m cdp.ViewportChromeMet
 		FaviconVer: computeFaviconVersion(mt.lastFavicon, mt.lastURL),
 	}
 	var initialState *tabSSEEvent
+	singleVal := r.effectiveSingleTabMode()
 	if hasMetrics {
 		ts := r.ensureTabViewportStateLocked(tabID)
 		ts.lastSentMetrics = m
@@ -2871,9 +3492,16 @@ func (r *tabRegistry) SubscribeWithMetrics(tabID string, m cdp.ViewportChromeMet
 		initialState = &tabSSEEvent{
 			Type:              "state",
 			TabID:             tabID,
+			SingleTabMode:     &singleVal,
 			ChromeTopBarPx:    &topBar,
 			ChromeOuterHeight: &outerH,
 			ChromeInnerHeight: &innerH,
+		}
+	} else if singleVal {
+		initialState = &tabSSEEvent{
+			Type:          "state",
+			TabID:         tabID,
+			SingleTabMode: &singleVal,
 		}
 	}
 	if !r.pollRunning {
@@ -3404,6 +4032,7 @@ func (r *tabRegistry) reconcilePages(pages []cdp.TabInfo) {
 	if hostTab == nil {
 		return
 	}
+	singleMode := r.effectiveSingleTabMode()
 	for _, p := range pages {
 		if _, managed := r.tabs[p.ID]; managed {
 			continue
@@ -3418,6 +4047,25 @@ func (r *tabRegistry) reconcilePages(pages []cdp.TabInfo) {
 			continue
 		}
 		if isBlankLikeURL(p.URL) {
+			continue
+		}
+		if singleMode {
+			r.recentlyClosed[p.ID] = now
+			delete(r.knownUnassigned, p.ID)
+			primaryID := hostTab.id
+			redirectURL := strings.TrimSpace(p.URL)
+			if isExtensionAutoOnboardingURL(redirectURL) {
+				redirectURL = ""
+			}
+			go func(extraID, keepID, navURL string) {
+				cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				if navURL != "" && keepID != "" && keepID != extraID {
+					_ = r.ctrl.NavigateTab(cCtx, keepID, navURL)
+					_ = r.ctrl.ActivateTab(cCtx, keepID)
+				}
+				r.closeTabEnsuringPlaceholder(cCtx, extraID)
+			}(p.ID, primaryID, redirectURL)
 			continue
 		}
 
@@ -3527,7 +4175,13 @@ func (s *Server) registerShellRoutes() {
 }
 
 func (s *Server) legacyImmersiveShellEnabled() bool {
-	return !s.store.GetSettings().ImmersiveShellDisabled && s.tabs != nil && s.tabs.available()
+	if s.store.GetSettings().ImmersiveShellDisabled || s.tabs == nil || !s.tabs.available() {
+		return false
+	}
+	if fb := s.tabs.getFallbackUIMode(); fb != "" {
+		return fb == store.UIModeImmersive
+	}
+	return true
 }
 
 func (s *Server) immersiveEnabledFor(reg *tabRegistry) bool {
@@ -3708,7 +4362,7 @@ func (s *Server) handleShellPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	effPol := s.effectivePolicy(rt.id.Namespace)
-	web.ServeShellWithEmbed(w, resolveEffectiveShellTheme(r, ""), store.NormalizeImmersiveMethod(effPol.ImmersiveMethod), s.store.UILang(), s.store.UIRadius(), embedPrefixFromRequest(r))
+	web.ServeShellWithSingleTab(w, resolveEffectiveShellTheme(r, ""), store.NormalizeImmersiveMethod(effPol.ImmersiveMethod), s.store.UILang(), s.store.UIRadius(), embedPrefixFromRequest(r), effPol.SingleTabMode)
 }
 
 func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
@@ -3943,6 +4597,7 @@ func (s *Server) handleShellTabsOpen(w http.ResponseWriter, r *http.Request) {
 		"url":               info.URL,
 		"title":             cdp.StripInternalFocusTitleTag(info.Title),
 		"faviconVer":        computeFaviconVersion(info.FaviconURL, info.URL),
+		"singleTabMode":     pol.SingleTabMode,
 		"chromeTopBarPx":    metrics.TopBarHeight,
 		"chromeOuterHeight": metrics.OuterHeight,
 		"chromeInnerHeight": metrics.InnerHeight,

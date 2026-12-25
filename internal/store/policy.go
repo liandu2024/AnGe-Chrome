@@ -34,6 +34,7 @@ type AppPolicy struct {
 	MobileAutoAdapt           *bool               `json:"mobileAutoAdapt,omitempty"`
 	AllowPrivateURLs          *bool               `json:"allowPrivateUrls,omitempty"`
 	AllowNotifications        *bool               `json:"allowNotifications,omitempty"`
+	SingleTabMode             *bool               `json:"singleTabMode,omitempty"`
 	AllowedProbeProxies       *[]string           `json:"allowedProbeProxies,omitempty"`
 	FrameAncestors            *[]string           `json:"frameAncestors,omitempty"`
 	IdleTimeoutMin            *int                `json:"idleTimeoutMin,omitempty"`
@@ -53,6 +54,7 @@ func (p AppPolicy) IsEmpty() bool {
 		p.MobileAutoAdapt == nil &&
 		p.AllowPrivateURLs == nil &&
 		p.AllowNotifications == nil &&
+		p.SingleTabMode == nil &&
 		p.AllowedProbeProxies == nil &&
 		p.FrameAncestors == nil &&
 		p.IdleTimeoutMin == nil &&
@@ -107,6 +109,10 @@ func (p AppPolicy) Clone() AppPolicy {
 		v := *p.AllowNotifications
 		out.AllowNotifications = &v
 	}
+	if p.SingleTabMode != nil {
+		v := *p.SingleTabMode
+		out.SingleTabMode = &v
+	}
 	if p.AllowedProbeProxies != nil {
 		cp := make([]string, len(*p.AllowedProbeProxies))
 		copy(cp, *p.AllowedProbeProxies)
@@ -144,6 +150,7 @@ type EffectiveAppPolicy struct {
 	MobileAutoAdapt           bool                     `json:"mobileAutoAdapt"`
 	AllowPrivateURLs          bool                     `json:"allowPrivateUrls"`
 	AllowNotifications        bool                     `json:"allowNotifications"`
+	SingleTabMode             bool                     `json:"singleTabMode"`
 	AllowedProbeProxies       []string                 `json:"allowedProbeProxies"`
 	FrameAncestors            []string                 `json:"frameAncestors"`
 	IdleTimeoutMin            int                      `json:"idleTimeoutMin"`
@@ -273,6 +280,10 @@ func ValidateAppPolicy(in AppPolicy) (AppPolicy, error) {
 	if in.AllowNotifications != nil {
 		v := *in.AllowNotifications
 		out.AllowNotifications = &v
+	}
+	if in.SingleTabMode != nil {
+		v := *in.SingleTabMode
+		out.SingleTabMode = &v
 	}
 
 	if in.AllowedProbeProxies != nil {
@@ -424,6 +435,14 @@ func SummarizeAppPolicy(p AppPolicy) []string {
 		}
 	}
 
+	if p.SingleTabMode != nil {
+		if *p.SingleTabMode {
+			summary = append(summary, "单页签:开")
+		} else {
+			summary = append(summary, "单页签:关")
+		}
+	}
+
 	if p.AllowedProbeProxies != nil {
 		if len(*p.AllowedProbeProxies) == 0 {
 			summary = append(summary, "禁探针代理")
@@ -566,6 +585,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 			MobileAutoAdapt:           base.MobileAutoAdapt,
 			AllowPrivateURLs:          base.AllowPrivateURLs,
 			AllowNotifications:        base.AllowNotifications,
+			SingleTabMode:             base.SingleTabMode,
 			AllowedProbeProxies:       proxies,
 			FrameAncestors:            []string{},
 			IdleTimeoutMin:            base.IdleTimeoutMin,
@@ -589,6 +609,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 		MobileAutoAdapt:           base.MobileAutoAdapt,
 		AllowPrivateURLs:          base.AllowPrivateURLs,
 		AllowNotifications:        base.AllowNotifications,
+		SingleTabMode:             base.SingleTabMode,
 		AllowedProbeProxies:       proxies,
 		FrameAncestors:            []string{},
 		IdleTimeoutMin:            base.IdleTimeoutMin,
@@ -654,6 +675,9 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 	if ov.AllowNotifications != nil {
 		eff.AllowNotifications = *ov.AllowNotifications
 	}
+	if ov.SingleTabMode != nil {
+		eff.SingleTabMode = *ov.SingleTabMode
+	}
 	if ov.AllowedProbeProxies != nil {
 		cp := make([]string, len(*ov.AllowedProbeProxies))
 		copy(cp, *ov.AllowedProbeProxies)
@@ -716,6 +740,7 @@ func (s *Store) UpdateAppPolicy(namespace string, policy AppPolicy, actor, ip st
 		s.state.PolicyRevisions = make(map[string]int64)
 	}
 
+	prevEff := s.resolveEffectivePolicyLocked(ns)
 	prevPol, hadPrev := s.state.AppPolicies[ns]
 	prevRev := s.state.PolicyRevisions[ns]
 
@@ -725,6 +750,21 @@ func (s *Store) UpdateAppPolicy(namespace string, policy AppPolicy, actor, ip st
 		s.state.AppPolicies[ns] = clean.Clone()
 	}
 	s.state.PolicyRevisions[ns] = prevRev + 1
+	nextEff := s.resolveEffectivePolicyLocked(ns)
+
+	var prevWorkspaceModes map[string]string
+	if prevEff.DefaultUIMode != nextEff.DefaultUIMode && s.state.Workspaces != nil {
+		for k, rec := range s.state.Workspaces {
+			if strings.EqualFold(strings.TrimSpace(rec.Namespace), ns) && rec.UIMode != nextEff.DefaultUIMode {
+				if prevWorkspaceModes == nil {
+					prevWorkspaceModes = make(map[string]string)
+				}
+				prevWorkspaceModes[k] = rec.UIMode
+				rec.UIMode = nextEff.DefaultUIMode
+				s.state.Workspaces[k] = rec
+			}
+		}
+	}
 
 	act := strings.TrimSpace(actor)
 	if act == "" {
@@ -749,10 +789,16 @@ func (s *Store) UpdateAppPolicy(namespace string, policy AppPolicy, actor, ip st
 		} else {
 			s.state.PolicyRevisions[ns] = prevRev
 		}
+		for k, oldMode := range prevWorkspaceModes {
+			if rec, ok := s.state.Workspaces[k]; ok {
+				rec.UIMode = oldMode
+				s.state.Workspaces[k] = rec
+			}
+		}
 		return AppPolicy{}, EffectiveAppPolicy{}, err
 	}
 
-	return clean.Clone(), s.resolveEffectivePolicyLocked(ns), nil
+	return clean.Clone(), nextEff, nil
 }
 
 // GetAPIKeyByID retrieves a sanitized APIKeyView by ID (including EnvMasterKeyID "__env__" if configured).
@@ -964,6 +1010,50 @@ func (s *Store) NamespacesInheritingScrollbarStyle() []string {
 		}
 		if s.state.AppPolicies != nil {
 			if pol, ok := s.state.AppPolicies[ns]; ok && pol.ScrollbarStyle != nil {
+				continue
+			}
+		}
+		out = append(out, ns)
+	}
+	return out
+}
+
+// NamespacesInheritingSingleTabMode returns "standalone" plus every known namespace that does NOT override SingleTabMode.
+func (s *Store) NamespacesInheritingSingleTabMode() []string {
+	all := s.KnownPolicyNamespaces()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]string, 0, len(all))
+	for _, ns := range all {
+		if ns == StandaloneNamespace {
+			out = append(out, ns)
+			continue
+		}
+		if s.state.AppPolicies != nil {
+			if pol, ok := s.state.AppPolicies[ns]; ok && pol.SingleTabMode != nil {
+				continue
+			}
+		}
+		out = append(out, ns)
+	}
+	return out
+}
+
+// NamespacesInheritingDefaultUIMode returns "standalone" plus every known namespace that does NOT override DefaultUIMode.
+func (s *Store) NamespacesInheritingDefaultUIMode() []string {
+	all := s.KnownPolicyNamespaces()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]string, 0, len(all))
+	for _, ns := range all {
+		if ns == StandaloneNamespace {
+			out = append(out, ns)
+			continue
+		}
+		if s.state.AppPolicies != nil {
+			if pol, ok := s.state.AppPolicies[ns]; ok && pol.DefaultUIMode != nil {
 				continue
 			}
 		}

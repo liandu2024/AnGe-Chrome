@@ -177,8 +177,10 @@ export function renderProbeView(container, ctx) {
           <h3 class="modal-title mono" style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></h3>
           <button type="button" class="icon-btn" data-close aria-label="${t('common.close')}">${icons.close}</button>
         </div>
-        <div style="border:1px solid var(--border);border-radius:var(--r-md);overflow:auto;max-height:76dvh;background:var(--surface-well);">
-          <img style="display:block;width:100%;height:auto;" alt="${t('probe.fullShotAlt')}" />
+        <div class="modal-body">
+          <div style="border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface-well);">
+            <img style="display:block;width:100%;height:auto;" alt="${t('probe.fullShotAlt')}" />
+          </div>
         </div>
       `;
       dialog.querySelector('.modal-title').textContent = title || t('probe.shotPreviewTitle');

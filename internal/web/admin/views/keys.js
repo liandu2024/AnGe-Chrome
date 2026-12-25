@@ -37,13 +37,18 @@ export function buildExactMaskedSecret(prefix, suffix, masked, secretLength) {
   };
 }
 
-export function formatServiceBaseUrl(configuredPublicUrl, fallbackOrigin = '') {
-  const configured = typeof configuredPublicUrl === 'string' ? configuredPublicUrl.trim() : '';
-  if (configured) {
-    return configured.replace(/\/+$/, '');
+// formatServiceBaseUrl resolves the service root URL displayed on each API key row and integration snippet.
+// Parameter order is preserved for backward compatibility:
+//   - currentOrigin (e.g. window.location.origin) ALWAYS takes first priority whenever non-empty,
+//     so accessing /admin via any reachable IP, domain, or non-standard port stays 100% synced with the address bar.
+//   - configuredPublicUrl (ANGE_CHROME_PUBLIC_URL) is used only as a fallback when currentOrigin is empty.
+export function formatServiceBaseUrl(configuredPublicUrl, currentOrigin = '') {
+  const current = typeof currentOrigin === 'string' ? currentOrigin.trim().replace(/\/+$/, '') : '';
+  if (current && current !== 'null') {
+    return current;
   }
-  const fallback = typeof fallbackOrigin === 'string' ? fallbackOrigin.trim() : '';
-  return fallback.replace(/\/+$/, '');
+  const configured = typeof configuredPublicUrl === 'string' ? configuredPublicUrl.trim().replace(/\/+$/, '') : '';
+  return configured;
 }
 
 export function resolveSnippetEndpointMeta(baseUrl, fallbackOrigin = '', fallbackHost = '') {
@@ -504,23 +509,25 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           <h3 class="modal-title">${t('keys.editTitle')}</h3>
           <button type="button" class="icon-btn" data-close aria-label="${t('common.close')}">${icons.close}</button>
         </div>
-        <form id="edit-key-form" style="display:flex;flex-direction:column;gap:13px;">
-          <div class="field">
-            <label class="field-label" for="ek-name">${t('keys.fieldName')}</label>
-            <input class="input" id="ek-name" type="text" maxlength="64" required />
-          </div>
-          <div class="field">
-            <label class="field-label" for="ek-namespace">${t('keys.fieldNsOpt')}</label>
-            <input class="input mono" id="ek-namespace" type="text" maxlength="32" placeholder="${t('keys.editNsPlaceholder')}" />
-            <p class="field-hint">${t('keys.editNsHint')}</p>
-          </div>
-          <div class="field">
-            <label class="field-label" for="ek-caller">${t('keys.fieldCallerOpt')}</label>
-            <input class="input mono" id="ek-caller" type="text" maxlength="64" placeholder="${t('keys.callerPlaceholder')}" />
-          </div>
-          <div class="field">
-            <span class="field-label">${t('keys.fieldScopes')}</span>
-            <div id="ek-scopes" style="display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-well);border:1px solid var(--border);"></div>
+        <form id="edit-key-form" class="modal-form">
+          <div class="modal-body modal-body-stack">
+            <div class="field">
+              <label class="field-label" for="ek-name">${t('keys.fieldName')}</label>
+              <input class="input" id="ek-name" type="text" maxlength="64" required />
+            </div>
+            <div class="field">
+              <label class="field-label" for="ek-namespace">${t('keys.fieldNsOpt')}</label>
+              <input class="input mono" id="ek-namespace" type="text" maxlength="32" placeholder="${t('keys.editNsPlaceholder')}" />
+              <p class="field-hint">${t('keys.editNsHint')}</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="ek-caller">${t('keys.fieldCallerOpt')}</label>
+              <input class="input mono" id="ek-caller" type="text" maxlength="64" placeholder="${t('keys.callerPlaceholder')}" />
+            </div>
+            <div class="field">
+              <span class="field-label">${t('keys.fieldScopes')}</span>
+              <div id="ek-scopes" style="display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-well);border:1px solid var(--border);"></div>
+            </div>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-cancel>${t('common.cancel')}</button>
@@ -683,7 +690,9 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           <h3 class="modal-title">${t('keys.loadingPolicyTitle')}</h3>
           <button type="button" class="icon-btn" data-close aria-label="${t('common.close')}">${icons.close}</button>
         </div>
-        <div class="empty-box">${t('keys.loadingPolicyBox')}</div>
+        <div class="modal-body">
+          <div class="empty-box">${t('keys.loadingPolicyBox')}</div>
+        </div>
       `;
       dialog.querySelector('[data-close]').onclick = closeModal;
 
@@ -765,6 +774,9 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           customNotifications: ov.allowNotifications !== undefined,
           allowNotifications: Boolean(ov.allowNotifications ?? eff.allowNotifications ?? false),
 
+          customSingleTab: ov.singleTabMode !== undefined,
+          singleTabMode: Boolean(ov.singleTabMode ?? eff.singleTabMode ?? false),
+
           customScrollbar: ov.scrollbarStyle !== undefined,
           scrollbarStyle: normalizeScrollbar(ov.scrollbarStyle ?? eff.scrollbarStyle),
 
@@ -798,6 +810,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         const globalMobileAdaptDesc = (glob.mobileAutoAdapt ?? true) ? t('common.enabled') : t('common.disabled');
         const globalPrivateDesc = glob.allowPrivateUrls ? t('keys.globPrivateAllow') : t('keys.globPrivateDeny');
         const globalNotificationsDesc = glob.allowNotifications ? t('keys.globNotificationsAllow') : t('keys.globNotificationsBlock');
+        const globalSingleTabDesc = glob.singleTabMode ? t('keys.globSingleTabOn') : t('keys.globSingleTabOff');
         const globalScrollbarDesc = glob.scrollbarStyle === 'classic'
           ? t('keys.globScrollbarClassic')
           : t('keys.globScrollbarOverlay');
@@ -824,18 +837,20 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             <button type="button" class="icon-btn" data-close aria-label="${t('common.close')}">${icons.close}</button>
           </div>
 
-          <div class="policy-scope-bar">
-            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-              <span id="kp-scope-badge"></span>
-              <span class="field-hint" style="margin:0;" id="kp-scope-sub"></span>
-            </div>
-            <button type="button" class="btn btn-sm" id="kp-reset-all-btn">
-              ${icons.refresh}
-              <span>${t('keys.resetAllInherit')}</span>
-            </button>
-          </div>
+          <form id="kp-form" class="modal-form">
+            <div class="modal-body">
+              <div class="policy-scope-bar">
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                  <span id="kp-scope-badge"></span>
+                  <span class="field-hint" style="margin:0;" id="kp-scope-sub"></span>
+                </div>
+                <button type="button" class="btn btn-sm" id="kp-reset-all-btn">
+                  ${icons.refresh}
+                  <span>${t('keys.resetAllInherit')}</span>
+                </button>
+              </div>
 
-          <form id="kp-form" class="policy-blocks-stack">
+              <div class="policy-blocks-stack">
             <!-- 1. UI Mode & Hidebar -->
             <div class="policy-block" id="kp-block-ui">
               <div class="policy-block-head">
@@ -1049,6 +1064,29 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
               </div>
             </div>
 
+            <!-- 5b-2. Single-Tab Mode -->
+            <div class="policy-block" id="kp-block-single-tab">
+              <div class="policy-block-head">
+                <span class="policy-block-title">${t('keys.blkSingleTabTitle')}</span>
+                <div class="seg-group" data-mode-toggle="customSingleTab">
+                  <button type="button" class="seg-btn" data-val="inherit">${inhTxt}</button>
+                  <button type="button" class="seg-btn" data-val="custom">${cusTxt}</button>
+                </div>
+              </div>
+              <div class="policy-inherit-bar" data-inherit-for="customSingleTab">
+                ${inhPre}<strong id="kp-inh-single-tab"></strong>
+              </div>
+              <div class="policy-block-body" data-body-for="customSingleTab">
+                <div class="stream-switch-item">
+                  <div>
+                    <div style="font-size:13px;font-weight:500;">${t('keys.blkSingleTabTitle')}</div>
+                    <p class="field-hint">${t('keys.singleTabModeHint')}</p>
+                  </div>
+                  <button type="button" class="switch" id="kp-single-tab-mode" role="switch" aria-checked="false"></button>
+                </div>
+              </div>
+            </div>
+
             <!-- 5c. Default Scrollbar Style -->
             <div class="policy-block" id="kp-block-scrollbar">
               <div class="policy-block-head">
@@ -1180,7 +1218,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
               </div>
             </div>
 
-            <div class="modal-foot" style="margin-top:6px;">
+              </div>
+            </div>
+
+            <div class="modal-foot">
               <button type="button" class="btn" data-cancel>${t('common.cancel')}</button>
               <button type="submit" class="btn btn-primary" id="kp-save-btn">${icons.save}<span>${t('keys.savePolicy')}</span></button>
             </div>
@@ -1206,6 +1247,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         dialog.querySelector('#kp-inh-mobile-adapt').textContent = globalMobileAdaptDesc;
         dialog.querySelector('#kp-inh-private').textContent = globalPrivateDesc;
         dialog.querySelector('#kp-inh-notifications').textContent = globalNotificationsDesc;
+        dialog.querySelector('#kp-inh-single-tab').textContent = globalSingleTabDesc;
         dialog.querySelector('#kp-inh-scrollbar').textContent = globalScrollbarDesc;
         dialog.querySelector('#kp-inh-proxies').textContent = globalProxiesDesc;
         dialog.querySelector('#kp-inh-lifecycle').textContent = globalLifecycleDesc;
@@ -1226,6 +1268,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         const mobileAdaptSw = dialog.querySelector('#kp-mobile-adapt');
         const allowPrivateSw = dialog.querySelector('#kp-allow-private');
         const allowNotificationsSw = dialog.querySelector('#kp-allow-notifications');
+        const singleTabModeSw = dialog.querySelector('#kp-single-tab-mode');
         const scrollbarSegBtns = Array.from(dialog.querySelectorAll('#kp-scrollbar-seg .seg-btn'));
         const proxyTagBox = dialog.querySelector('#kp-proxy-tags');
         const proxyInput = dialog.querySelector('#kp-proxy-input');
@@ -1243,6 +1286,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           ['customMobileAdapt', '#kp-block-mobile-adapt'],
           ['customPrivate', '#kp-block-private'],
           ['customNotifications', '#kp-block-notifications'],
+          ['customSingleTab', '#kp-block-single-tab'],
           ['customScrollbar', '#kp-block-scrollbar'],
           ['customLifecycle', '#kp-block-lifecycle'],
           ['customProxies', '#kp-block-proxies'],
@@ -1444,6 +1488,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           mobileAdaptSw.setAttribute('aria-checked', String(Boolean(state.mobileAutoAdapt)));
           allowPrivateSw.setAttribute('aria-checked', String(Boolean(state.allowPrivateUrls)));
           allowNotificationsSw.setAttribute('aria-checked', String(Boolean(state.allowNotifications)));
+          singleTabModeSw.setAttribute('aria-checked', String(Boolean(state.singleTabMode)));
           scrollbarSegBtns.forEach((b) => {
             const active = b.dataset.scrollbar === state.scrollbarStyle;
             b.classList.toggle('is-active', active);
@@ -1517,6 +1562,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           state.allowNotifications = !state.allowNotifications;
           paintAll();
         };
+        singleTabModeSw.onclick = () => {
+          state.singleTabMode = !state.singleTabMode;
+          paintAll();
+        };
         scrollbarSegBtns.forEach((b) => {
           b.onclick = () => {
             state.scrollbarStyle = normalizeScrollbar(b.dataset.scrollbar);
@@ -1573,7 +1622,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           resetAllBtn.disabled = true;
           try {
             const res = await api.updateKeyPolicy(keyId, {});
-            if (res && (res.sidebarChanged || res.immersiveMethodChanged || res.mobileAutoAdaptChanged || res.newTabMediaPolicyChanged || res.extensionsChanged || res.notificationsChanged || res.scrollbarStyleChanged) && res.namespace) {
+            if (res && (res.sidebarChanged || res.immersiveMethodChanged || res.mobileAutoAdaptChanged || res.newTabMediaPolicyChanged || res.singleTabModeChanged || res.extensionsChanged || res.notificationsChanged || res.scrollbarStyleChanged) && res.namespace) {
               try {
                 localStorage.setItem(`ange_chrome_policy_updated:${res.namespace}`, String(Date.now()));
               } catch (_) {}
@@ -1635,6 +1684,9 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           if (state.customNotifications) {
             payload.allowNotifications = Boolean(state.allowNotifications);
           }
+          if (state.customSingleTab) {
+            payload.singleTabMode = Boolean(state.singleTabMode);
+          }
           if (state.customScrollbar) {
             payload.scrollbarStyle = normalizeScrollbar(state.scrollbarStyle);
           }
@@ -1662,7 +1714,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           saveBtn.disabled = true;
           try {
             const res = await api.updateKeyPolicy(keyId, payload);
-            if (res && (res.sidebarChanged || res.immersiveMethodChanged || res.mobileAutoAdaptChanged || res.newTabMediaPolicyChanged || res.extensionsChanged || res.notificationsChanged || res.scrollbarStyleChanged) && res.namespace) {
+            if (res && (res.sidebarChanged || res.immersiveMethodChanged || res.mobileAutoAdaptChanged || res.newTabMediaPolicyChanged || res.singleTabModeChanged || res.extensionsChanged || res.notificationsChanged || res.scrollbarStyleChanged) && res.namespace) {
               try {
                 localStorage.setItem(`ange_chrome_policy_updated:${res.namespace}`, String(Date.now()));
               } catch (_) {}
@@ -2022,34 +2074,36 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           <h3 class="modal-title">${t('keys.createModalTitle')}</h3>
           <button type="button" class="icon-btn" data-close aria-label="${t('common.close')}">${icons.close}</button>
         </div>
-        <form id="create-key-form" style="display:flex;flex-direction:column;gap:13px;">
-          <div class="field">
-            <label class="field-label" for="ck-name">${t('keys.fieldName')}</label>
-            <input class="input" id="ck-name" type="text" maxlength="64" placeholder="${t('keys.createNamePlaceholder')}" required />
-          </div>
-          <div class="split-grid-2">
+        <form id="create-key-form" class="modal-form">
+          <div class="modal-body modal-body-stack">
             <div class="field">
-              <label class="field-label" for="ck-namespace">${t('keys.fieldNsOpt')}</label>
-              <input class="input mono" id="ck-namespace" type="text" maxlength="32" placeholder="${t('keys.createNsPlaceholder')}" />
+              <label class="field-label" for="ck-name">${t('keys.fieldName')}</label>
+              <input class="input" id="ck-name" type="text" maxlength="64" placeholder="${t('keys.createNamePlaceholder')}" required />
+            </div>
+            <div class="split-grid-2">
+              <div class="field">
+                <label class="field-label" for="ck-namespace">${t('keys.fieldNsOpt')}</label>
+                <input class="input mono" id="ck-namespace" type="text" maxlength="32" placeholder="${t('keys.createNsPlaceholder')}" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="ck-exp">${t('keys.fieldExpiry')}</label>
+                <select class="select" id="ck-exp">
+                  <option value="0">${t('keys.expNever')}</option>
+                  <option value="30">${t('keys.expDays', { n: 30 })}</option>
+                  <option value="90">${t('keys.expDays', { n: 90 })}</option>
+                  <option value="365">${t('keys.expDays', { n: 365 })}</option>
+                </select>
+              </div>
+            </div>
+            <input id="ck-caller" type="hidden" value="ange-panel" />
+            <div class="field">
+              <span class="field-label">${t('keys.fieldPreset')}</span>
+              <div class="preset-grid" id="ck-presets"></div>
             </div>
             <div class="field">
-              <label class="field-label" for="ck-exp">${t('keys.fieldExpiry')}</label>
-              <select class="select" id="ck-exp">
-                <option value="0">${t('keys.expNever')}</option>
-                <option value="30">${t('keys.expDays', { n: 30 })}</option>
-                <option value="90">${t('keys.expDays', { n: 90 })}</option>
-                <option value="365">${t('keys.expDays', { n: 365 })}</option>
-              </select>
+              <span class="field-label">${t('keys.fieldFineScopes')}</span>
+              <div id="ck-scopes" style="display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-well);border:1px solid var(--border);"></div>
             </div>
-          </div>
-          <input id="ck-caller" type="hidden" value="ange-panel" />
-          <div class="field">
-            <span class="field-label">${t('keys.fieldPreset')}</span>
-            <div class="preset-grid" id="ck-presets"></div>
-          </div>
-          <div class="field">
-            <span class="field-label">${t('keys.fieldFineScopes')}</span>
-            <div id="ck-scopes" style="display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-well);border:1px solid var(--border);"></div>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-cancel>${t('common.cancel')}</button>

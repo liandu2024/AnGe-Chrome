@@ -593,7 +593,9 @@ export function renderAboutView(container, ctx) {
           <h3 class="modal-title">${t('about.licenseBtn')}</h3>
           <button type="button" class="icon-btn" data-close aria-label="${t('common.close')}">${icons.close}</button>
         </div>
-        <pre class="code-well mono" data-license-text></pre>
+        <div class="modal-body">
+          <pre class="code-well mono" data-license-text style="margin:0;"></pre>
+        </div>
         <div class="modal-foot">
           <button type="button" class="btn btn-primary" data-close>${t('common.close')}</button>
         </div>

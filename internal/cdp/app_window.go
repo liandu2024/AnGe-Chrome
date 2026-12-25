@@ -117,6 +117,9 @@ func (c *Client) CreateAppWindowTab(ctx context.Context, theme string) (TabInfo,
 		return TabInfo{}, errors.New("app window launcher not configured")
 	}
 
+	endTransition := c.BeginManagedSingleTabTransition(defaultAppWindowLaunchTimeout + 2*time.Second)
+	defer endTransition()
+
 	var rnd [16]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return TabInfo{}, fmt.Errorf("generate app window nonce: %w", err)

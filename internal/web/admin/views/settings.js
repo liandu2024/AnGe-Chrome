@@ -412,6 +412,7 @@ export function renderSettingsView(container, ctx) {
   let fontChecking = false;
   let allowPrivateUrls = true;
   let allowNotifications = false;
+  let singleTabMode = false;
   let standaloneLoginEnabled = false;
   let showSelkiesSidebar = false;
   let mobileAutoAdapt = true;
@@ -658,6 +659,16 @@ export function renderSettingsView(container, ctx) {
             </div>
             <div class="setting-ctrl">
               <button type="button" class="switch" id="st-allow-notifications" role="switch" aria-checked="false"></button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name" data-i18n="st.singleTabModeName"></div>
+              <div class="setting-desc" data-i18n="st.singleTabModeDesc"></div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="switch" id="st-single-tab-mode" role="switch" aria-checked="false"></button>
             </div>
           </div>
         </div>
@@ -1101,6 +1112,7 @@ export function renderSettingsView(container, ctx) {
 
   const allowPrivSwitch = container.querySelector('#st-allow-private');
   const allowNotifSwitch = container.querySelector('#st-allow-notifications');
+  const singleTabSwitch = container.querySelector('#st-single-tab-mode');
   const standaloneSwitch = container.querySelector('#st-standalone-login');
   const showSidebarSwitch = container.querySelector('#st-show-sidebar');
   const mobileAdaptSwitch = container.querySelector('#st-mobile-adapt');
@@ -1201,6 +1213,7 @@ export function renderSettingsView(container, ctx) {
     fontFallback,
     allowPrivateUrls,
     allowNotifications,
+    singleTabMode,
     standaloneLoginEnabled,
     showSelkiesSidebar,
     mobileAutoAdapt,
@@ -1243,8 +1256,10 @@ export function renderSettingsView(container, ctx) {
     if (!el || !loadedSnapshot) return;
     const policyTag = env.chromePolicyActive ? 'POLICY=active' : 'POLICY=unmounted';
     const poolTag = env.poolEnabled ? `POOL=${env.poolNetwork || 'ange-chrome-net'}` : `CONTAINER=${env.targetContainer || '-'}`;
+    const publicUrlVal = typeof env.publicUrl === 'string' ? env.publicUrl.trim() : '';
+    const publicUrlSuffix = publicUrlVal ? ` · PUBLIC_URL=${publicUrlVal}` : '';
     el.textContent =
-      `${t('st.readonlyEnvPrefix')} · LISTEN=${env.listen || ':8080'} · DRIVER=${env.driver || 'selkies'} · ${poolTag} · DATA=${env.stateless ? 'stateless' : (env.dataDir || '/data')} · ${policyTag}`;
+      `${t('st.readonlyEnvPrefix')} · LISTEN=${env.listen || ':8080'} · DRIVER=${env.driver || 'selkies'} · ${poolTag} · DATA=${env.stateless ? 'stateless' : (env.dataDir || '/data')} · ${policyTag}${publicUrlSuffix}`;
   };
 
   const syncTopbar = () => {
@@ -1357,6 +1372,7 @@ export function renderSettingsView(container, ctx) {
   const paintBasicSwitches = () => {
     allowPrivSwitch.setAttribute('aria-checked', String(allowPrivateUrls));
     allowNotifSwitch.setAttribute('aria-checked', String(allowNotifications));
+    singleTabSwitch.setAttribute('aria-checked', String(singleTabMode));
     standaloneSwitch.setAttribute('aria-checked', String(standaloneLoginEnabled));
     showSidebarSwitch.setAttribute('aria-checked', String(showSelkiesSidebar));
     mobileAdaptSwitch.setAttribute('aria-checked', String(mobileAutoAdapt));
@@ -2316,6 +2332,11 @@ export function renderSettingsView(container, ctx) {
     paintBasicSwitches();
     recomputeDirty();
   };
+  singleTabSwitch.onclick = () => {
+    singleTabMode = !singleTabMode;
+    paintBasicSwitches();
+    recomputeDirty();
+  };
   standaloneSwitch.onclick = () => {
     standaloneLoginEnabled = !standaloneLoginEnabled;
     paintBasicSwitches();
@@ -2481,6 +2502,7 @@ export function renderSettingsView(container, ctx) {
 
     allowPrivateUrls = Boolean(s.allowPrivateUrls);
     allowNotifications = Boolean(s.allowNotifications);
+    singleTabMode = Boolean(s.singleTabMode);
     standaloneLoginEnabled = Boolean(s.standaloneLoginEnabled);
     showSelkiesSidebar = !(s.hideSelkiesSidebar ?? true);
     mobileAutoAdapt = s.mobileAutoAdapt !== false;
@@ -2653,6 +2675,7 @@ export function renderSettingsView(container, ctx) {
       keepAliveMaxMin: parsedKeepMax,
       allowPrivateUrls,
       allowNotifications,
+      singleTabMode,
       standaloneLoginEnabled,
       immersiveShellDisabled: defaultUiMode !== 'immersive',
       hideSelkiesSidebar: !showSelkiesSidebar,
