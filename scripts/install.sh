@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AnGe-Chrome v0.3.2 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
+# AnGe-Chrome v0.4.0 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
 # 支持本地克隆仓库执行，或通过 curl -fsSL .../install.sh | sudo bash 单脚本在线部署
 # ==============================================================================
 set -euo pipefail
@@ -898,7 +898,7 @@ fi
 HTTP_SCHEME="http"
 HTTPS_SCHEME="https"
 
-log_info "AnGe-Chrome v0.3.2 deployment complete!"
+log_info "AnGe-Chrome v0.4.0 deployment complete!"
 printf '  - Deploy directory : %s\n' "${DEPLOY_DIR}"
 printf '  - Gateway Data Dir : %s/data/gateway\n' "${DEPLOY_DIR}"
 printf '  - Fonts Dir        : %s/data/fonts\n' "${DEPLOY_DIR}"

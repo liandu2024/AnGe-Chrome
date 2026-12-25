@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.3.2</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.0</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.3.2`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.4.0`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
 网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过细粒度权限范围（`Scopes`）的 HTTP JSON API 接入。
 
@@ -66,7 +66,7 @@
 
 - **两级隔离工作区**：默认启用动态容器池（`ANGE_CHROME_POOL_ENABLED=true`），按 `API Key 命名空间 (namespace) + 用户标识 (userId)` 派生受控容器 `ange-chrome-u-<slug>` 与独立持久化目录 `./data/users/<slug>/`，物理隔离不同应用与不同用户的 Chrome Profile、Cookie、LocalStorage、扩展数据及登录态。
 - **按需唤醒与零内存休眠**：所有浏览器容器仅接入内部桥接网络 `ange-chrome-net`，不向宿主机映射任何端口。无人访问超过闲置阈值（默认 `15m`，叠加移动端断线重连宽限期 `120s`；设为 `0` 可关闭自动休眠）后，网关先经 CDP `Browser.close` 刷盘再发送 `SIGTERM` 停止容器，停止后浏览器内存占用归零；下次访问时按需自动唤醒。
-- **并发配额与按 API Key 策略覆盖**：支持在后台热调整最大并发运行容器数（`maxActiveBrowsers`，默认 `2`，范围 `1..16`），并支持为每枚 API Key（命名空间）独立覆盖默认界面模式、无栏方式、新页签媒体策略、桌面通知、滚动条样式、Google 账号同步与扩展启用列表。
+- **并发配额与按 API Key 策略覆盖**：支持在后台热调整最大并发运行容器数（`maxActiveBrowsers`，默认 `2`，范围 `1..16`），并支持为每枚 API Key（命名空间）独立覆盖默认界面模式、无栏方式、单页签模式、新页签媒体策略、桌面通知、滚动条样式、跨源嵌入白名单（`frameAncestors`）、Google 账号同步与扩展启用列表。
 
 ### 2. 多模式沉浸浏览体验
 
@@ -76,6 +76,8 @@
   - `fullscreen`（全屏模式）：以 `--start-fullscreen` 运行页面视口；
   - `kiosk`（Kiosk 模式）：以 `--kiosk` 单窗口全屏锁定运行。
 - **新页签媒体策略与移动端适配**：支持配置后台新开页签音视频策略（默认 `pause` 自动暂停非当前激活的新开页签媒体播放，或设为 `autoplay` 允许自动播放），并支持移动端视口与触控自动适配（`mobileAutoAdapt`）。
+- **单页签模式与标准模式热切换**：支持全局或按 API Key 开启严格单页签模式（`singleTabMode`，默认关闭），通过页面 DOM/JS 与 Browser 级 CDP 双层拦截将链接跳转和弹窗收敛在唯一页签内完成；从沉浸无栏切换回标准带栏模式时自动恢复原生窗口与地址栏。
+- **局域网明文 HTTP 与 WebKit 音视频降级**：在局域网明文 HTTP 源或 WebKit/iOS Safari 等非安全上下文环境下，自动启用 Selkies JPEG 视频流与 `AudioBufferSourceNode` 音频回退播放，无需强制配置受信任 HTTPS 证书即可正常浏览。
 
 ### 3. 内建管理控制台（`/admin`）
 
@@ -94,6 +96,12 @@
 
 - **云端 Chrome 浏览器更新**：在「关于 → 更新」页签（`/admin#/about?updates`）中，网关通过纯 Go OCI Registry v2 客户端直接查询远端 `lscr.io/linuxserver/chrome` 多架构摘要与完整镜像构建版本号（含 `-ls` 构建后缀，无需预先拉取大镜像）。支持后台一键拉取镜像、配置每日/每周低峰时段自动检查更新，以及可选自动清理未被任何容器引用的旧镜像（`force=false`）。更新完成后仅平滑重建休眠态与零连接空闲容器，当前存在活跃连接的用户会话不受中断，待其断开休眠后下次唤醒自动切换至新镜像；当前已是最新版本时，前后端双重拦截重复拉取。
 - **AnGe-Chrome 网关更新**：后台自动比对当前网关版本与 GitHub Releases 最新版本，并提供宿主机升级命令一键复制；配合宿主机 `scripts/upgrade.sh` 可手动平滑更新 `gateway` 与 `socket-proxy`（完整保留 `.env`、`./data/*` 与运行中的浏览器容器），或注册 `systemd timer` / `/etc/cron.d` 定时自动升级。新版网关启动时会自动将二进制内嵌的 `10-clean-chrome-locks.sh`、`20-chrome-keepalive.sh` 与镜像内置开源字体原子同步至对应数据卷。
+
+### 6. 零重启工作区代理桥、CDP 脱敏遥测与双模受控嵌入
+
+- **零重启工作区代理桥（`proxybridge`）**：通过 `PUT / DELETE /api/v1/workspaces/proxy` 为指定命名空间绑定或热切换 `socks5` / `http` 上游代理（需命中白名单，支持 `verifyOnly` 连通性预检）。网关在本地维护免密 SOCKS5 代理桥并同步写入 Chrome Managed Policy（同时关闭 QUIC 与非代理 WebRTC UDP），切换或解绑时即时切断存量在途连接，无需重启浏览器容器，租约到期或工作区休眠后自动回收。
+- **Browser 级多 Target 脱敏 CDP 遥测与清痕重置**：通过 `GET /api/v1/workspaces/telemetry`（支持快照与 `stream=1` 节流 SSE 流）跨 `page`、跨源 `iframe` 及各类 `Worker` 聚合脱敏域名访问与失败统计（剥离账密、Query、Cookie 与请求体，环形上限 `200` 域名）；配套 `/telemetry/clear`、`/reload`（硬刷新 / 前进 / 后退）及 `/reset`（清空 Cookie/缓存/站点存储、解绑代理并休眠）。
+- **双模受控嵌入与反代兼容**：支持跨源受控 `<iframe>`（`AppPolicy.frameAncestors` 动态下发 CSP 与 CHIPS `Partitioned` Cookie）以及同源零拷贝子路径反代（`X-AnGe-Embed-*` HMAC-SHA256 验签、`<base>` 与子路径重写垫片、排错轻量流档位）；管理后台支持受信任反代 `X-Forwarded-Host` 与非标端口 CSRF 校验，API 密钥页接入地址自动跟随当前浏览器地址栏。
 
 ---
 
@@ -240,10 +248,15 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 
 | 方法与路径 | 所需权限 Scope | 功能说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.3.2`）、驱动类型、池模式状态与默认工作区状态 |
+| `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes`、`capabilities` 与生效应用策略摘要 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.0`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
+| `PUT / DELETE /api/v1/workspaces/proxy` | `browser:control` | 零重启热切/验证/解绑工作区 SOCKS5 代理桥并同步 Chrome 托管策略 |
+| `GET /api/v1/workspaces/telemetry` | `browser:read` | Browser 级多 Target 脱敏网络遥测快照与 `stream=1` 节流 SSE 流 |
+| `POST /api/v1/workspaces/telemetry/clear` | `browser:control` | 清空内存遥测域名表（保留 Cookie 与登录态，可选 `reload: true`） |
+| `POST /api/v1/workspaces/reload` | `browser:control` | 驱动当前活跃页签清缓存硬刷新或历史后退/前进（`reload` / `back` / `forward`） |
+| `POST /api/v1/workspaces/reset` | `browser:control` | 排错结束一键清痕：清空 Cookie/缓存/站点存储、关闭多余页签、解绑代理并休眠 |
 | `POST /api/v1/tickets` | `browser:launch` | 按密钥命名空间与可选 `userId` / `uiMode` / `targetUrl` 签发 30 秒一次性免密桌面票据（`/launch?ticket=...`） |
 | `POST /api/v1/open` | `browser:launch` | 按需唤醒对应工作区并在浏览器中打开目标网址 |
 | `POST /api/v1/sessions/revoke` | `browser:launch` 或 `browser:control` | 吊销当前密钥命名空间下指定 `userId` 工作区的已签发桌面会话并立即断开活跃连接（保留浏览器磁盘登录态） |
@@ -274,7 +287,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `ANGE_CHROME_TLS_LISTEN` | 空（Compose 设 `:8443`） | 否 | 内置 HTTPS 监听地址（强制 HTTP/1.1 以兼容 WebSocket Upgrade） |
 | `ANGE_CHROME_TLS_CERT` / `ANGE_CHROME_TLS_KEY` | 空 | 否 | 自定义 TLS 证书与私钥路径；留空时自动在内存生成 ECDSA P-256 自签证书 |
 | `ANGE_CHROME_TLS_HOSTS` | 空 | 否 | 自签证书附加 SAN 列表（逗号分隔局域网 IP 或域名） |
-| `ANGE_CHROME_PUBLIC_URL` | 空 | 否 | 前置反向代理对外提供的独立源 HTTPS 根地址 |
+| `ANGE_CHROME_PUBLIC_URL` | 空 | 否 | 可选外部访问根地址（推荐默认留空，后台接入地址自动跟随当前浏览器地址栏；按需填写时用于补充自签证书 SAN 等场景） |
 | `ANGE_CHROME_DRIVER` | `selkies` | 否 | 上游远程桌面底座驱动：`selkies`（默认）或 `kasmvnc` |
 | `ANGE_CHROME_DOCKER_ADDR` | `socket-proxy:2375`（Compose 设 `unix:///var/run/docker-proxy/docker.sock`） | 否 | Docker Socket Proxy 连接地址 |
 | `ANGE_CHROME_IDLE_TIMEOUT` | `15m` | 否 | 初始闲置自动休眠时长（设为 `0` 关闭自动休眠；可在 `/admin` 热更新） |
