@@ -539,7 +539,33 @@ export function renderOverviewView(container, ctx) {
         }
       };
 
-      opsWrap.append(wakeBtn, sleepBtn, revokeBtn, rebuildBtn);
+      const isStandalone = ws.workspaceKey === 'standalone/admin' || slug === 'standalone';
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'text-act-btn danger';
+      deleteBtn.textContent = t('ov.deleteWorkspace');
+      deleteBtn.disabled = !slug || isStandalone;
+      deleteBtn.title = isStandalone ? t('ov.deleteHintStandalone') : t('ov.deleteHint');
+      deleteBtn.onclick = async () => {
+        const ok = await confirmModal({
+          title: t('ov.confirmDeleteWsTitle'),
+          message: t('ov.confirmDeleteWsMsg', { id: displayIdentity }),
+          confirmText: t('ov.confirmDeleteWsBtn'),
+          danger: true,
+        });
+        if (!ok) return;
+        deleteBtn.disabled = true;
+        try {
+          await api.deleteWorkspace(slug);
+          showToast(t('ov.deletedWsToast', { id: displayIdentity }), 'ok');
+          await loadOverview(true);
+        } catch (err) {
+          showToast(err.message || t('ov.deleteWsFail'), 'err');
+          deleteBtn.disabled = false;
+        }
+      };
+
+      opsWrap.append(wakeBtn, sleepBtn, revokeBtn, rebuildBtn, deleteBtn);
       tdOps.appendChild(opsWrap);
 
       tr.append(tdId, tdMode, tdState, tdWs, tdCountdown, tdOps);

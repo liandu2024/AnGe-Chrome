@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -174,15 +173,6 @@ func (s *Server) prepareEmbedAndFrameHeaders(w http.ResponseWriter, r *http.Requ
 		}
 
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)
-		if blocked, rem := s.limiter.IsBlocked(ip); blocked {
-			retrySec := int(rem.Seconds()) + 1
-			h.Set("Retry-After", strconv.Itoa(retrySec))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"error":         "rate_limited",
-				"retryAfterSec": retrySec,
-			})
-			return nil, false
-		}
 
 		var (
 			vk      *store.VerifiedKey
@@ -215,14 +205,11 @@ func (s *Server) prepareEmbedAndFrameHeaders(w http.ResponseWriter, r *http.Requ
 				})
 				return nil, false
 			}
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"error": "unauthorized_embed",
 			})
 			return nil, false
 		}
-
-		s.limiter.Reset(ip)
 
 		rawUser := strings.TrimSpace(r.Header.Get("X-AnGe-Embed-User"))
 		wsID, err := s.resolveCallerWorkspace(vk, rawUser, "", true)

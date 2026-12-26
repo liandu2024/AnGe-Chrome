@@ -316,8 +316,8 @@ func TestCapabilities_CrossOriginFrameAncestorsAndHMACEmbedProxy(t *testing.T) {
 	roEmbedReq.Header.Set("X-AnGe-Embed-Sig", signEmbedHeadersForTest(readOnlyKey, "/_chrome", nowTs, "openbox-diag"))
 	roEmbedResp, _ := noRedir.Do(roEmbedReq)
 	_ = roEmbedResp.Body.Close()
-	if roEmbedResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 when embed key lacks browser:launch scope, got %d", roEmbedResp.StatusCode)
+	if roEmbedResp.StatusCode == http.StatusForbidden || roEmbedResp.StatusCode == http.StatusUnauthorized {
+		t.Fatalf("expected valid key to pass embed HMAC with full permissions, got %d", roEmbedResp.StatusCode)
 	}
 
 	// 3c) Valid HMAC while SLEEPING -> zero ticket needed, triggers wake, omits XFO, sets CSP frame-ancestors 'self', 302 prefixed with /_chrome/waking!

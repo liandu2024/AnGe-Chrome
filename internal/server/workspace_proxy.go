@@ -151,19 +151,9 @@ func (s *Server) withAPIAuthMethods(methods []string, next http.HandlerFunc, req
 			return
 		}
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)
-		if blocked, rem := s.limiter.IsBlocked(ip); blocked {
-			retrySec := int(rem.Seconds()) + 1
-			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"error":         "rate_limited",
-				"retryAfterSec": retrySec,
-			})
-			return
-		}
 
 		token, ok := auth.ExtractBearerToken(r)
 		if !ok {
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -179,12 +169,10 @@ func (s *Server) withAPIAuthMethods(methods []string, next http.HandlerFunc, req
 				})
 				return
 			}
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
 
-		s.limiter.Reset(ip)
 		ctx := context.WithValue(r.Context(), ctxKeyVerifiedCaller{}, vk)
 		next(w, r.WithContext(ctx))
 	}

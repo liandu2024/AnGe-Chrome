@@ -1335,10 +1335,12 @@ func (s *Store) CreateAPIKey(in CreateKeyInput, ip string) (APIKeyView, string, 
 	if err != nil {
 		return APIKeyView{}, "", err
 	}
-	scopes, err := ValidateScopes(in.Scopes)
-	if err != nil {
-		return APIKeyView{}, "", err
+	if len(in.Scopes) > 0 {
+		if _, err := ValidateScopes(in.Scopes); err != nil {
+			return APIKeyView{}, "", err
+		}
 	}
+	scopes := append([]string(nil), AllScopes...)
 
 	var idBytes [8]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
@@ -1534,12 +1536,12 @@ func (s *Store) UpdateAPIKey(id string, in UpdateKeyInput, ip string) (APIKeyVie
 		}
 	}
 	if in.Scopes != nil {
-		scopes, err := ValidateScopes(in.Scopes)
-		if err != nil {
-			return APIKeyView{}, err
+		if len(in.Scopes) > 0 {
+			if _, err := ValidateScopes(in.Scopes); err != nil {
+				return APIKeyView{}, err
+			}
 		}
-		updated.Scopes = scopes
-		changes = append(changes, "权限=["+strings.Join(shortScopes(scopes), ",")+"]")
+		updated.Scopes = append([]string(nil), AllScopes...)
 	}
 	if in.Enabled != nil && *in.Enabled != updated.Enabled {
 		updated.Enabled = *in.Enabled
@@ -1781,15 +1783,6 @@ func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string
 		return nil, ErrInvalidBearer
 	}
 
-	for _, reqScope := range requiredScopes {
-		if reqScope == "" {
-			continue
-		}
-		if !containsScope(rec.Scopes, reqScope) {
-			return nil, &InsufficientScopeError{RequiredScope: reqScope}
-		}
-	}
-
 	rec.UseCount++
 	rec.LastUsedAt = nowUnix
 	rec.LastUsedIP = clientIP
@@ -1801,7 +1794,7 @@ func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string
 		Caller:    rec.Caller,
 		Namespace: rec.Namespace,
 		IsEnv:     false,
-		Scopes:    append([]string(nil), rec.Scopes...),
+		Scopes:    append([]string(nil), AllScopes...),
 	}, nil
 }
 
@@ -2404,7 +2397,7 @@ func (s *Store) toKeyViewLocked(rec APIKeyRecord, nowUnix int64) APIKeyView {
 		Masked:             maskPrefixSuffix(rec.Prefix, rec.Suffix),
 		SecretLength:       secretLen,
 		SealState:          sealState,
-		Scopes:             append([]string(nil), rec.Scopes...),
+		Scopes:             append([]string(nil), AllScopes...),
 		Enabled:            rec.Enabled,
 		Expired:            expired,
 		HasCustomPolicy:    hasCustom,

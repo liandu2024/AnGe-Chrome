@@ -650,10 +650,10 @@ func TestWorkspaceTelemetrySSE_ClearReloadAndReset(t *testing.T) {
 	}
 	sseCancel()
 
-	// 4) Scope check + POST /api/v1/workspaces/telemetry/clear (reload=true) preserves cookies!
-	resp, _ = doReq(roKey, http.MethodPost, "/api/v1/workspaces/telemetry/clear", map[string]any{"userId": "openbox-diag"})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for read-only key on telemetry/clear, got %d", resp.StatusCode)
+	// 4) Invalid key returns 401; any valid key can clear telemetry while preserving cookies!
+	resp, _ = doReq("agc_invalid_key", http.MethodPost, "/api/v1/workspaces/telemetry/clear", map[string]any{"userId": "openbox-diag"})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid key on telemetry/clear, got %d", resp.StatusCode)
 	}
 
 	resp, body = doReq(diagKey, http.MethodPost, "/api/v1/workspaces/telemetry/clear", map[string]any{

@@ -108,6 +108,8 @@ export const api = {
     apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/container`, { method: 'DELETE', body: {} }),
   cleanupWorkspace: (slug) =>
     apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/container`, { method: 'DELETE', body: {} }),
+  deleteWorkspace: (slug) =>
+    apiFetch(`/admin/api/workspaces/${encodeURIComponent(slug)}/delete`, { method: 'DELETE', body: {} }),
 
   listKeys: () => apiFetch('/admin/api/keys'),
   createKey: (payload) => apiFetch('/admin/api/keys', { method: 'POST', body: payload }),

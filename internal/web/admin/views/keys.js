@@ -75,35 +75,25 @@ export function resolveSnippetEndpointMeta(baseUrl, fallbackOrigin = '', fallbac
   };
 }
 
+const ALL_SCOPES = ['browser:read', 'browser:launch', 'browser:control', 'browser:probe'];
+
 const getPresets = () => [
   {
     id: 'panel',
     title: t('keys.presetPanelTitle'),
     sub: t('keys.presetPanelSub'),
-    scopes: ['browser:read', 'browser:launch', 'browser:control', 'browser:probe'],
+    defaultName: 'AnGe-Panel',
+    defaultNs: 'ange-panel',
     caller: 'ange-panel',
   },
   {
     id: 'openbox',
     title: t('keys.presetOpenboxTitle'),
     sub: t('keys.presetOpenboxSub'),
-    scopes: ['browser:read', 'browser:probe', 'browser:launch'],
+    defaultName: 'Open-Box',
+    defaultNs: 'open-box',
     caller: 'open-box',
   },
-  {
-    id: 'monitor',
-    title: t('keys.presetMonitorTitle'),
-    sub: t('keys.presetMonitorSub'),
-    scopes: ['browser:read'],
-    caller: 'monitor',
-  },
-];
-
-const getScopeMeta = () => [
-  { id: 'browser:read', short: 'read', desc: 'GET /api/v1/health, /status, /tabs' },
-  { id: 'browser:launch', short: 'launch', desc: 'POST /api/v1/tickets, /open, /sessions/revoke' },
-  { id: 'browser:control', short: 'control', desc: 'POST /api/v1/wake, /sleep, /keepalive' },
-  { id: 'browser:probe', short: 'probe', desc: t('keys.scopeProbeDesc') },
 ];
 
 function validateNamespaceInput(raw) {
@@ -502,8 +492,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
 
   const openEditKeyModal = (keyItem) => {
     openModal((dialog) => {
-      const selectedScopes = new Set(keyItem.scopes || []);
-
       dialog.innerHTML = `
         <div class="modal-head">
           <h3 class="modal-title">${t('keys.editTitle')}</h3>
@@ -524,10 +512,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
               <label class="field-label" for="ek-caller">${t('keys.fieldCallerOpt')}</label>
               <input class="input mono" id="ek-caller" type="text" maxlength="64" placeholder="${t('keys.callerPlaceholder')}" />
             </div>
-            <div class="field">
-              <span class="field-label">${t('keys.fieldScopes')}</span>
-              <div id="ek-scopes" style="display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-well);border:1px solid var(--border);"></div>
-            </div>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-cancel>${t('common.cancel')}</button>
@@ -539,49 +523,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       const nameInput = dialog.querySelector('#ek-name');
       const nsInput = dialog.querySelector('#ek-namespace');
       const callerInput = dialog.querySelector('#ek-caller');
-      const scopesBox = dialog.querySelector('#ek-scopes');
 
       nameInput.value = keyItem.name || '';
       nsInput.value = keyItem.namespace || '';
       callerInput.value = keyItem.caller || '';
-
-      getScopeMeta().forEach((sm) => {
-        const lbl = document.createElement('label');
-        lbl.style.display = 'flex';
-        lbl.style.alignItems = 'center';
-        lbl.style.justifyContent = 'space-between';
-        lbl.style.gap = '10px';
-        lbl.style.cursor = 'pointer';
-        lbl.style.fontSize = '12.5px';
-
-        const left = document.createElement('span');
-        left.style.display = 'inline-flex';
-        left.style.alignItems = 'center';
-        left.style.gap = '8px';
-
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = selectedScopes.has(sm.id);
-        cb.onchange = () => {
-          if (cb.checked) selectedScopes.add(sm.id);
-          else selectedScopes.delete(sm.id);
-        };
-
-        const code = document.createElement('code');
-        code.className = 'mono';
-        code.style.fontWeight = '600';
-        code.textContent = sm.id;
-        left.append(cb, code);
-
-        const desc = document.createElement('span');
-        desc.className = 'mono';
-        desc.style.fontSize = '11px';
-        desc.style.color = 'var(--ink-muted)';
-        desc.textContent = sm.desc;
-
-        lbl.append(left, desc);
-        scopesBox.appendChild(lbl);
-      });
 
       dialog.querySelector('[data-close]').onclick = closeModal;
       dialog.querySelector('[data-cancel]').onclick = closeModal;
@@ -602,10 +547,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           nsInput.focus();
           return;
         }
-        if (selectedScopes.size === 0) {
-          showToast(t('keys.scopeRequiredWarn'), 'warn');
-          return;
-        }
         const submitBtn = dialog.querySelector('button[type="submit"]');
         submitBtn.disabled = true;
         try {
@@ -613,7 +554,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             name,
             caller,
             namespace: nsCheck.value,
-            scopes: Array.from(selectedScopes),
+            scopes: ALL_SCOPES,
           });
           closeModal();
           showToast(t('keys.updatedToast', { name }), 'ok');
@@ -1793,9 +1734,9 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
 
       const selectThisKey = () => {
         selectedKey = k;
-        if ((k.scopes || []).includes('browser:probe') && !(k.scopes || []).includes('browser:control')) {
+        if ((k.caller || '').includes('open-box') || (k.name || '').toLowerCase().includes('open-box')) {
           snippetTab = 'openbox';
-        } else if ((k.scopes || []).includes('browser:launch')) {
+        } else {
           snippetTab = 'panel';
         }
         syncSnippetTabButtons();
@@ -1852,12 +1793,12 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       stDot.title = k.expired ? t('keys.statusExpired') : (k.enabled ? t('keys.statusEnabled') : t('keys.statusDisabled'));
       scWrap.appendChild(stDot);
 
-      (k.scopes || []).forEach((sc) => {
-        const sp = document.createElement('span');
-        sp.className = 'scope-tag mono';
-        sp.textContent = sc.replace('browser:', '');
-        scWrap.appendChild(sp);
-      });
+      const sp = document.createElement('span');
+      sp.className = k.enabled && !k.expired ? 'scope-tag mono' : 'scope-tag';
+      sp.textContent = k.expired
+        ? t('keys.statusExpired')
+        : (k.enabled ? t('keys.allPermissions') : t('keys.statusDisabled'));
+      scWrap.appendChild(sp);
       tdScopes.appendChild(scWrap);
 
       const tdLast = document.createElement('td');
@@ -1978,7 +1919,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
     openModal((dialog) => {
       let activePreset = 'panel';
       const presets = getPresets();
-      const selectedScopes = new Set(presets[0].scopes);
 
       dialog.innerHTML = `
         <div class="modal-head">
@@ -1987,6 +1927,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         </div>
         <form id="create-key-form" class="modal-form">
           <div class="modal-body modal-body-stack">
+            <div class="field">
+              <span class="field-label">${t('keys.fieldPreset')}</span>
+              <div class="preset-grid" id="ck-presets"></div>
+            </div>
             <div class="field">
               <label class="field-label" for="ck-name">${t('keys.fieldName')}</label>
               <input class="input" id="ck-name" type="text" maxlength="64" placeholder="${t('keys.createNamePlaceholder')}" required />
@@ -2007,14 +1951,6 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
               </div>
             </div>
             <input id="ck-caller" type="hidden" value="ange-panel" />
-            <div class="field">
-              <span class="field-label">${t('keys.fieldPreset')}</span>
-              <div class="preset-grid" id="ck-presets"></div>
-            </div>
-            <div class="field">
-              <span class="field-label">${t('keys.fieldFineScopes')}</span>
-              <div id="ck-scopes" style="display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-well);border:1px solid var(--border);"></div>
-            </div>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-cancel>${t('common.cancel')}</button>
@@ -2023,12 +1959,15 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         </form>
       `;
 
+      const nameInput = dialog.querySelector('#ck-name');
       const callerInput = dialog.querySelector('#ck-caller');
       const nsInput = dialog.querySelector('#ck-namespace');
       const presetBox = dialog.querySelector('#ck-presets');
-      const scopesBox = dialog.querySelector('#ck-scopes');
 
-      const paintScopesAndPresets = () => {
+      const isPresetValue = (val, field) =>
+        !val || presets.some((item) => item[field] === val);
+
+      const paintPresets = () => {
         presetBox.innerHTML = '';
         presets.forEach((p) => {
           const btn = document.createElement('button');
@@ -2037,64 +1976,29 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           btn.innerHTML = `<span class="preset-btn-title">${p.title}</span><span class="preset-btn-sub">${p.sub}</span>`;
           btn.onclick = () => {
             activePreset = p.id;
-            selectedScopes.clear();
-            p.scopes.forEach((s) => selectedScopes.add(s));
             callerInput.value = p.caller;
-            paintScopesAndPresets();
+            if (isPresetValue(nameInput.value.trim(), 'defaultName')) {
+              nameInput.value = p.defaultName;
+            }
+            if (isPresetValue(nsInput.value.trim(), 'defaultNs')) {
+              nsInput.value = p.defaultNs;
+            }
+            paintPresets();
           };
           presetBox.appendChild(btn);
         });
-
-        scopesBox.innerHTML = '';
-        getScopeMeta().forEach((sm) => {
-          const lbl = document.createElement('label');
-          lbl.style.display = 'flex';
-          lbl.style.alignItems = 'center';
-          lbl.style.justifyContent = 'space-between';
-          lbl.style.gap = '10px';
-          lbl.style.cursor = 'pointer';
-          lbl.style.fontSize = '12.5px';
-
-          const left = document.createElement('span');
-          left.style.display = 'inline-flex';
-          left.style.alignItems = 'center';
-          left.style.gap = '8px';
-
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = selectedScopes.has(sm.id);
-          cb.onchange = () => {
-            if (cb.checked) selectedScopes.add(sm.id);
-            else selectedScopes.delete(sm.id);
-            activePreset = '';
-            paintScopesAndPresets();
-          };
-
-          const code = document.createElement('code');
-          code.className = 'mono';
-          code.style.fontWeight = '600';
-          code.textContent = sm.id;
-          left.append(cb, code);
-
-          const desc = document.createElement('span');
-          desc.className = 'mono';
-          desc.style.fontSize = '11px';
-          desc.style.color = 'var(--ink-muted)';
-          desc.textContent = sm.desc;
-
-          lbl.append(left, desc);
-          scopesBox.appendChild(lbl);
-        });
       };
 
-      paintScopesAndPresets();
+      nameInput.value = presets[0].defaultName;
+      nsInput.value = presets[0].defaultNs;
+      paintPresets();
       dialog.querySelector('[data-close]').onclick = closeModal;
       dialog.querySelector('[data-cancel]').onclick = closeModal;
-      dialog.querySelector('#ck-name').focus();
+      nameInput.focus();
 
       dialog.querySelector('#create-key-form').addEventListener('submit', async (e) => {
         e.preventDefault();
-        const name = dialog.querySelector('#ck-name').value.trim();
+        const name = nameInput.value.trim();
         const caller = callerInput.value.trim();
         const nsCheck = validateNamespaceInput(nsInput.value);
         const expiresInDays = parseInt(dialog.querySelector('#ck-exp').value, 10) || 0;
@@ -2107,17 +2011,13 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           nsInput.focus();
           return;
         }
-        if (selectedScopes.size === 0) {
-          showToast(t('keys.scopeRequiredWarn'), 'warn');
-          return;
-        }
         const submitBtn = dialog.querySelector('button[type="submit"]');
         submitBtn.disabled = true;
         try {
           const payload = {
             name,
             caller,
-            scopes: Array.from(selectedScopes),
+            scopes: ALL_SCOPES,
             expiresInDays,
           };
           if (nsCheck.value) payload.namespace = nsCheck.value;

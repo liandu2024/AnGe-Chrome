@@ -219,7 +219,7 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		Version       string `json:"version"`
 	}
 	_ = json.Unmarshal(bootBytes, &bootData)
-	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.4.1" {
+	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.4.2" {
 		t.Fatalf("unexpected initial bootstrap: %+v", bootData)
 	}
 
@@ -443,38 +443,42 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		return resp, b
 	}
 
-	// Probe key calling /api/v1/whoami -> 200 OK with exact scopes
+	// Valid API keys always carry full permissions (no per-scope 403 gating or per-IP 429 lockout on Bearer API)
+	for i := 0; i < 15; i++ {
+		badResp, _ := doOpenAPI(http.MethodGet, "/api/v1/whoami", "agc_invalid_revoked_old_key", nil)
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("iter %d: expected 401 (never 429 lockout) for invalid API key, got %d", i, badResp.StatusCode)
+		}
+	}
 	whoamiResp, whoamiBytes := doOpenAPI(http.MethodGet, "/api/v1/whoami", createdProbe.Key, nil)
 	if whoamiResp.StatusCode != http.StatusOK ||
 		!strings.Contains(string(whoamiBytes), `"browser:probe"`) ||
-		strings.Contains(string(whoamiBytes), `"browser:launch"`) {
-		t.Fatalf("expected 200 OK with exact probe scopes on /api/v1/whoami, got %d: %s", whoamiResp.StatusCode, whoamiBytes)
+		!strings.Contains(string(whoamiBytes), `"browser:launch"`) ||
+		!strings.Contains(string(whoamiBytes), `"browser:control"`) {
+		t.Fatalf("expected 200 OK with full scopes on /api/v1/whoami immediately after 15 bad-key attempts, got %d: %s", whoamiResp.StatusCode, whoamiBytes)
 	}
 
-	// Probe key calling /api/v1/sleep -> 403 insufficient_scope
-	sleepDeniedResp, sleepDeniedBytes := doOpenAPI(http.MethodPost, "/api/v1/sleep", createdProbe.Key, nil)
-	if sleepDeniedResp.StatusCode != http.StatusForbidden || !strings.Contains(string(sleepDeniedBytes), "insufficient_scope") {
-		t.Fatalf("expected 403 insufficient_scope on /api/v1/sleep, got %d: %s", sleepDeniedResp.StatusCode, sleepDeniedBytes)
+	sleepProbeResp, sleepProbeBytes := doOpenAPI(http.MethodPost, "/api/v1/sleep", createdProbe.Key, nil)
+	if sleepProbeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /api/v1/sleep for valid key, got %d: %s", sleepProbeResp.StatusCode, sleepProbeBytes)
 	}
 
-	// Probe key calling /api/v1/probe (keepTab=false) -> 200 OK
+	// Probe key calling /api/v1/probe (keepTab=false and keepTab=true) -> 200 OK
 	googleURL := "https://www.google.com"
 	probeOKResp, probeOKBytes := doOpenAPI(http.MethodPost, "/api/v1/probe", createdProbe.Key, map[string]any{
 		"url":    googleURL,
 		"waitMs": 0,
 	})
 	if probeOKResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK on /api/v1/probe with probe key, got %d: %s", probeOKResp.StatusCode, probeOKBytes)
+		t.Fatalf("expected 200 OK on /api/v1/probe, got %d: %s", probeOKResp.StatusCode, probeOKBytes)
 	}
-
-	// Probe key calling /api/v1/probe with keepTab=true -> 403 insufficient_scope (requires browser:launch!)
-	probeKeepDeniedResp, probeKeepDeniedBytes := doOpenAPI(http.MethodPost, "/api/v1/probe", createdProbe.Key, map[string]any{
+	probeKeepResp, probeKeepBytes := doOpenAPI(http.MethodPost, "/api/v1/probe", createdProbe.Key, map[string]any{
 		"url":     googleURL,
 		"waitMs":  0,
 		"keepTab": true,
 	})
-	if probeKeepDeniedResp.StatusCode != http.StatusForbidden || !strings.Contains(string(probeKeepDeniedBytes), store.ScopeBrowserLaunch) {
-		t.Fatalf("expected 403 requiring browser:launch on keepTab=true, got %d: %s", probeKeepDeniedResp.StatusCode, probeKeepDeniedBytes)
+	if probeKeepResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /api/v1/probe keepTab=true, got %d: %s", probeKeepResp.StatusCode, probeKeepBytes)
 	}
 
 	// Full key calling /api/v1/sleep -> 200 OK

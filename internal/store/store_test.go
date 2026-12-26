@@ -202,17 +202,11 @@ func TestMultiKeyLifecycleScopesEnvPolicyAndCrossRowAADTamper(t *testing.T) {
 		t.Fatalf("GetAPIKeyByID(__env__) = %+v ok=%v, want SecretLength=%d", envView, ok, len(envSecret))
 	}
 
-	// Scope verification: probe key succeeds on read & probe, fails with InsufficientScopeError on control/launch
-	if vk, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserProbe); err != nil || vk.ID != probeView.ID {
-		t.Fatalf("expected probe key to pass browser:probe: vk=%+v err=%v", vk, err)
-	}
-	var scopeErr *InsufficientScopeError
-	if _, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserControl); !errors.As(err, &scopeErr) || scopeErr.RequiredScope != ScopeBrowserControl {
-		t.Fatalf("expected InsufficientScopeError(browser:control), got: %v", err)
-	}
-	// Combined scope check (e.g. probe with keepTab=true requires probe + launch)
-	if _, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserProbe, ScopeBrowserLaunch); !errors.As(err, &scopeErr) || scopeErr.RequiredScope != ScopeBrowserLaunch {
-		t.Fatalf("expected InsufficientScopeError(browser:launch), got: %v", err)
+	// All valid API keys carry full permissions regardless of input scope subset
+	for _, sc := range AllScopes {
+		if vk, err := st.VerifyBearerKey(probePlain, "192.0.2.21", sc); err != nil || vk.ID != probeView.ID {
+			t.Fatalf("expected valid key to pass %s: vk=%+v err=%v", sc, vk, err)
+		}
 	}
 
 	// Env master key works initially for all scopes, then is rejected when IgnoreEnvAPISecret=true

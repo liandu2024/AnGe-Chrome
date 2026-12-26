@@ -317,15 +317,6 @@ func (s *Store) VerifyEmbedHMAC(
 		return nil, ErrInvalidEmbedAuth
 	}
 
-	for _, reqScope := range requiredScopes {
-		if reqScope == "" {
-			continue
-		}
-		if !containsScope(matched.scopes, reqScope) {
-			return nil, &InsufficientScopeError{RequiredScope: reqScope}
-		}
-	}
-
 	s.mu.Lock()
 	for i := range s.state.Keys {
 		if s.state.Keys[i].ID == matched.id {
@@ -346,6 +337,6 @@ func (s *Store) VerifyEmbedHMAC(
 		Caller:    matched.caller,
 		Namespace: matched.namespace,
 		IsEnv:     false,
-		Scopes:    matched.scopes,
+		Scopes:    append([]string(nil), AllScopes...),
 	}, nil
 }

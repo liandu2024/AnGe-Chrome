@@ -1525,6 +1525,66 @@ func (p *PoolManager) CleanupWorkspaceContainer(ctx context.Context, id store.Wo
 	return p.cleanupWorkspaceContainer(ctx, id, false)
 }
 
+// DeleteWorkspace permanently stops and removes the Docker container, closes and drops the in-memory
+// WorkspaceInstance, and best-effort removes writable user profile directories for a non-standalone workspace.
+func (p *PoolManager) DeleteWorkspace(ctx context.Context, id store.WorkspaceIdentity) error {
+	if id.WorkspaceKey == store.StandaloneWorkspaceKey || id.Namespace == store.StandaloneNamespace {
+		return store.ErrCannotDeleteStandalone
+	}
+	p.slotMu.Lock()
+	defer p.slotMu.Unlock()
+
+	if inst, ok := p.Get(id.WorkspaceKey); ok {
+		inst.Proxy.CloseAllWS()
+		_, _ = inst.Manager.sleep(ctx, false)
+		inst.Manager.Close()
+		p.mu.Lock()
+		delete(p.instances, id.WorkspaceKey)
+		p.mu.Unlock()
+	} else {
+		stopSec := int(p.cfg.StopTimeout.Seconds())
+		if stopSec <= 0 {
+			stopSec = 20
+		}
+		_ = p.docker.StopContainer(ctx, id.ContainerName, stopSec)
+	}
+
+	if err := p.docker.RemoveContainer(ctx, id.ContainerName, true); err != nil && !errors.Is(err, dockerctl.ErrContainerNotFound) {
+		return err
+	}
+
+	if strings.HasPrefix(id.Slug, "u-") && !strings.Contains(id.Slug, "/") && !strings.Contains(id.Slug, "..") {
+		p.mu.RLock()
+		hostData := strings.TrimSpace(p.hostDataDir)
+		p.mu.RUnlock()
+		for _, base := range []string{"/host-data/users", filepath.Join(hostData, "users")} {
+			if strings.TrimSpace(base) == "" || base == "users" {
+				continue
+			}
+			target := filepath.Join(base, id.Slug)
+			_ = os.RemoveAll(target)
+		}
+	}
+	return nil
+}
+
+// WorkspacesByNamespace returns all in-memory workspace identities currently tracked under namespace.
+func (p *PoolManager) WorkspacesByNamespace(namespace string) []store.WorkspaceIdentity {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" || ns == store.StandaloneNamespace {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var out []store.WorkspaceIdentity
+	for _, inst := range p.instances {
+		if inst.Identity.Namespace == ns {
+			out = append(out, inst.Identity)
+		}
+	}
+	return out
+}
+
 // Keep removal serialized with allocation so a wake cannot reuse a container
 // between StopContainer and RemoveContainer.
 func (p *PoolManager) cleanupWorkspaceContainer(ctx context.Context, id store.WorkspaceIdentity, onlyIdle bool) error {

@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.1"
+	Version = "0.4.2"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -1434,19 +1434,9 @@ func (s *Server) withAPIAuth(method string, next http.HandlerFunc, requiredScope
 			return
 		}
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)
-		if blocked, rem := s.limiter.IsBlocked(ip); blocked {
-			retrySec := int(rem.Seconds()) + 1
-			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"error":         "rate_limited",
-				"retryAfterSec": retrySec,
-			})
-			return
-		}
 
 		token, ok := auth.ExtractBearerToken(r)
 		if !ok {
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1462,12 +1452,10 @@ func (s *Server) withAPIAuth(method string, next http.HandlerFunc, requiredScope
 				})
 				return
 			}
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
 
-		s.limiter.Reset(ip)
 		ctx := context.WithValue(r.Context(), ctxKeyVerifiedCaller{}, vk)
 		next(w, r.WithContext(ctx))
 	}
@@ -1482,26 +1470,15 @@ func (s *Server) withAPIAuthAnyScope(method string, next http.HandlerFunc, anySc
 			return
 		}
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)
-		if blocked, rem := s.limiter.IsBlocked(ip); blocked {
-			retrySec := int(rem.Seconds()) + 1
-			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"error":         "rate_limited",
-				"retryAfterSec": retrySec,
-			})
-			return
-		}
 
 		token, ok := auth.ExtractBearerToken(r)
 		if !ok {
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
 
 		vk, err := s.store.VerifyBearerKey(token, ip)
 		if err != nil {
-			s.limiter.RecordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1524,7 +1501,6 @@ func (s *Server) withAPIAuthAnyScope(method string, next http.HandlerFunc, anySc
 			}
 		}
 
-		s.limiter.Reset(ip)
 		ctx := context.WithValue(r.Context(), ctxKeyVerifiedCaller{}, vk)
 		next(w, r.WithContext(ctx))
 	}
@@ -2433,20 +2409,12 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := auth.ClientIP(r, s.cfg.TrustProxy)
-	if blocked, _ := s.limiter.IsBlocked(ip); blocked {
-		s.redirectBrowser(w, r, "/error?code=rate_limited", http.StatusFound)
-		return
-	}
-
 	rawTicket := r.URL.Query().Get("ticket")
 	tk, ok := s.tickets.Consume(rawTicket)
 	if !ok {
-		s.limiter.RecordFailure(ip)
 		s.redirectBrowser(w, r, "/error?code=ticket_invalid", http.StatusFound)
 		return
 	}
-	s.limiter.Reset(ip)
 
 	var wsID store.WorkspaceIdentity
 	if tk.Namespace == store.StandaloneNamespace || tk.WorkspaceKey == store.StandaloneWorkspaceKey {

@@ -595,6 +595,114 @@ func (s *Store) ListWorkspaces() []WorkspaceRecord {
 	return out
 }
 
+// ErrCannotDeleteStandalone is returned when attempting to delete the built-in standalone/admin workspace.
+var ErrCannotDeleteStandalone = errors.New("cannot delete built-in standalone admin workspace")
+
+func (s *Store) isNamespaceReferencedLocked(ns string) bool {
+	ns = strings.TrimSpace(ns)
+	if ns == "" {
+		return false
+	}
+	if ns == StandaloneNamespace {
+		return true
+	}
+	if !s.state.IgnoreEnvAPISecret && s.opts.EnvAPISecret != "" && ns == EffectiveKeyNamespace(EnvMasterKeyID, "") {
+		return true
+	}
+	for _, rec := range s.state.Keys {
+		if EffectiveKeyNamespace(rec.ID, rec.Namespace) == ns {
+			return true
+		}
+	}
+	return false
+}
+
+// IsNamespaceReferenced reports whether namespace is still referenced by at least one stored API key (or active .env master key).
+func (s *Store) IsNamespaceReferenced(namespace string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isNamespaceReferencedLocked(namespace)
+}
+
+// WorkspacesByNamespace returns all persisted WorkspaceIdentities belonging to namespace.
+func (s *Store) WorkspacesByNamespace(namespace string) []WorkspaceIdentity {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" || ns == StandaloneNamespace {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []WorkspaceIdentity
+	for _, rec := range s.state.Workspaces {
+		if rec.Namespace == ns {
+			if id, err := DeriveWorkspaceIdentity(rec.Namespace, rec.UserID); err == nil {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// DeleteWorkspace permanently removes a non-standalone WorkspaceRecord (and orphaned namespace AppPolicy when unreferenced).
+func (s *Store) DeleteWorkspace(workspaceKey, ip, reason string) (bool, error) {
+	cleanKey := strings.TrimSpace(workspaceKey)
+	if cleanKey == "" {
+		return false, ErrInvalidUserID
+	}
+	if cleanKey == StandaloneWorkspaceKey || strings.HasPrefix(cleanKey, StandaloneNamespace+"/") {
+		return false, ErrCannotDeleteStandalone
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.opts.Stateless {
+		return false, ErrStatelessReadOnly
+	}
+	var existed bool
+	var ns string
+	if s.state.Workspaces != nil {
+		if rec, ok := s.state.Workspaces[cleanKey]; ok {
+			existed = true
+			ns = rec.Namespace
+			delete(s.state.Workspaces, cleanKey)
+		}
+	}
+	if ns == "" {
+		if idx := strings.IndexByte(cleanKey, '/'); idx > 0 {
+			ns = cleanKey[:idx]
+		}
+	}
+
+	if ns != "" && ns != StandaloneNamespace && !s.isNamespaceReferencedLocked(ns) {
+		hasOtherWS := false
+		for _, rec := range s.state.Workspaces {
+			if rec.Namespace == ns {
+				hasOtherWS = true
+				break
+			}
+		}
+		if !hasOtherWS {
+			if s.state.AppPolicies != nil {
+				delete(s.state.AppPolicies, ns)
+			}
+			if s.state.PolicyRevisions != nil {
+				delete(s.state.PolicyRevisions, ns)
+			}
+		}
+	}
+
+	detail := "删除隔离工作区 " + cleanKey
+	if strings.TrimSpace(reason) != "" {
+		detail += " (" + strings.TrimSpace(reason) + ")"
+	}
+	s.appendAuditLocked("WORKSPACE_DELETE", AuditCategoryControl, "管理员 Web 会话", ip, detail)
+	if err := s.saveLocked(); err != nil {
+		return existed, err
+	}
+	return existed, nil
+}
+
 // DefaultUIMode returns the configured global default UI mode ("standard" or "immersive").
 func (s *Store) DefaultUIMode() string {
 	s.mu.RLock()

@@ -717,6 +717,44 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 	if pool.MaxActiveBrowsers() != 8 || pool.DefaultUIMode() != store.UIModeImmersive {
 		t.Fatalf("PoolManager did not hot-reload settings: max=%d mode=%s", pool.MaxActiveBrowsers(), pool.DefaultUIMode())
 	}
+
+	// DELETE /admin/api/workspaces/standalone/delete -> rejected with 409 cannot_delete_standalone
+	delStdResp, delStdBytes := doJSON(http.MethodDelete, "/admin/api/workspaces/standalone/delete", adminCookie, csrf, nil)
+	if delStdResp.StatusCode != http.StatusConflict || !strings.Contains(string(delStdBytes), "cannot_delete_standalone") {
+		t.Fatalf("expected 409 cannot_delete_standalone, got %d %s", delStdResp.StatusCode, delStdBytes)
+	}
+
+	// DELETE /admin/api/workspaces/{slug}/delete -> stops container, drops instance & removes workspace record
+	delWsResp, delWsBytes := doJSON(http.MethodDelete, "/admin/api/workspaces/"+wsOpenBoxAlice.Slug+"/delete", adminCookie, csrf, nil)
+	if delWsResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE workspace failed: %d %s", delWsResp.StatusCode, delWsBytes)
+	}
+	if _, stillExists := st.GetWorkspace(wsOpenBoxAlice.WorkspaceKey); stillExists {
+		t.Fatalf("expected workspace %s deleted from store", wsOpenBoxAlice.WorkspaceKey)
+	}
+
+	// Revoking an API key whose namespace is unshared automatically purges its orphaned workspaces & running containers
+	tempKeyView, tempToken, err := st.CreateAPIKey(store.CreateKeyInput{Name: "TempDiag"}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateAPIKey temp: %v", err)
+	}
+	wakeTempResp, wakeTempBytes := doJSON(http.MethodPost, "/api/v1/wake", nil, map[string]string{
+		"Authorization": "Bearer " + tempToken,
+	}, map[string]any{"userId": "openbox-diag"})
+	if wakeTempResp.StatusCode != http.StatusOK && wakeTempResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("wake temp workspace: %d %s", wakeTempResp.StatusCode, wakeTempBytes)
+	}
+	tempWsID, _ := store.DeriveWorkspaceIdentity(tempKeyView.EffectiveNamespace, "openbox-diag")
+	delKeyResp, delKeyBytes := doJSON(http.MethodDelete, "/admin/api/keys/"+tempKeyView.ID, adminCookie, csrf, nil)
+	if delKeyResp.StatusCode != http.StatusOK || !strings.Contains(string(delKeyBytes), `"cleanedWorkspaces":1`) {
+		t.Fatalf("expected DELETE key to clean 1 orphan workspace, got %d %s", delKeyResp.StatusCode, delKeyBytes)
+	}
+	if _, stillExists := st.GetWorkspace(tempWsID.WorkspaceKey); stillExists {
+		t.Fatalf("expected orphan workspace %s purged after key revocation", tempWsID.WorkspaceKey)
+	}
+	if memDocker.hasContainer(tempWsID.ContainerName) {
+		t.Fatalf("expected orphan container %s removed after key revocation", tempWsID.ContainerName)
+	}
 }
 
 func TestTicketsUserNameVariantsOverviewWorkspaceDisplayAndFrontendESM(t *testing.T) {
@@ -973,14 +1011,10 @@ func TestTicketsUserNameVariantsOverviewWorkspaceDisplayAndFrontendESM(t *testin
 		Workspaces []ovWS `json:"workspaces"`
 	}
 	_ = json.Unmarshal(ovAfterBytes, &ovAfterDoc)
-	var deletedItem ovWS
 	for _, item := range ovAfterDoc.Workspaces {
 		if item.WorkspaceKey == tDoc1.WorkspaceKey {
-			deletedItem = item
+			t.Fatalf("expected unshared workspace %s to be automatically purged upon key deletion, still got %+v", tDoc1.WorkspaceKey, item)
 		}
-	}
-	if deletedItem.Slug != wsPanel1.Slug || deletedItem.SourceType != "deleted_key" || deletedItem.SourceLabel != "AnGe-Panel" || deletedItem.UserLabel != "RootAdmin" {
-		t.Fatalf("expected unchanged slug & deleted_key preserving AnGe-Panel / RootAdmin, got %+v (want slug=%q)", deletedItem, wsPanel1.Slug)
 	}
 
 	// 6. Verify views/overview.js resolveWorkspaceDisplay across zh-CN / zh-TW / en in Node ESM

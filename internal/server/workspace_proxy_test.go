@@ -259,7 +259,7 @@ func TestWorkspaceProxyAPI_VerifyBindManagedPolicyAndSleepCleanup(t *testing.T) 
 	if err != nil {
 		t.Fatalf("CreateAPIKey: %v", err)
 	}
-	_, readOnlyPlainKey, err := st.CreateAPIKey(store.CreateKeyInput{
+	_, _, err = st.CreateAPIKey(store.CreateKeyInput{
 		Name:      "ReadOnly",
 		Caller:    "ro",
 		Namespace: "open-box",
@@ -339,13 +339,15 @@ func TestWorkspaceProxyAPI_VerifyBindManagedPolicyAndSleepCleanup(t *testing.T) 
 		return out
 	}
 
-	// 1. Scope enforcement: read-only key gets 403 insufficient_scope.
-	resp, _ := doReq(readOnlyPlainKey, http.MethodPut, "/api/v1/workspaces/proxy", map[string]any{
-		"userId":      "openbox-diag",
-		"proxyServer": socksPrefix + "obuser:obpass@127.0.0.1:" + upstreamPort,
-	})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for read-only key, got %d", resp.StatusCode)
+	// 1. Invalid key gets 401 without per-IP 429 lockout; any valid key carries full permissions.
+	for i := 0; i < 12; i++ {
+		badResp, _ := doReq("agc_bad_revoked_key", http.MethodPut, "/api/v1/workspaces/proxy", map[string]any{
+			"userId":      "openbox-diag",
+			"proxyServer": socksPrefix + "obuser:obpass@127.0.0.1:" + upstreamPort,
+		})
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("iter %d: expected 401 for bad key without 429 lockout, got %d", i, badResp.StatusCode)
+		}
 	}
 
 	// 2. Cloud metadata proxy host is still rejected with 400 invalid_proxy_server.

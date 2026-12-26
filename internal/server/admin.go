@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1143,6 +1145,31 @@ func (s *Server) handleAdminWorkspaceSubroute(w http.ResponseWriter, r *http.Req
 			"state":        lifecycle.StateSleeping,
 		})
 
+	case "delete":
+		if r.Method != http.MethodDelete {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
+			return
+		}
+		if wsID.WorkspaceKey == store.StandaloneWorkspaceKey || wsID.Namespace == store.StandaloneNamespace {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":   "cannot_delete_standalone",
+				"message": "内置管理控制台工作区不可删除",
+			})
+			return
+		}
+		closedWS, err := s.purgeWorkspace(r.Context(), wsID, ip, "")
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "delete_workspace_failed", "message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"deleted":      true,
+			"workspaceKey": wsID.WorkspaceKey,
+			"slug":         wsID.Slug,
+			"closedWs":     closedWS,
+		})
+
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 	}
@@ -1314,6 +1341,7 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"item": updated})
 
 	case http.MethodDelete:
+		prevKey, hadPrevKey := s.store.GetAPIKeyByID(keyID)
 		if err := s.store.DeleteAPIKey(keyID, ip); err != nil {
 			if errors.Is(err, store.ErrKeyNotFound) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "key_not_found"})
@@ -1322,7 +1350,14 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "delete_key_failed", "message": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		cleanedWorkspaces := 0
+		if hadPrevKey && prevKey.EffectiveNamespace != "" && prevKey.EffectiveNamespace != store.StandaloneNamespace && !s.store.IsNamespaceReferenced(prevKey.EffectiveNamespace) {
+			cleanedWorkspaces = s.purgeOrphanNamespaceWorkspaces(r.Context(), prevKey.EffectiveNamespace, ip)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"cleanedWorkspaces": cleanedWorkspaces,
+		})
 
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
@@ -1666,4 +1701,57 @@ func ternaryStr(cond bool, a, b string) string {
 		return a
 	}
 	return b
+}
+
+func (s *Server) purgeWorkspace(ctx context.Context, wsID store.WorkspaceIdentity, ip, reason string) (int, error) {
+	if wsID.WorkspaceKey == store.StandaloneWorkspaceKey || wsID.Namespace == store.StandaloneNamespace {
+		return 0, store.ErrCannotDeleteStandalone
+	}
+	_, _ = s.store.RevokeWorkspaceSessions(wsID)
+	closedWS := s.closeWorkspaceWebSockets(wsID.WorkspaceKey)
+	if s.pool != nil {
+		if err := s.pool.DeleteWorkspace(ctx, wsID); err != nil {
+			return closedWS, err
+		}
+	}
+	if _, err := s.store.DeleteWorkspace(wsID.WorkspaceKey, ip, reason); err != nil {
+		return closedWS, err
+	}
+	if wsID.Namespace != "" &&
+		wsID.Namespace != store.StandaloneNamespace &&
+		!s.store.IsNamespaceReferenced(wsID.Namespace) &&
+		len(s.store.WorkspacesByNamespace(wsID.Namespace)) == 0 {
+		if policyRoot := strings.TrimSpace(s.cfg.ChromePolicyDir); policyRoot != "" {
+			_ = os.RemoveAll(filepath.Join(policyRoot, store.PolicyDirName(wsID.Namespace)))
+		}
+	}
+	return closedWS, nil
+}
+
+func (s *Server) purgeOrphanNamespaceWorkspaces(ctx context.Context, namespace, ip string) int {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" || ns == store.StandaloneNamespace || s.store.IsNamespaceReferenced(ns) {
+		return 0
+	}
+	targets := make(map[string]store.WorkspaceIdentity)
+	for _, id := range s.store.WorkspacesByNamespace(ns) {
+		targets[id.WorkspaceKey] = id
+	}
+	if s.pool != nil {
+		for _, id := range s.pool.WorkspacesByNamespace(ns) {
+			targets[id.WorkspaceKey] = id
+		}
+	}
+	cleaned := 0
+	for _, id := range targets {
+		if _, err := s.purgeWorkspace(ctx, id, ip, "吊销独占 API Key 自动清理关联工作区"); err == nil {
+			cleaned++
+		}
+	}
+	if len(targets) == 0 {
+		if policyRoot := strings.TrimSpace(s.cfg.ChromePolicyDir); policyRoot != "" {
+			_ = os.RemoveAll(filepath.Join(policyRoot, store.PolicyDirName(ns)))
+		}
+	}
+	return cleaned
 }
