@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.2</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.3</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,13 +13,13 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.4.2`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.4.3`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
-网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过细粒度权限范围（`Scopes`）的 HTTP JSON API 接入。
+网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过按命名空间隔离的 HTTP JSON API 接入。
 
 > **官方推荐联动 — [AnGe-Panel](https://panel.angeworld.cc)（[官网](https://panel.angeworld.cc) · [GitHub](https://github.com/liandu2024/AnGe-Panel)）**
 >
-> 颜值+体验双天花板的网站书签收藏导航系统，原生支持一键免密唤起 AnGe-Chrome 云浏览器。在 AnGe-Chrome 后台签发一枚 `AnGe-Panel` 权限模板密钥并填入面板后台，即可直接从书签卡片按应用窗口无栏模式或完整浏览器模式按需唤醒独立云端工作区。
+> 颜值+体验双天花板的网站书签收藏导航系统，原生支持一键免密唤起 AnGe-Chrome 云浏览器。在 AnGe-Chrome 后台签发一枚 `AnGe-Panel` 模板密钥并填入面板后台，即可直接从书签卡片按应用窗口无栏模式或完整浏览器模式按需唤醒独立云端工作区。
 
 ---
 
@@ -39,9 +39,9 @@
       <sub>基础设置、全局圆角与四种无栏沉浸模式（深色主题）</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="./docs/screenshots/keys.png" alt="多 API 密钥细粒度授权与按应用独立策略覆盖" width="100%" />
+      <img src="./docs/screenshots/keys.png" alt="多 API 密钥管理与按应用独立策略覆盖" width="100%" />
       <br />
-      <sub>多 API 密钥细粒度授权与按应用独立策略覆盖</sub>
+      <sub>多 API 密钥管理与按应用独立策略覆盖</sub>
     </td>
   </tr>
   <tr>
@@ -83,7 +83,7 @@
 
 - **独立管理平面与零 CLI 初始化**：`/admin` 与 `/admin/api/*` 仅接受独立 HMAC 子密钥签名的 `ange_chrome_admin_sid` Cookie（`Path=/admin`），拒绝任何 Bearer API Key 与普通桌面会话 `ange_chrome_sid` 访问；所有写请求强制校验 `X-AnGe-Admin: 1` 头与同源 `Origin`/`Referer`。首次部署无需命令行预生成哈希，打开 `/admin` 即可通过初始化向导设置管理员口令。
 - **界面定制与多语言**：支持跟随系统 / 简体中文 / 繁體中文 / English 三语词典切换、浅色 / 深色 / 跟随系统主题切换，以及 `0px–28px` 全局界面圆角比例调节。
-- **多 API Key 细粒度鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，按 `browser:read`、`browser:launch`、`browser:control`、`browser:probe` 四项权限最小化授权。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
+- **多 API Key 鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，每枚有效密钥均拥有其命名空间下的读取、启动、控制和诊断权限。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
 - **真浏览器排错实验室与安全审计**：内置可视化排错工作台（对应开放接口 `POST /api/v1/probe`），可在无 Cookie 隔离 `BrowserContext` 中按可选 `proxyServer` 测试目标 URL，采集最终重定向 URL、HTTP 状态码、远端 IP、标题与正文摘要、失败子资源、Console 报错与 PNG 网页截图，或通过 `keepTab: true` 签发 30 秒一次性 `launchPath`（`/launch?ticket=...`）转交远程 Chrome 桌面人工处理验证码；内置 500 条定长环形审计日志。
 
 ### 4. 通用 Chrome 插件、预置开源字体与滚动条管理
@@ -129,7 +129,7 @@
 
 ### 1. 一键脚本部署（推荐）
 
-宿主机需预先安装 Docker Engine 与 Docker Compose v2 插件（在线单行方式需 `curl`，克隆源码方式需 `git`）。`scripts/install.sh` 会自动检查运行环境、探测 `/var/run/docker.sock` 所属组 GID、创建并设置 `${INSTALL_DIR}/deploy/data/{gateway,chrome-policy,fonts,users,browser-config}` 目录权限（`65534:65534`）、生成完整编排与 `0600` 权限 `.env`（默认 HTTP 开放 API 绑定 `127.0.0.1:8088`，内置自签 HTTPS 绑定 `0.0.0.0:8443`）、按需同步 `scripts/upgrade.sh` 并启动服务。
+宿主机需预先安装 Docker Engine 与 Docker Compose v2 插件（在线单行方式需 `curl`，克隆源码方式需 `git`）。`scripts/install.sh` 会自动检查运行环境、探测 `/var/run/docker.sock` 所属组 GID、创建并设置 `${INSTALL_DIR}/deploy/data/{gateway,chrome-policy,fonts,users,browser-config}` 目录权限（网关使用 `65534:65534`，Linux 非 root 安装需能设置对应目录 ACL 或预先设置好所有权）、生成完整编排与 `0600` 权限 `.env`（默认 HTTP 开放 API 绑定 `127.0.0.1:8088`，内置自签 HTTPS 绑定 `0.0.0.0:8443`）、按需同步 `scripts/upgrade.sh` 并启动服务。
 
 **方式一：免克隆单行在线部署（推荐）**
 
@@ -166,7 +166,7 @@ sudo ./scripts/install.sh --dir /opt/ange-chrome --build
 sudo ./scripts/install.sh --chromium --http-port 8088 --https-port 8443
 ```
 
-部署完成后，打开终端输出的 `/admin` 地址即可初始化管理员口令并签发细粒度 API Key。已部署环境下也可再次执行 `install.sh` 传入 `--http-bind`、`--https-bind`、`--tls-hosts` 或 `--public-url` 增量更新监听配置（自动保留原有会话密钥与容器密码）。
+部署完成后，打开终端输出的 `/admin` 地址即可初始化管理员口令并签发具名 API Key。已部署环境下也可再次执行 `install.sh` 传入 `--http-bind`、`--https-bind`、`--tls-hosts` 或 `--public-url` 增量更新监听配置（自动保留原有会话密钥与容器密码）。
 
 ### 2. 手动 Docker Compose 部署
 
@@ -242,14 +242,18 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 
 ---
 
-## 四、开放 API 与权限范围（Scopes）速查表
+## 四、开放 API 与功能分类速查表
 
-所有 `/api/v1/*` 接口使用 `Authorization: Bearer <agc_*>` 鉴权，支持在 `/admin`「API 密钥」页签发多枚具名 `agc_*` 细粒度密钥（同时兼容环境变量 `ANGE_CHROME_API_SECRET`）：
+所有 `/api/v1/*` 接口使用 `Authorization: Bearer <agc_*>` 鉴权，支持在 `/admin`「API 密钥」页签发多枚具名 `agc_*` 密钥（同时兼容环境变量 `ANGE_CHROME_API_SECRET`）。
 
-| 方法与路径 | 所需权限 Scope | 功能说明 |
+**升级提示**　从 v0.4.2 起，所有有效密钥都具有全部四项浏览器权限，包括历史上仅授予部分权限的密钥。表中的 Scope 仅用于标识功能。请检查旧密钥的持有者，按需停用或吊销。密钥不能登录管理后台。
+
+**工作区清理**　注销会断开工作区串流，作废已签发的 Cookie 和待兑换票据。删除工作区还会移除池容器和工作区记录。吊销命名空间最后一枚密钥时，网关自动清理关联工作区，失败项可在概览重试。以上操作保留磁盘上的 Chrome 配置和登录态。同一命名空间和用户 ID 再次使用时会复用原目录，请勿将该组合转给其他用户。
+
+| 方法与路径 | 功能分类 | 功能说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes`、`capabilities` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.2`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.3`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
 | `PUT / DELETE /api/v1/workspaces/proxy` | `browser:control` | 零重启热切/验证/解绑工作区 SOCKS5 代理桥并同步 Chrome 托管策略 |
@@ -263,7 +267,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `POST /api/v1/wake` | `browser:control` | 异步预热唤醒对应工作区浏览器容器 |
 | `POST /api/v1/sleep` | `browser:control` | 立即断开活跃流、经 CDP `Browser.close` 刷盘并停止对应工作区容器释放内存 |
 | `POST /api/v1/keepalive` | `browser:control` | 设置（`minutes > 0`）或清除（`minutes: 0`）对应工作区的临时免休眠保活锁 |
-| `POST /api/v1/probe` | `browser:probe`（`keepTab: true` 需同时具备 `browser:launch`） | 真浏览器无痕排错诊断：隔离 `BrowserContext`、可选 `proxyServer`、PNG `screenshot` 及 `keepTab` 桌面接管票据 |
+| `POST /api/v1/probe` | `browser:probe` | 真浏览器无痕排错诊断：隔离 `BrowserContext`、可选 `proxyServer`、PNG `screenshot` 及 `keepTab` 桌面接管票据 |
 
 ---
 
@@ -276,7 +280,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `ANGE_CHROME_BUNDLED_FONTS_DIR` | `/builtin-fonts` | 否 | 镜像内预打包开源字体只读目录（启动时流式自动同步至 `FONTS_DIR/builtin`，不存在时自动跳过） |
 | `ANGE_CHROME_POLICY_DIR` | 空（Compose 设 `/chrome-policy`） | 否 | Chrome 托管策略共享目录（各命名空间独立 JSON，容器只读挂载热生效） |
 | `ANGE_CHROME_STATELESS` | `false` | 否 | 设为 `true` 时启用纯内存无状态模式（此时 `API_SECRET` 与 `SESSION_SECRET` 均必填，在线持久化变更返回 `409`） |
-| `ANGE_CHROME_API_SECRET` | 空 | 仅无状态必填 | 可选环境变量主密钥（空或 ≥ 32 字节；推荐留空并在 `/admin` 签发细粒度密钥） |
+| `ANGE_CHROME_API_SECRET` | 空 | 仅无状态必填 | 可选环境变量主密钥（空或 ≥ 32 字节；推荐留空并在 `/admin` 签发具名密钥） |
 | `ANGE_CHROME_SESSION_SECRET` | 空（由 `seal.key` 自动派生） | 仅无状态必填 | 会话签名主密钥（空或 ≥ 32 字节） |
 | `ANGE_CHROME_POOL_ENABLED` | `true` | 否 | 是否启用多应用/多用户按需动态容器池（设为 `false` 并配合 `--profile legacy-single` 可回退旧单容器模式） |
 | `ANGE_CHROME_GATEWAY_CONTAINER` | `ange-chrome-gateway` | 否 | 网关容器名称，供宿主机挂载探测使用。仅在宿主机直接运行网关时显式设为空字符串，使用本地数据目录。 |

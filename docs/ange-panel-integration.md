@@ -29,7 +29,7 @@
 * **零二次密码**：用户在 `AnGe-Panel` 已登录的前提下，点击书签或云浏览器入口即可直达画面，无需再次输入 VNC/Selkies 密码。
 * **零长期密钥暴露**：浏览器前端永远接触不到 `ANGE_CHROME_API_SECRET` 与上游 `UPSTREAM_BASIC_PASS`；URL 中不出现任何长期 Token。
 * **源隔离（Origin Isolation）**：`AnGe-Chrome` 必须部署在独立子域名（或独立端口）上，与 `AnGe-Panel` 处于不同 Origin，防止云浏览器页面的任何异常脚本污染 `AnGe-Panel` 的会话 Cookie 或 `localStorage`。
-* **防开放代理与防爆破**：网关仅反代固定本机环回上游 `127.0.0.1:3000`，对管理接口与 Ticket 兑换入口实施 IP 级失败限流。
+* **防开放代理与防爆破**：网关仅反代固定本机环回上游 `127.0.0.1:3000`，对口令登录实施 IP 级失败限流。
 
 ### 2.2 30 秒一次性 Launch Ticket 免密联动时序
 
@@ -79,7 +79,7 @@ sequenceDiagram
 | **独立源会话 Cookie 规范** | Cookie 名 `ange_chrome_sid`；格式 `<base64(payload)>.<hmac_sha256>`（`payload` 含 `sid`、`operatorId`、`iat`、`exp`）；属性强制 `HttpOnly; SameSite=Lax; Path=/`，在 HTTPS 环境下强制开启 `Secure`（仅当明确配置开发模式 `INSECURE_COOKIE=true` 时才允许纯 HTTP 调试）；默认有效期 **12 小时**（可配），过期后引导回 `AnGe-Panel` 一键重新免密拉起。 |
 | **剥离 Ticket 防泄露** | `/launch?ticket=...` 绝不直接渲染包含外链或子资源的 HTML，而是立刻返回 `302 Found` 跳转 `/` 或 `/waking?req=...`，配合响应头 `Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`，确保 Ticket 不会残留在浏览器地址栏、收藏夹或 Referer 中。 |
 | **上游认证自动注入** | 网关向 `127.0.0.1:3000` 转发前强制覆盖 `Authorization: Basic ...` 请求头，并剥离客户端发来的 `ange_chrome_sid` Cookie，防止网关会话 Cookie 泄露给上游容器进程。 |
-| **防暴力破解与点击劫持** | 对 `/api/v1/*`（认证失败）与 `/launch`（无效 Ticket）按客户端真实 IP 实施滑动窗口限流（例如 5 分钟内失败 10 次锁定 10 分钟，返回 `429`）；所有页面默认附加 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`，禁止被第三方网页 iframe 嵌套劫持。 |
+| **防暴力破解与点击劫持** | 口令登录按 IP 限流，Bearer 认证失败和无效票据不会锁定 IP；所有页面默认附加 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`，禁止被第三方网页 iframe 嵌套劫持。 |
 | **独立运行模式（可选）** | 若用户在未部署 `AnGe-Panel` 时单独使用 `AnGe-Chrome`，可显式配置 `ANGE_CHROME_STANDALONE_PASSWORD_HASH`（bcrypt/argon2id）启用独立登录页签发同一套会话 Cookie；在 `AnGe-Panel` 联动模式下**默认关闭独立密码登录**，收窄攻击面。 |
 
 ---

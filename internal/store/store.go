@@ -657,18 +657,19 @@ func (e *InsufficientScopeError) Unwrap() error {
 }
 
 type persistedState struct {
-	SchemaVersion          int                        `json:"schemaVersion"`
-	UpdatedAt              int64                      `json:"updatedAt"`
-	AdminPasswordHash      string                     `json:"adminPasswordHash"`
-	PwdVer                 int64                      `json:"pwdVer"`
-	StandaloneLoginEnabled bool                       `json:"standaloneLoginEnabled"`
-	IgnoreEnvAPISecret     bool                       `json:"ignoreEnvApiSecret"`
-	Keys                   []APIKeyRecord             `json:"keys"`
-	Workspaces             map[string]WorkspaceRecord `json:"workspaces,omitempty"`
-	AppPolicies            map[string]AppPolicy       `json:"appPolicies,omitempty"`
-	PolicyRevisions        map[string]int64           `json:"policyRevisions,omitempty"`
-	Settings               RuntimeSettings            `json:"settings"`
-	Audit                  []AuditEntry               `json:"audit"`
+	SchemaVersion           int                        `json:"schemaVersion"`
+	UpdatedAt               int64                      `json:"updatedAt"`
+	AdminPasswordHash       string                     `json:"adminPasswordHash"`
+	PwdVer                  int64                      `json:"pwdVer"`
+	StandaloneLoginEnabled  bool                       `json:"standaloneLoginEnabled"`
+	IgnoreEnvAPISecret      bool                       `json:"ignoreEnvApiSecret"`
+	Keys                    []APIKeyRecord             `json:"keys"`
+	Workspaces              map[string]WorkspaceRecord `json:"workspaces,omitempty"`
+	DeletedWorkspaceCutoffs map[string]int64           `json:"deletedWorkspaceCutoffs,omitempty"`
+	AppPolicies             map[string]AppPolicy       `json:"appPolicies,omitempty"`
+	PolicyRevisions         map[string]int64           `json:"policyRevisions,omitempty"`
+	Settings                RuntimeSettings            `json:"settings"`
+	Audit                   []AuditEntry               `json:"audit"`
 }
 
 // Options configures Store initialization.
@@ -1629,8 +1630,9 @@ func (s *Store) DeleteAPIKey(id, ip string) error {
 		return ErrKeyNotFound
 	}
 	removed := s.state.Keys[idx]
-	prevKeys := append([]APIKeyRecord(nil), s.state.Keys...)
-	s.state.Keys = append(s.state.Keys[:idx], s.state.Keys[idx+1:]...)
+	previous := s.state
+	s.state.Keys = append(s.state.Keys[:idx:idx], s.state.Keys[idx+1:]...)
+	s.removeOrphanPolicyLocked(EffectiveKeyNamespace(removed.ID, removed.Namespace))
 	delete(s.keyHashRaw, id)
 
 	s.appendAuditLocked(
@@ -1641,7 +1643,8 @@ func (s *Store) DeleteAPIKey(id, ip string) error {
 		fmt.Sprintf("吊销并删除 API Key: %s (%s)", removed.Name, maskPrefixSuffix(removed.Prefix, removed.Suffix)),
 	)
 	if err := s.saveLocked(); err != nil {
-		s.state.Keys = prevKeys
+		s.state = previous
+		s.auditSeq--
 		s.rebuildHashCacheLocked()
 		return err
 	}
@@ -1729,7 +1732,7 @@ func (s *Store) SetIgnoreEnvAPISecret(ignore bool, ip string) error {
 }
 
 // VerifyBearerKey authenticates token in constant time against stored API keys (and .env master key if enabled),
-// checks enabled/expiry state, enforces all requiredScopes, and updates in-memory usage counters.
+// checks enabled/expiry state, and updates usage counters. All valid keys carry all browser scopes.
 func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string) (*VerifiedKey, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -1796,6 +1799,22 @@ func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string
 		IsEnv:     false,
 		Scopes:    append([]string(nil), AllScopes...),
 	}, nil
+}
+
+// ActiveIssuer checks a ticket or session issuer without unsealing the key or updating API usage.
+func (s *Store) ActiveIssuer(id, namespace string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if id == EnvMasterKeyID {
+		return !s.state.IgnoreEnvAPISecret && s.opts.EnvAPISecret != "" && namespace == EffectiveKeyNamespace(id, "")
+	}
+	i := s.findKeyIndexLocked(id)
+	if i < 0 {
+		return false
+	}
+	key := s.state.Keys[i]
+	return key.Enabled && (key.ExpiresAt == nil || s.opts.Now().Unix() < *key.ExpiresAt) &&
+		EffectiveKeyNamespace(id, key.Namespace) == namespace
 }
 
 // GetSettings returns a copy of current RuntimeSettings.

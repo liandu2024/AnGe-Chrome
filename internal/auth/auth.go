@@ -136,6 +136,7 @@ func NormalizeTheme(raw string) string {
 
 // Ticket represents a 30-second one-time launch ticket bound to a specific isolated workspace and UI mode.
 type Ticket struct {
+	IssuerKeyID   string
 	Token         string
 	TargetURL     string
 	TabID         string // Internal CDP target retained for a probe handoff.
@@ -157,6 +158,7 @@ type Ticket struct {
 
 // TicketOptions carries full parameters for IssueTicket.
 type TicketOptions struct {
+	IssuerKeyID   string
 	TargetURL     string
 	TabID         string // Internal CDP target retained for a probe handoff.
 	OperatorID    string
@@ -251,6 +253,7 @@ func (s *TicketStore) IssueTicket(opts TicketOptions) (Ticket, error) {
 		TargetURL:     opts.TargetURL,
 		TabID:         opts.TabID,
 		OperatorID:    opts.OperatorID,
+		IssuerKeyID:   opts.IssuerKeyID,
 		WorkspaceKey:  strings.TrimSpace(opts.WorkspaceKey),
 		Namespace:     strings.TrimSpace(opts.Namespace),
 		UserID:        strings.TrimSpace(opts.UserID),
@@ -308,6 +311,7 @@ func (s *TicketStore) purgeLocked(now time.Time) {
 
 // SessionClaims holds the signed payload of the independent-origin session cookie.
 type SessionClaims struct {
+	IssuerKeyID  string `json:"kid,omitempty"`
 	SID          string `json:"sid"`
 	OperatorID   string `json:"op,omitempty"`
 	WorkspaceKey string `json:"wk,omitempty"`
@@ -322,13 +326,16 @@ type SessionClaims struct {
 
 // SessionOptions carries workspace binding attributes when issuing a session cookie.
 type SessionOptions struct {
-	OperatorID     string
-	WorkspaceKey   string
-	Namespace      string
-	UserID         string
-	UIMode         string
-	Profile        string
-	CrossSiteEmbed bool
+	// Ticket-based sessions inherit the original authorization time for revocation checks.
+	AuthorizedAtNano int64
+	IssuerKeyID      string
+	OperatorID       string
+	WorkspaceKey     string
+	Namespace        string
+	UserID           string
+	UIMode           string
+	Profile          string
+	CrossSiteEmbed   bool
 }
 
 // SessionManager signs and verifies HMAC-SHA256 session cookies for remote desktop streaming.
@@ -384,6 +391,7 @@ func (m *SessionManager) IssueWorkspaceCookie(w http.ResponseWriter, r *http.Req
 	claims := SessionClaims{
 		SID:          base64.RawURLEncoding.EncodeToString(sidBytes[:]),
 		OperatorID:   opts.OperatorID,
+		IssuerKeyID:  opts.IssuerKeyID,
 		WorkspaceKey: strings.TrimSpace(opts.WorkspaceKey),
 		Namespace:    strings.TrimSpace(opts.Namespace),
 		UserID:       strings.TrimSpace(opts.UserID),
@@ -392,6 +400,10 @@ func (m *SessionManager) IssueWorkspaceCookie(w http.ResponseWriter, r *http.Req
 		IssuedAt:     now.Unix(),
 		IssuedAtNano: now.UnixNano(),
 		ExpiresAt:    now.Add(m.ttl).Unix(),
+	}
+	if opts.AuthorizedAtNano > 0 && opts.AuthorizedAtNano < claims.IssuedAtNano {
+		claims.IssuedAtNano = opts.AuthorizedAtNano
+		claims.IssuedAt = opts.AuthorizedAtNano / int64(time.Second)
 	}
 	rawJSON, err := json.Marshal(claims)
 	if err != nil {

@@ -86,6 +86,7 @@ type wakeFlight struct {
 }
 
 type reqTracker struct {
+	evicted   bool
 	last      WakeEvent
 	updatedAt time.Time
 	subs      map[chan WakeEvent]struct{}
@@ -421,6 +422,12 @@ func (m *Manager) finishPreStartedFlight(fl *wakeFlight) {
 		m.lastActiveAt = m.opts.Now()
 	}
 	m.flight = nil
+	// Subscribers without a known request follow the container flight, not a
+	// particular navigation. No request-specific completion will reach them.
+	if _, ok := m.requests[""]; ok {
+		m.publishReqLocked(m.synthesizeEventLocked(""))
+		delete(m.requests, "")
+	}
 	close(fl.done)
 	m.mu.Unlock()
 }
@@ -735,8 +742,11 @@ func (m *Manager) publishReqLocked(ev WakeEvent) {
 		if len(m.reqOrder) > 64 {
 			evictID := m.reqOrder[0]
 			m.reqOrder = m.reqOrder[1:]
-			if old, exists := m.requests[evictID]; exists && len(old.subs) == 0 {
-				delete(m.requests, evictID)
+			if old, exists := m.requests[evictID]; exists {
+				old.evicted = true
+				if len(old.subs) == 0 {
+					delete(m.requests, evictID)
+				}
 			}
 		}
 	}
@@ -768,18 +778,20 @@ func (m *Manager) SubscribeWake(reqID string) (WakeEvent, <-chan WakeEvent, func
 	ch := make(chan WakeEvent, 8)
 	tr, ok := m.requests[reqID]
 	if !ok {
-		// Synthesize snapshot from current manager state if reqID was unknown or evicted
+		// Never store arbitrary client-supplied IDs in the 64-entry history.
 		snap := m.synthesizeEventLocked(reqID)
-		if reqID == "" {
+		if m.flight == nil {
+			if snap.Stage != StageReady && snap.Stage != StageError {
+				snap.Stage, snap.Message = StageError, "唤醒请求已失效，请重试"
+			}
 			return snap, ch, func() {}
 		}
-		tr = &reqTracker{
-			last:      snap,
-			updatedAt: m.opts.Now(),
-			subs:      make(map[chan WakeEvent]struct{}),
+		reqID = ""
+		tr = m.requests[reqID]
+		if tr == nil {
+			tr = &reqTracker{last: m.synthesizeEventLocked(reqID), evicted: true, subs: make(map[chan WakeEvent]struct{})}
+			m.requests[reqID] = tr
 		}
-		m.requests[reqID] = tr
-		m.reqOrder = append(m.reqOrder, reqID)
 	}
 
 	tr.subs[ch] = struct{}{}
@@ -787,8 +799,11 @@ func (m *Manager) SubscribeWake(reqID string) (WakeEvent, <-chan WakeEvent, func
 	unsub := func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if cur, exists := m.requests[reqID]; exists {
+		if cur := m.requests[reqID]; cur == tr {
 			delete(cur.subs, ch)
+			if cur.evicted && len(cur.subs) == 0 {
+				delete(m.requests, reqID)
+			}
 		}
 	}
 	return initial, ch, unsub

@@ -102,7 +102,7 @@ function validateNamespaceInput(raw) {
   if (ns === 'standalone') {
     return { ok: false, message: t('keys.nsReserved') };
   }
-  if (!NAMESPACE_RE.test(ns)) {
+  if (!NAMESPACE_RE.test(ns) || ns.includes('..')) {
     return { ok: false, message: t('keys.nsInvalid') };
   }
   return { ok: true, value: ns };
@@ -292,8 +292,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       labelEl.textContent = '';
       copyRealBtn.hidden = true;
     }
-    const rev = selectedKey && revealedMap.get(selectedKey.id);
-    container.querySelector('#snippet-pre').textContent = buildSnippetText(rev ? rev.plain : '');
+    container.querySelector('#snippet-pre').textContent = buildSnippetText('');
   };
 
   const doRevealAndMaybeCopy = async (id, name, mode) => {
@@ -1876,10 +1875,14 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         });
         if (!ok) return;
         try {
-          await api.deleteKey(k.id);
+          const result = await api.deleteKey(k.id);
           revealedMap.delete(k.id);
           if (selectedKey && selectedKey.id === k.id) selectedKey = null;
-          showToast(t('keys.revokedKeyToast', { name: k.name }), 'ok');
+          if (result.failedWorkspaces > 0) {
+            showToast(t('keys.cleanupFailed', { n: result.failedWorkspaces }), 'err');
+          } else {
+            showToast(t('keys.revokedKeyToast', { name: k.name }), 'ok');
+          }
           await loadKeys();
         } catch (err) {
           showToast(err.message || t('keys.revokeKeyFail'), 'err');
@@ -2097,11 +2100,13 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
 
   container.querySelector('#snippet-copy-real').onclick = async () => {
     if (!selectedKey) return;
-    const cur = revealedMap.get(selectedKey.id);
+    const key = selectedKey;
+    const cur = revealedMap.get(key.id);
     let plain = cur && cur.expiresAtMs > Date.now() ? cur.plain : '';
     if (!plain) {
       try {
-        const res = await api.revealKey(selectedKey.id, 'copy');
+        const res = await api.revealKey(key.id, 'copy');
+        if (disposed || selectedKey?.id !== key.id) return;
         plain = res.key;
       } catch (err) {
         showToast(err.message || t('keys.getRealKeyFail'), 'err');

@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.2"
+	Version = "0.4.3"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -103,8 +103,9 @@ type Server struct {
 	aboutIcons    *aboutSiteIconResolver
 	extIcons      *extensionIconResolver
 
-	fontsMu      sync.Mutex
-	policySyncMu sync.Mutex
+	keyMutationMu sync.Mutex
+	fontsMu       sync.Mutex
+	policySyncMu  sync.Mutex
 
 	wsTabsMu sync.Mutex
 	wsTabs   map[string]*tabRegistry
@@ -497,7 +498,9 @@ func (s *Server) runtimeForSession(claims *auth.SessionClaims) (*workspaceRuntim
 			uiMode = pol.DefaultUIMode
 		}
 		if s.store != nil && id.WorkspaceKey != "" {
-			_, _ = s.store.EnsureWorkspace(id, uiMode)
+			if _, err := s.store.EnsureWorkspace(id, uiMode); err != nil {
+				return nil, err
+			}
 		}
 	} else if !pol.AllowClientUIModeOverride {
 		uiMode = pol.DefaultUIMode
@@ -713,7 +716,12 @@ func (s *Server) triggerWorkspaceWake(ctx context.Context, id store.WorkspaceIde
 	}
 
 	if id.WorkspaceKey != "" {
-		_, _ = s.store.EnsureWorkspace(id, uiMode)
+		if _, err := s.store.EnsureWorkspace(id, uiMode); err != nil {
+			if preTabs != nil {
+				preTabs.ClearPendingWakeURL(targetURL)
+			}
+			return nil, "", lifecycle.StateSleeping, err
+		}
 	}
 	rt, err := s.resolveWorkspaceRuntime(id, uiMode)
 	if err != nil {
@@ -795,7 +803,12 @@ func (s *Server) ensureWorkspaceAwake(ctx context.Context, id store.WorkspaceIde
 	}
 
 	if id.WorkspaceKey != "" {
-		_, _ = s.store.EnsureWorkspace(id, uiMode)
+		if _, err := s.store.EnsureWorkspace(id, uiMode); err != nil {
+			if preTabs != nil {
+				preTabs.ClearPendingWakeURL(targetURL)
+			}
+			return nil, err
+		}
 	}
 	rt, err := s.resolveWorkspaceRuntime(id, uiMode)
 	if err != nil {
@@ -816,6 +829,28 @@ func (s *Server) ensureWorkspaceAwake(ctx context.Context, id store.WorkspaceIde
 	s.ensureWorkspaceStandardWindowReady(ctx, rt)
 	s.syncRuntimeSingleTabMode(ctx, rt)
 	return rt, nil
+}
+
+func (s *Server) streamContext(r *http.Request, key string, claims *auth.SessionClaims) context.Context {
+	ctx := proxy.WithWorkspaceKey(r.Context(), key)
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return ctx
+	}
+	return proxy.WithStreamCheck(ctx, func() bool {
+		return (claims.IssuerKeyID == "" || s.store.ActiveIssuer(claims.IssuerKeyID, claims.Namespace)) &&
+			!s.store.IsWorkspaceSessionRevoked(key, claims.IssuedAt, claims.IssuedAtNano)
+	})
+}
+
+func (s *Server) closeInvalidStreams() {
+	if s.px != nil {
+		s.px.CloseInvalidWS()
+	}
+	if s.pool != nil {
+		for _, inst := range s.pool.RunningInstances() {
+			inst.Proxy.CloseInvalidWS()
+		}
+	}
 }
 
 func (s *Server) closeWorkspaceWebSockets(workspaceKey string) int {
@@ -843,7 +878,8 @@ func (s *Server) verifyBrowserSession(w http.ResponseWriter, r *http.Request) (*
 	if wsKey == "" && claims.Namespace != "" && claims.UserID != "" {
 		wsKey = claims.Namespace + "/" + claims.UserID
 	}
-	if wsKey != "" && s.store.IsWorkspaceSessionRevoked(wsKey, claims.IssuedAt, claims.IssuedAtNano) {
+	if (claims.IssuerKeyID != "" && !s.store.ActiveIssuer(claims.IssuerKeyID, claims.Namespace)) ||
+		s.store.IsWorkspaceSessionRevoked(wsKey, claims.IssuedAt, claims.IssuedAtNano) {
 		if w != nil {
 			s.sess.ClearCookie(w, r)
 		}
@@ -1725,7 +1761,10 @@ func (s *Server) handleAPITickets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.syncNamespaceChromePolicy(wsID.Namespace)
-	_, _ = s.store.EnsureWorkspaceWithMeta(wsID, uiMode, sourceName, cleanUserName)
+	if _, err := s.store.EnsureWorkspaceWithMeta(wsID, uiMode, sourceName, cleanUserName); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_save_failed"})
+		return
+	}
 	rt, err := s.resolveWorkspaceRuntime(wsID, uiMode)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_init_failed", "message": err.Error()})
@@ -1792,6 +1831,7 @@ func (s *Server) handleAPITickets(w http.ResponseWriter, r *http.Request) {
 	cleanLang := sanitizeShellLang(body.Lang)
 	cleanTheme := auth.NormalizeTheme(body.Theme)
 	tk, err := s.tickets.IssueTicket(auth.TicketOptions{
+		IssuerKeyID:   vk.ID,
 		TargetURL:     cleanURL,
 		OperatorID:    operator,
 		WorkspaceKey:  wsID.WorkspaceKey,
@@ -2098,7 +2138,10 @@ func (s *Server) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.syncNamespaceChromePolicy(wsID.Namespace)
-	_, _ = s.store.EnsureWorkspace(wsID, uiMode)
+	if _, err := s.store.EnsureWorkspace(wsID, uiMode); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_save_failed"})
+		return
+	}
 	rt, err := s.resolveWorkspaceRuntime(wsID, uiMode)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_init_failed", "message": err.Error()})
@@ -2333,12 +2376,12 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 
 	var keptTabID string
 	res, err := rt.cdp.Probe(probeCtx, cdp.ProbeOptions{
-		URL:            cleanURL,
-		WaitMs:         waitMs,
-		Screenshot:     body.Screenshot,
-		ProxyServer:    cleanProxy,
-		KeepTab:        body.KeepTab,
-		SingleTabMode:  pol.SingleTabMode,
+		URL:           cleanURL,
+		WaitMs:        waitMs,
+		Screenshot:    body.Screenshot,
+		ProxyServer:   cleanProxy,
+		KeepTab:       body.KeepTab,
+		SingleTabMode: pol.SingleTabMode,
 		OnKeepTab: func(id string) {
 			keptTabID = id
 			if rt.tabs != nil && uiMode == store.UIModeImmersive {
@@ -2368,7 +2411,12 @@ func (s *Server) executeProbeRequest(w http.ResponseWriter, r *http.Request, wsI
 			// Inspectors without target notifications can still match the requested URL.
 			fallbackURL = cleanURL
 		}
+		var issuer string
+		if vk := verifiedCallerFromCtx(r.Context()); vk != nil {
+			issuer = vk.ID
+		}
 		tk, tkErr := s.tickets.IssueTicket(auth.TicketOptions{
+			IssuerKeyID:  issuer,
 			TabID:        keptTabID,
 			TargetURL:    fallbackURL,
 			OperatorID:   caller,
@@ -2424,6 +2472,12 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	} else if s.pool != nil {
 		wsID = store.StandaloneWorkspace()
 	}
+	if (tk.WorkspaceKey != "" && tk.WorkspaceKey != wsID.WorkspaceKey) ||
+		(tk.IssuerKeyID != "" && !s.store.ActiveIssuer(tk.IssuerKeyID, wsID.Namespace)) ||
+		s.store.IsWorkspaceSessionRevoked(wsID.WorkspaceKey, tk.IssuedAt, tk.IssuedAtNano) {
+		s.redirectBrowser(w, r, "/error?code=ticket_invalid", http.StatusFound)
+		return
+	}
 	pol := s.effectivePolicy(wsID.Namespace)
 	crossSiteEmbed := s.applyNamespaceFrameAncestorsHeader(w, wsID.Namespace)
 
@@ -2445,13 +2499,15 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	// Overwrite session cookie seamlessly so account switching on the same browser immediately enters the new user's workspace.
 	if _, err := s.sess.IssueWorkspaceCookie(w, r, auth.SessionOptions{
-		OperatorID:     tk.OperatorID,
-		WorkspaceKey:   wsID.WorkspaceKey,
-		Namespace:      wsID.Namespace,
-		UserID:         wsID.UserID,
-		UIMode:         uiMode,
-		Profile:        normalizeSessionProfile(tk.Profile),
-		CrossSiteEmbed: crossSiteEmbed,
+		IssuerKeyID:      tk.IssuerKeyID,
+		AuthorizedAtNano: tk.IssuedAtNano,
+		OperatorID:       tk.OperatorID,
+		WorkspaceKey:     wsID.WorkspaceKey,
+		Namespace:        wsID.Namespace,
+		UserID:           wsID.UserID,
+		UIMode:           uiMode,
+		Profile:          normalizeSessionProfile(tk.Profile),
+		CrossSiteEmbed:   crossSiteEmbed,
 	}); err != nil {
 		s.redirectBrowser(w, r, "/error?code=session_required", http.StatusFound)
 		return
@@ -2697,7 +2753,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_ui_mode", "message": err.Error()})
 			return
 		}
-		_, _ = s.store.EnsureWorkspace(wsID, uiMode)
+		if _, err := s.store.EnsureWorkspace(wsID, uiMode); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_save_failed"})
+			return
+		}
 
 		if _, err := s.sess.IssueWorkspaceCookie(w, r, auth.SessionOptions{
 			OperatorID:   "standalone",
@@ -2858,7 +2917,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if s.proxyBridge != nil {
 		s.proxyBridge.Touch(rt.id.Namespace)
 	}
-	taggedReq := r.WithContext(proxy.WithWorkspaceKey(r.Context(), rt.id.WorkspaceKey))
+	taggedReq := r.WithContext(s.streamContext(r, rt.id.WorkspaceKey, claims))
 	rt.px.ServeHTTP(w, taggedReq)
 }
 

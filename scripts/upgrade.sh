@@ -356,20 +356,20 @@ sync_compose_template() {
     return 1
   fi
 
-  local tmp_compose="${COMPOSE_FILE}.new.$$"
+  local tmp_compose tmp_backup
+  tmp_compose="$(mktemp "${COMPOSE_FILE}.new.XXXXXXXX")" || return 1
   local fetched=0
 
   # 1. If running inside a git repository checkout with deploy/docker-compose.yml, sync local repo copy if different.
   if [[ -d "${INSTALL_DIR}/.git" && -f "${REPO_COMPOSE_OVERRIDE:-}" ]]; then
-    cp "${REPO_COMPOSE_OVERRIDE}" "$tmp_compose"
-    fetched=1
+    if cp "${REPO_COMPOSE_OVERRIDE}" "$tmp_compose"; then fetched=1; fi
   elif [[ -d "${SCRIPT_DIR}/../.git" && -f "${SCRIPT_DIR}/../deploy/docker-compose.yml" ]]; then
     local src_compose
     src_compose="$(cd "${SCRIPT_DIR}/../deploy" && pwd)/docker-compose.yml"
     if [[ "$src_compose" != "$COMPOSE_FILE" ]]; then
-      cp "$src_compose" "$tmp_compose"
-      fetched=1
+      if cp "$src_compose" "$tmp_compose"; then fetched=1; fi
     else
+      rm -f "$tmp_compose"
       return 1
     fi
   else
@@ -402,9 +402,16 @@ sync_compose_template() {
     return 1
   fi
 
-  cp "$COMPOSE_FILE" "${COMPOSE_FILE}.bak"
-  mv "$tmp_compose" "$COMPOSE_FILE"
-  chmod 644 "$COMPOSE_FILE"
+  # This function runs in an if condition. Check errors explicitly even with set -e.
+  if ! tmp_backup="$(mktemp "${COMPOSE_FILE}.bak.XXXXXXXX")" ||
+     ! cp "$COMPOSE_FILE" "$tmp_backup" ||
+     ! mv "$tmp_backup" "${COMPOSE_FILE}.bak" ||
+     ! chmod 644 "$tmp_compose" ||
+     ! mv "$tmp_compose" "$COMPOSE_FILE"; then
+    rm -f "$tmp_compose" "${tmp_backup:-}"
+    log_err "Failed to back up or replace the Compose template"
+    exit 1
+  fi
   log_info "Updated ${COMPOSE_FILE} (previous version backed up to ${COMPOSE_FILE}.bak)."
   return 0
 }

@@ -234,11 +234,15 @@ func (s *Server) prepareEmbedAndFrameHeaders(w http.ResponseWriter, r *http.Requ
 			return nil, false
 		}
 
-		_, _ = s.store.EnsureWorkspace(wsID, uiMode)
+		if _, err := s.store.EnsureWorkspace(wsID, uiMode); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace_save_failed"})
+			return nil, false
+		}
 
 		now := time.Now()
 		embedProf := normalizeSessionProfile(r.Header.Get("X-AnGe-Embed-Profile"))
 		claims := &auth.SessionClaims{
+			IssuerKeyID:  vk.ID,
 			SID:          "embed:" + vk.ID + ":" + wsID.WorkspaceKey,
 			OperatorID:   wsID.UserID,
 			WorkspaceKey: wsID.WorkspaceKey,

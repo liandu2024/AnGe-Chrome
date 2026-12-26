@@ -523,6 +523,39 @@ func TestMultiWorkspaceIsolationUIModeSessionRevokeAndCapacity(t *testing.T) {
 		t.Fatalf("wsA echo = %q err=%v", lineA, err)
 	}
 
+	// An additional issuer for the same user must be independently revocable.
+	shared, token, err := st.CreateAPIKey(store.CreateKeyInput{Name: "shared", Namespace: "ange-panel"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func() string {
+		t.Helper()
+		code, ticket := postAPI(token, "/api/v1/tickets", map[string]any{"userId": "user:1", "uiMode": "immersive", "wakeNow": false})
+		if code != http.StatusOK {
+			t.Fatalf("shared ticket: %d", code)
+		}
+		return ticket["launchPath"].(string)
+	}
+	sharedJar, _ := cookiejar.New(nil)
+	redeemTicket(sharedJar, issue())
+	conn, reader, _ := openWS(sharedJar)
+	defer conn.Close()
+	pending := issue()
+	if err := st.DeleteAPIKey(shared.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	srv.closeInvalidStreams()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("revoked stream not closed: %v", err)
+	}
+	if loc := redeemTicket(sharedJar, pending).Header.Get("Location"); loc != "/error?code=ticket_invalid" {
+		t.Fatalf("revoked ticket redirect: %s", loc)
+	}
+	if loc := redeemTicket(sharedJar, "/").Header.Get("Location"); !strings.Contains(loc, "session_required") {
+		t.Fatalf("revoked cookie redirect: %s", loc)
+	}
+
 	// 5. Capacity reached protection: both 2/2 active slots now have activeWs == 1!
 	// Waking a 3rd workspace (ange-panel/user:2) must return HTTP 429 capacity_reached!
 	codeCap, capBody := postAPI(panelToken, "/api/v1/tickets", map[string]any{

@@ -205,7 +205,6 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 
 	vk := verifiedCallerFromCtx(r.Context())
 	ns := vk.EffectiveNamespace()
-	pol := s.effectivePolicy(ns)
 
 	upstreamURL, redactedUpstream, err := cdp.ValidateWorkspaceUpstreamProxy(body.ProxyServer, nil)
 	if err != nil {
@@ -236,6 +235,15 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Verification can block on the upstream. Recheck the issuer and policy
+	// before committing a binding, serialized with key revocation.
+	s.keyMutationMu.Lock()
+	defer s.keyMutationMu.Unlock()
+	if !s.store.ActiveIssuer(vk.ID, ns) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	pol := s.effectivePolicy(ns)
 	if body.AllowPrivate && !pol.AllowPrivateURLs {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"ok":      false,
@@ -248,7 +256,7 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 
 	var ttl time.Duration
 	if body.TTLSec > 0 {
-		ttl = time.Duration(body.TTLSec) * time.Second
+		ttl = time.Duration(min(body.TTLSec, int(proxybridge.MaxLeaseTTL/time.Second))) * time.Second
 	}
 	localProxy, expSec, changed, err := s.proxyBridge.BindOrRenew(ns, upstreamURL, ttl, effectiveAllowPrivate)
 	if err != nil {
@@ -261,7 +269,12 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 	}
 
 	if changed {
-		_ = s.syncNamespaceChromePolicy(ns)
+		if err := s.syncNamespaceChromePolicy(ns); err != nil {
+			s.proxyBridge.Unbind(ns)
+			_ = s.syncNamespaceChromePolicy(ns)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "proxy_policy_sync_failed"})
+			return
+		}
 
 		// Best-effort flush browser network cache if the target workspace is currently READY (never triggers wake).
 		if rt, snap, rtErr := s.primaryStatusForCaller(vk, firstNonEmptyString(body.UserID, body.OperatorID)); rtErr == nil && snap.State == lifecycle.StateReady && rt != nil && rt.cdp != nil {
@@ -305,8 +318,17 @@ func (s *Server) handleAPIWorkspacesProxyDelete(w http.ResponseWriter, r *http.R
 
 	vk := verifiedCallerFromCtx(r.Context())
 	ns := vk.EffectiveNamespace()
+	s.keyMutationMu.Lock()
+	defer s.keyMutationMu.Unlock()
+	if !s.store.ActiveIssuer(vk.ID, ns) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
 	wasBound := s.proxyBridge.Unbind(ns)
-	_ = s.syncNamespaceChromePolicy(ns)
+	if err := s.syncNamespaceChromePolicy(ns); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "proxy_policy_sync_failed"})
+		return
+	}
 
 	if wasBound {
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)

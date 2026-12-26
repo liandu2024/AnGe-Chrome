@@ -189,10 +189,10 @@ func computeEmbedHMAC(secret, prefix, tsRaw, userID string) []byte {
 
 // VerifyEmbedHMAC authenticates an X-AnGe-Embed-* request in constant time over active API keys
 // (and the .env master secret when enabled) using HMAC-SHA256(plainKey, prefix + "\n" + ts + "\n" + userId).
-// By default it requires ScopeBrowserLaunch when requiredScopes is empty.
+// Valid keys carry all browser scopes. Keep the parameter for compatibility.
 func (s *Store) VerifyEmbedHMAC(
 	prefix, tsRaw, userID, keyIDHint, sigRaw, clientIP string,
-	requiredScopes ...string,
+	_ ...string,
 ) (*VerifiedKey, error) {
 	cleanPrefix, err := ValidateEmbedPrefix(prefix)
 	if err != nil {
@@ -225,18 +225,12 @@ func (s *Store) VerifyEmbedHMAC(
 		return nil, ErrInvalidEmbedAuth
 	}
 
-	if len(requiredScopes) == 0 {
-		requiredScopes = []string{ScopeBrowserLaunch}
-	}
 	hint := strings.TrimSpace(keyIDHint)
 
 	type keyCandidate struct {
 		id           string
-		name         string
-		caller       string
 		namespace    string
 		sealedSecret string
-		scopes       []string
 	}
 
 	s.mu.RLock()
@@ -265,11 +259,8 @@ func (s *Store) VerifyEmbedHMAC(
 		}
 		candidates = append(candidates, keyCandidate{
 			id:           rec.ID,
-			name:         rec.Name,
-			caller:       rec.Caller,
 			namespace:    rec.Namespace,
 			sealedSecret: rec.SealedSecret,
-			scopes:       append([]string(nil), rec.Scopes...),
 		})
 	}
 	s.mu.RUnlock()
@@ -299,6 +290,10 @@ func (s *Store) VerifyEmbedHMAC(
 
 	if envMatched {
 		s.mu.Lock()
+		if s.state.IgnoreEnvAPISecret || s.opts.EnvAPISecret != envSecret {
+			s.mu.Unlock()
+			return nil, ErrInvalidEmbedAuth
+		}
 		s.envUseCount++
 		s.envLastUsed = nowUnix
 		s.envLastIP = clientIP
@@ -318,23 +313,28 @@ func (s *Store) VerifyEmbedHMAC(
 	}
 
 	s.mu.Lock()
-	for i := range s.state.Keys {
-		if s.state.Keys[i].ID == matched.id {
-			s.state.Keys[i].UseCount++
-			if nowUnix-s.state.Keys[i].LastUsedAt >= 30 || s.state.Keys[i].LastUsedIP != clientIP {
-				s.state.Keys[i].LastUsedAt = nowUnix
-				s.state.Keys[i].LastUsedIP = clientIP
-				s.dirty = true
-			}
-			break
-		}
+	defer s.mu.Unlock()
+	// A concurrent key change can invalidate the snapshot during verification.
+	idx := s.findKeyIndexLocked(matched.id)
+	if idx < 0 {
+		return nil, ErrInvalidEmbedAuth
 	}
-	s.mu.Unlock()
+	rec := &s.state.Keys[idx]
+	nowUnix = s.opts.Now().Unix()
+	if !rec.Enabled || rec.Namespace != matched.namespace || (rec.ExpiresAt != nil && nowUnix >= *rec.ExpiresAt) {
+		return nil, ErrInvalidEmbedAuth
+	}
+	rec.UseCount++
+	if nowUnix-rec.LastUsedAt >= 30 || rec.LastUsedIP != clientIP {
+		rec.LastUsedAt = nowUnix
+		rec.LastUsedIP = clientIP
+	}
+	s.dirty = true
 
 	return &VerifiedKey{
 		ID:        matched.id,
-		Name:      matched.name,
-		Caller:    matched.caller,
+		Name:      rec.Name,
+		Caller:    rec.Caller,
 		Namespace: matched.namespace,
 		IsEnv:     false,
 		Scopes:    append([]string(nil), AllScopes...),

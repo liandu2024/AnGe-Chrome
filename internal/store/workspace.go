@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -121,8 +123,8 @@ func ValidateNamespace(raw string) (string, error) {
 	if ns == StandaloneNamespace {
 		return "", fmt.Errorf("%w: %w: namespace %q is reserved", ErrInvalidKeyInput, ErrInvalidNamespace, StandaloneNamespace)
 	}
-	if !namespacePattern.MatchString(ns) {
-		return "", fmt.Errorf("%w: %w: must match ^[a-z0-9][a-z0-9._-]{0,31}$", ErrInvalidKeyInput, ErrInvalidNamespace)
+	if strings.Contains(ns, "..") || !namespacePattern.MatchString(ns) {
+		return "", fmt.Errorf("%w: %w: must match ^[a-z0-9][a-z0-9._-]{0,31}$ and exclude consecutive dots", ErrInvalidKeyInput, ErrInvalidNamespace)
 	}
 	return ns, nil
 }
@@ -291,9 +293,7 @@ func DeriveWorkspaceIdentity(namespace, rawUserID string) (WorkspaceIdentity, er
 	}
 
 	wsKey := ns + "/" + cleanUser
-	sum := sha256.Sum256([]byte(wsKey))
-	hex16 := hex.EncodeToString(sum[:8]) // First 16 lowercase hex chars of sha256(workspaceKey)
-	slug := "u-" + hex16
+	slug := workspaceSlug(wsKey)
 	containerName := "ange-chrome-" + slug // e.g. "ange-chrome-u-a1b2c3d4e5f67890"
 	return WorkspaceIdentity{
 		WorkspaceKey:  wsKey,
@@ -302,6 +302,12 @@ func DeriveWorkspaceIdentity(namespace, rawUserID string) (WorkspaceIdentity, er
 		Slug:          slug,
 		ContainerName: containerName,
 	}, nil
+}
+
+func workspaceSlug(wsKey string) string {
+	sum := sha256.Sum256([]byte(wsKey))
+	hex16 := hex.EncodeToString(sum[:8]) // First 16 lowercase hex chars of sha256(workspaceKey)
+	return "u-" + hex16
 }
 
 // HostConfigDir returns the host bind-mount source directory for a workspace's persistent Chrome /config volume.
@@ -346,6 +352,7 @@ func (s *Store) EnsureWorkspaceWithMeta(id WorkspaceIdentity, uiMode, sourceName
 	}
 	nowUnix := s.opts.Now().Unix()
 	rec, exists := s.state.Workspaces[id.WorkspaceKey]
+	previous := rec
 	modeChanged := exists && rec.UIMode != cleanMode
 	metaChanged := false
 	if !exists {
@@ -380,9 +387,24 @@ func (s *Store) EnsureWorkspaceWithMeta(id WorkspaceIdentity, uiMode, sourceName
 			metaChanged = true
 		}
 	}
+	if !exists {
+		rec.RevokedBeforeNano = s.state.DeletedWorkspaceCutoffs[id.Slug]
+		rec.RevokedBefore = rec.RevokedBeforeNano / int64(time.Second)
+		delete(s.state.DeletedWorkspaceCutoffs, id.Slug)
+	}
 	s.state.Workspaces[id.WorkspaceKey] = rec
 	if (!exists || modeChanged || metaChanged) && !s.opts.Stateless {
-		_ = s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			if exists {
+				s.state.Workspaces[id.WorkspaceKey] = previous
+			} else {
+				delete(s.state.Workspaces, id.WorkspaceKey)
+				if rec.RevokedBeforeNano != 0 {
+					s.state.DeletedWorkspaceCutoffs[id.Slug] = rec.RevokedBeforeNano
+				}
+			}
+			return WorkspaceRecord{}, err
+		}
 	} else {
 		s.dirty = true
 	}
@@ -643,6 +665,22 @@ func (s *Store) WorkspacesByNamespace(namespace string) []WorkspaceIdentity {
 	return out
 }
 
+// Copy only on deletion, so a failed save can restore the previous state.
+func (s *Store) removeOrphanPolicyLocked(ns string) {
+	if ns == "" || s.isNamespaceReferencedLocked(ns) {
+		return
+	}
+	for _, rec := range s.state.Workspaces {
+		if rec.Namespace == ns {
+			return
+		}
+	}
+	s.state.AppPolicies = maps.Clone(s.state.AppPolicies)
+	s.state.PolicyRevisions = maps.Clone(s.state.PolicyRevisions)
+	delete(s.state.AppPolicies, ns)
+	delete(s.state.PolicyRevisions, ns)
+}
+
 // DeleteWorkspace permanently removes a non-standalone WorkspaceRecord (and orphaned namespace AppPolicy when unreferenced).
 func (s *Store) DeleteWorkspace(workspaceKey, ip, reason string) (bool, error) {
 	cleanKey := strings.TrimSpace(workspaceKey)
@@ -659,38 +697,21 @@ func (s *Store) DeleteWorkspace(workspaceKey, ip, reason string) (bool, error) {
 	if s.opts.Stateless {
 		return false, ErrStatelessReadOnly
 	}
-	var existed bool
-	var ns string
-	if s.state.Workspaces != nil {
-		if rec, ok := s.state.Workspaces[cleanKey]; ok {
-			existed = true
-			ns = rec.Namespace
-			delete(s.state.Workspaces, cleanKey)
-		}
+	rec, existed := s.state.Workspaces[cleanKey]
+	if !existed {
+		return false, nil
 	}
-	if ns == "" {
-		if idx := strings.IndexByte(cleanKey, '/'); idx > 0 {
-			ns = cleanKey[:idx]
-		}
+	// Keep the revocation boundary separate from the deleted display record.
+	// Use the deterministic slug so this index contains no user names.
+	prev := s.state
+	s.state.Workspaces = maps.Clone(prev.Workspaces)
+	s.state.DeletedWorkspaceCutoffs = maps.Clone(prev.DeletedWorkspaceCutoffs)
+	if s.state.DeletedWorkspaceCutoffs == nil {
+		s.state.DeletedWorkspaceCutoffs = make(map[string]int64)
 	}
-
-	if ns != "" && ns != StandaloneNamespace && !s.isNamespaceReferencedLocked(ns) {
-		hasOtherWS := false
-		for _, rec := range s.state.Workspaces {
-			if rec.Namespace == ns {
-				hasOtherWS = true
-				break
-			}
-		}
-		if !hasOtherWS {
-			if s.state.AppPolicies != nil {
-				delete(s.state.AppPolicies, ns)
-			}
-			if s.state.PolicyRevisions != nil {
-				delete(s.state.PolicyRevisions, ns)
-			}
-		}
-	}
+	s.state.DeletedWorkspaceCutoffs[rec.Slug] = max(s.opts.Now().UnixNano()+1, rec.RevokedBeforeNano)
+	delete(s.state.Workspaces, cleanKey)
+	s.removeOrphanPolicyLocked(rec.Namespace)
 
 	detail := "删除隔离工作区 " + cleanKey
 	if strings.TrimSpace(reason) != "" {
@@ -698,7 +719,9 @@ func (s *Store) DeleteWorkspace(workspaceKey, ip, reason string) (bool, error) {
 	}
 	s.appendAuditLocked("WORKSPACE_DELETE", AuditCategoryControl, "管理员 Web 会话", ip, detail)
 	if err := s.saveLocked(); err != nil {
-		return existed, err
+		s.state = prev
+		s.auditSeq--
+		return false, err
 	}
 	return existed, nil
 }
@@ -746,6 +769,7 @@ func (s *Store) RevokeWorkspaceSessions(id WorkspaceIdentity) (WorkspaceRecord, 
 	revNano := now.UnixNano() + 1
 
 	rec, exists := s.state.Workspaces[id.WorkspaceKey]
+	previous := rec
 	if !exists {
 		defaultMode := UIModeStandard
 		if s.state.Settings.DefaultUIMode == UIModeImmersive && !s.state.Settings.ImmersiveShellDisabled {
@@ -762,6 +786,7 @@ func (s *Store) RevokeWorkspaceSessions(id WorkspaceIdentity) (WorkspaceRecord, 
 			CreatedAt:     nowSec,
 		}
 	}
+	revNano = max(revNano, s.state.DeletedWorkspaceCutoffs[id.Slug])
 	if revNano <= rec.RevokedBeforeNano {
 		revNano = rec.RevokedBeforeNano + 1
 	}
@@ -774,6 +799,11 @@ func (s *Store) RevokeWorkspaceSessions(id WorkspaceIdentity) (WorkspaceRecord, 
 
 	if !s.opts.Stateless {
 		if err := s.saveLocked(); err != nil {
+			if exists {
+				s.state.Workspaces[id.WorkspaceKey] = previous
+			} else {
+				delete(s.state.Workspaces, id.WorkspaceKey)
+			}
 			return WorkspaceRecord{}, err
 		}
 	}
@@ -788,12 +818,17 @@ func (s *Store) IsWorkspaceSessionRevoked(workspaceKey string, issuedAtSec, issu
 	}
 	s.mu.RLock()
 	rec, ok := s.state.Workspaces[workspaceKey]
+	if !ok && len(s.state.DeletedWorkspaceCutoffs) != 0 {
+		rec.RevokedBeforeNano = s.state.DeletedWorkspaceCutoffs[workspaceSlug(workspaceKey)]
+		rec.RevokedBefore = rec.RevokedBeforeNano / int64(time.Second)
+	}
 	s.mu.RUnlock()
-	if !ok || (rec.RevokedBefore <= 0 && rec.RevokedBeforeNano <= 0) {
+	if rec.RevokedBefore <= 0 && rec.RevokedBeforeNano <= 0 {
 		return false
 	}
 	if issuedAtNano > 0 && rec.RevokedBeforeNano > 0 {
 		return issuedAtNano < rec.RevokedBeforeNano
 	}
-	return issuedAtSec < rec.RevokedBefore
+	// Legacy cookies without nanoseconds cannot be ordered within the revocation second.
+	return issuedAtSec <= rec.RevokedBefore
 }

@@ -78,8 +78,10 @@
       top: 20px;
       left: 50%;
       transform: translateX(-50%) translateY(-16px);
-      background: var(--toast-bg);
-      color: var(--toast-fg);
+      background: #15803d;
+      cursor: pointer;
+      overflow-wrap: anywhere;
+      color: #fff;
       border: 1px solid var(--border);
       border-radius: var(--r-sm);
       padding: 10px 16px;
@@ -100,8 +102,7 @@
       transform: translateX(-50%) translateY(0);
       pointer-events: auto;
     }
-    .toast-bar.error svg { color: var(--danger); }
-    .toast-bar.ok svg { color: var(--accent); }
+    .toast-bar.error { background: #b91c1c; }
     .card {
       width: 100%;
       max-width: 420px;
@@ -247,7 +248,7 @@
     <h1>进入独立云端浏览器</h1>
     <p class="subtitle">验证访问口令后将自动唤醒容器并建立加密会话。</p>
 
-    <form id="loginForm" autocomplete="off">
+    <form novalidate id="loginForm" autocomplete="off">
       <div class="field">
         <label for="passwordInput">独立访问口令</label>
         <div class="input-group">
@@ -303,6 +304,10 @@
       const form = document.getElementById("loginForm");
 
       let toastTimer = null;
+      toast.addEventListener("click", function () {
+        clearTimeout(toastTimer);
+        toast.classList.remove("visible");
+      });
       function showToast(msg, isError) {
         toastText.textContent = msg;
         toast.classList.toggle("error", !!isError);
@@ -311,7 +316,7 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(function () {
           toast.classList.remove("visible");
-        }, 3600);
+        }, 3000);
       }
 
       const params = new URLSearchParams(window.location.search);

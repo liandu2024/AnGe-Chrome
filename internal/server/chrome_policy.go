@@ -61,7 +61,7 @@ func (s *Server) syncNamespaceChromePolicy(namespace string) error {
 	}
 	// In legacy single-container mode (s.pool == nil), the single browser container reads <baseDir>/ange-chrome.json directly.
 	if s.pool == nil {
-		_ = syncChromeManagedPolicyWithProxy(baseDir, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy)
+		return syncChromeManagedPolicyWithProxy(baseDir, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy)
 	}
 	return nil
 }

@@ -29,12 +29,20 @@ type trackedWS struct {
 	client       net.Conn
 	upstream     net.Conn
 	workspaceKey string
+	valid        func() bool
 }
 
 const maxHTMLInjectBytes = 2 << 20 // 2 MiB
 
 type ctxKeyOrigRequest struct{}
 type ctxKeyWorkspace struct{}
+type ctxKeyStreamCheck struct{}
+
+// WithStreamCheck allows revocation to cover upgrades that are still handshaking.
+func WithStreamCheck(ctx context.Context, valid func() bool) context.Context {
+	return context.WithValue(ctx, ctxKeyStreamCheck{}, valid)
+}
+
 type ctxKeyImmersiveStream struct{}
 
 // WithWorkspaceKey tags an incoming HTTP/WebSocket request context with its authenticated workspaceKey
@@ -139,7 +147,7 @@ func New(drv driver.BrowserDriver, hooks Hooks) (*Handler, error) {
 				pr.Out.Header.Del("Accept-Encoding")
 				pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), ctxKeyOrigRequest{}, pr.In))
 			}
-			StripGatewayCookie(pr.Out)
+			stripGatewayHeaders(pr.Out)
 			drv.InjectUpstreamAuth(pr.Out)
 		},
 		ModifyResponse: h.modifyResponse,
@@ -356,6 +364,22 @@ func (h *Handler) CloseWorkspaceWS(workspaceKey string) int {
 	return len(list)
 }
 
+// CloseInvalidWS checks each stream outside the connection registry lock.
+func (h *Handler) CloseInvalidWS() {
+	h.mu.Lock()
+	list := make([]*trackedWS, 0, len(h.wsConns))
+	for c := range h.wsConns {
+		list = append(list, c)
+	}
+	h.mu.Unlock()
+	for _, c := range list {
+		if c.valid != nil && !c.valid() {
+			_ = c.client.Close()
+			_ = c.upstream.Close()
+		}
+	}
+}
+
 func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -375,7 +399,7 @@ func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Set("X-Forwarded-Host", r.Host)
 	}
 	outReq.Host = h.drv.UpstreamAddr()
-	StripGatewayCookie(outReq)
+	stripGatewayHeaders(outReq)
 	h.drv.InjectUpstreamAuth(outReq)
 	if clientIP, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil && clientIP != "" {
 		if prior := outReq.Header.Get("X-Forwarded-For"); prior != "" {
@@ -417,7 +441,9 @@ func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	valid, _ := r.Context().Value(ctxKeyStreamCheck{}).(func() bool)
 	item := &trackedWS{
+		valid:        valid,
 		client:       clientConn,
 		upstream:     upConn,
 		workspaceKey: workspaceKeyFromCtx(r.Context()),
@@ -456,6 +482,10 @@ func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	defer cleanup()
+	// Register first. Revocation either sees this stream or the check fails.
+	if valid != nil && !valid() {
+		return
+	}
 
 	if err := writeUpgradeResponse(clientRW.Writer, resp); err != nil {
 		return
@@ -565,6 +595,16 @@ func IsBlockedCDPPath(rawPath string) bool {
 	}
 	cleaned := path.Clean("/" + rawPath)
 	return check(cleaned)
+}
+
+func stripGatewayHeaders(req *http.Request) {
+	StripGatewayCookie(req)
+	for name := range req.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-ange-") {
+			delete(req.Header, name)
+		}
+	}
+	req.Header.Del("Proxy-Authorization")
 }
 
 // StripGatewayCookie removes internal gateway cookies (ange_chrome_sid, ange_chrome_admin_sid,

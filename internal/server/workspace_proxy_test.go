@@ -469,4 +469,19 @@ func TestWorkspaceProxyAPI_VerifyBindManagedPolicyAndSleepCleanup(t *testing.T) 
 	if _, exists := polAfterSleep["ProxySettings"]; exists {
 		t.Fatalf("expected ProxySettings cleared after workspace sleep, got %+v", polAfterSleep)
 	}
+
+	// Simulate an unwritable policy location without relying on host UID or file permissions.
+	broken := filepath.Join(policyDir, store.PolicyDirName("open-box"), store.ChromeManagedPolicyFileName)
+	if err := os.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(broken, 0700); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = doReq(openBoxPlainKey, http.MethodPut, "/api/v1/workspaces/proxy", map[string]any{
+		"proxyServer": socksPrefix + "obuser:obpass@127.0.0.1:" + upstreamPort,
+	})
+	if resp.StatusCode != 500 || !strings.Contains(string(body), "proxy_policy_sync_failed") || srvHandler.activeNamespaceLocalProxy("open-box") != "" {
+		t.Fatalf("policy failure left live proxy or false success: %d %s", resp.StatusCode, body)
+	}
 }

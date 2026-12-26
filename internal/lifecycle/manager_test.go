@@ -515,3 +515,63 @@ func TestReadyStateAutoHealsWhenChromeCDPExitsInsideRunningContainer(t *testing.
 		t.Fatalf("expected navigation to target URL after heal, got %v", gotNav)
 	}
 }
+
+func TestWakeSubscribersBoundedAndUnknownRequestFinishes(t *testing.T) {
+	dk := &fakeDocker{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m := NewManager(dk, &fakeDriver{docker: dk}, &fakeCDP{}, Options{
+		IdleCheckTick: time.Hour, BeforeStart: func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	defer m.Close()
+	for range 100 {
+		snap, _, unsub := m.SubscribeWake(NewReqID())
+		unsub()
+		if snap.Stage != StageError {
+			t.Fatal("sleeping manager left stale wake request pending")
+		}
+	}
+	fl := m.reserveWake("current")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("wake not started")
+	}
+	_, events, unsub := m.SubscribeWake("evicted")
+	defer unsub()
+	_, _, drop := m.SubscribeWake("current")
+	close(release)
+	if err := m.finishWakeRequest(context.Background(), "current", "", fl); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for done := false; !done; {
+		select {
+		case ev := <-events:
+			done = ev.Stage == StageReady
+		case <-ctx.Done():
+			t.Fatal("missing terminal event")
+		}
+	}
+	unsub()
+	m.mu.Lock()
+	for range 100 {
+		m.publishReqLocked(WakeEvent{ReqID: NewReqID(), Stage: StageReady})
+	}
+	m.mu.Unlock()
+	drop()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.requests) != 64 || len(m.reqOrder) != 64 {
+		t.Fatalf("leaked wake history: %d records, %d ids", len(m.requests), len(m.reqOrder))
+	}
+}

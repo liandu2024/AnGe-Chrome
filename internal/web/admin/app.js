@@ -357,23 +357,28 @@ function hydrateBrandElements(scope) {
 
 // Top-center floating Toast bar
 let toastTimer = null;
+let toastExitTimer = null;
 export function showToast(message, kind = 'ok') {
   const el = document.getElementById('floating-toast');
   const iconEl = document.getElementById('toast-icon');
   const textEl = document.getElementById('toast-text');
   if (!el || !textEl) return;
 
-  el.dataset.kind = kind;
+  el.dataset.kind = kind === 'ok' ? 'ok' : 'err';
+  clearTimeout(toastTimer);
+  clearTimeout(toastExitTimer);
+  el.classList.remove('is-closing');
   iconEl.innerHTML = kind === 'ok' ? icons.check : icons.alert;
   textEl.textContent = message;
   el.hidden = false;
 
-  if (toastTimer) clearTimeout(toastTimer);
-  const msgLen = typeof message === 'string' ? message.length : 0;
-  const holdMs = msgLen > 40 ? Math.min(5200, Math.max(3200, msgLen * 70)) : 2600;
-  toastTimer = setTimeout(() => {
-    el.hidden = true;
-  }, holdMs);
+  const dismiss = () => {
+    clearTimeout(toastTimer);
+    el.classList.add('is-closing');
+    toastExitTimer = setTimeout(() => { el.hidden = true; }, 200);
+  };
+  el.onclick = dismiss;
+  toastTimer = setTimeout(dismiss, 3000);
 }
 
 // Clipboard helper with LAN HTTP fallback
@@ -811,7 +816,7 @@ export function navigateTo(route, param = '') {
 
 function renderSetupView(root, preserved = null) {
   stopTimersAndCleanup();
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.2';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.3';
   root.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -902,7 +907,7 @@ function renderSetupView(root, preserved = null) {
 
 function renderLoginView(root, preservedPwd = '') {
   stopTimersAndCleanup();
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.2';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.3';
   root.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -1002,7 +1007,7 @@ function syncShellChromeLabels() {
 }
 
 function renderConsoleShell(root) {
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.2';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.3';
   const initPoolStatus = t('side.poolStatus', {
     active: 0,
     max: (state.bootstrap && state.bootstrap.maxActiveBrowsers) || 2,
@@ -1331,13 +1336,12 @@ async function reloadBootstrap() {
       <div class="auth-shell">
         <div class="auth-card">
           <h1 class="auth-title" data-boot-title></h1>
-          <p class="auth-sub" id="boot-err"></p>
           <button type="button" class="btn btn-primary" id="retry-boot"></button>
         </div>
       </div>
     `;
     root.querySelector('[data-boot-title]').textContent = t('boot.unreachableTitle');
-    root.querySelector('#boot-err').textContent = err.message || t('boot.unreachableSub');
+    showToast(err.message || t('boot.unreachableSub'), 'err');
     const retryBtn = root.querySelector('#retry-boot');
     retryBtn.textContent = t('boot.retryBtn');
     retryBtn.onclick = reloadBootstrap;
@@ -1350,6 +1354,10 @@ onUnauthorized(() => {
 });
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  document.addEventListener('invalid', (e) => {
+    e.preventDefault();
+    showToast(e.target.validationMessage, 'err');
+  }, true);
   window.addEventListener('hashchange', () => {
     if (!state.bootstrap || !state.bootstrap.authenticated) return;
     const parsed = parseHashRoute();

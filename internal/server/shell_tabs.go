@@ -1203,7 +1203,7 @@ func (r *tabRegistry) RestoreStandardWindows(ctx context.Context) error {
 		m, mErr := r.ctrl.GetViewportChromeMetrics(opCtx, id)
 		if mErr == nil {
 			ws := strings.ToLower(strings.TrimSpace(m.WindowState))
-			Switch:
+		Switch:
 			switch {
 			case ws == "fullscreen":
 				fullscreenTabs = append(fullscreenTabs, p)
@@ -4401,7 +4401,7 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 	if stripped == "" {
 		stripped = "/"
 	}
-	taggedCtx := proxy.WithWorkspaceKey(r.Context(), rt.id.WorkspaceKey)
+	taggedCtx := s.streamContext(r, rt.id.WorkspaceKey, claims)
 	taggedCtx = proxy.WithImmersiveStream(taggedCtx, rt.uiMode == store.UIModeImmersive)
 	clone := r.Clone(taggedCtx)
 	uCopy := *r.URL

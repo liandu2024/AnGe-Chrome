@@ -390,3 +390,84 @@ func TestWorkspaceDisplayMetadataPersistenceRenameInvarianceAndResolution(t *tes
 		t.Fatalf("reloaded workspace lost UserName/SourceName: ok=%v rec=%+v", ok, reloadedWS)
 	}
 }
+
+func TestDeletedWorkspaceRevocationsSurviveRestartAndReuse(t *testing.T) {
+	now := time.Unix(1800000000, 100)
+	opts := Options{DataDir: t.TempDir(), Now: func() time.Time { return now }}
+	id, _ := DeriveWorkspaceIdentity("panel", "alice")
+	st, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.EnsureWorkspace(id, UIModeStandard); err != nil {
+		t.Fatal(err)
+	}
+	before := now
+	if _, err := st.DeleteWorkspace(id.WorkspaceKey, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	check := func(s *Store) {
+		t.Helper()
+		for _, ns := range []int64{0, before.UnixNano()} {
+			if !s.IsWorkspaceSessionRevoked(id.WorkspaceKey, before.Unix(), ns) {
+				t.Errorf("old session accepted (iatn=%d)", ns)
+			}
+		}
+	}
+	check(st)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	check(reopened)
+	now = now.Add(time.Second)
+	if _, err := reopened.EnsureWorkspace(id, UIModeImmersive); err != nil {
+		t.Fatal(err)
+	}
+	check(reopened)
+	if reopened.IsWorkspaceSessionRevoked(id.WorkspaceKey, now.Unix(), now.UnixNano()) {
+		t.Fatal("fresh session rejected")
+	}
+}
+
+func TestFailedWorkspaceWritesRollback(t *testing.T) {
+	st, err := Open(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id, _ := DeriveWorkspaceIdentity("panel", "alice")
+	rec, err := st.EnsureWorkspace(id, UIModeStandard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalDir := st.opts.DataDir
+	st.opts.DataDir = filepath.Join(originalDir, "missing")
+	defer func() { st.opts.DataDir = originalDir }()
+	if _, err := st.EnsureWorkspace(id, UIModeImmersive); err == nil {
+		t.Error("workspace update hid write failure")
+	}
+	if _, err := st.RevokeWorkspaceSessions(id); err == nil {
+		t.Error("revoke hid write failure")
+	}
+	if _, err := st.DeleteWorkspace(id.WorkspaceKey, "", ""); err == nil {
+		t.Error("delete hid write failure")
+	}
+	if got, ok := st.GetWorkspace(id.WorkspaceKey); !ok || got != rec {
+		t.Errorf("workspace lost after failed save: %+v", got)
+	}
+	if len(st.ListAudit("all", 10)) > 0 {
+		t.Error("failed deletion logged as successful")
+	}
+}
+
+func TestRejectUnusableNamespace(t *testing.T) {
+	if _, err := ValidateNamespace("a..b"); !errors.Is(err, ErrInvalidNamespace) {
+		t.Error("accepted namespace rejected by runtime")
+	}
+}

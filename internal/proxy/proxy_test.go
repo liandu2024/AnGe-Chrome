@@ -56,6 +56,9 @@ func TestReverseProxyHTTPAuthCookieAndWebSocketLifecycle(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.Header.Get("X-AnGe-Embed-Sig") != "" || r.Header.Get("X-AnGe-Embed-User") != "" {
+			t.Error("gateway embed credentials reached upstream")
+		}
 		if strings.Contains(r.Header.Get("Cookie"), auth.CookieName) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("leaked gateway cookie"))
@@ -132,6 +135,7 @@ func TestReverseProxyHTTPAuthCookieAndWebSocketLifecycle(t *testing.T) {
 
 	// 2. Normal HTTP proxies Basic Auth & strips ONLY ange_chrome_sid
 	req, _ := http.NewRequest(http.MethodGet, gw.BaseURL+"/index.html", nil)
+	req.Header.Set("X-AnGe-Embed-Sig", "test")
 	req.Header.Set("Cookie", "upstream_pref=1; "+auth.CookieName+"=tok123")
 	resp, err := gwClient.Do(req)
 	if err != nil {
@@ -160,6 +164,7 @@ func TestReverseProxyHTTPAuthCookieAndWebSocketLifecycle(t *testing.T) {
 		"Host: " + gw.HostPort + "\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
+		"X-AnGe-Embed-User: test\r\n" +
 		"Cookie: " + auth.CookieName + "=tok123; keep=ok\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
 		"Sec-WebSocket-Version: 13\r\n\r\n"

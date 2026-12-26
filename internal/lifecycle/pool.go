@@ -549,7 +549,9 @@ func (p *PoolManager) Reconcile(ctx context.Context) error {
 			persistedMode = rec.UIMode
 		}
 		cleanMode, _ := store.NormalizeUIMode(persistedMode, eff.DefaultUIMode)
-		_, _ = p.store.EnsureWorkspace(id, cleanMode)
+		if _, err := p.store.EnsureWorkspace(id, cleanMode); err != nil {
+			return err
+		}
 		inst, err := p.GetOrCreate(id, cleanMode)
 		if err != nil {
 			continue
@@ -1090,8 +1092,10 @@ func (p *PoolManager) HotSwitchKioskForUIMode(ctx context.Context, inst *Workspa
 	if err != nil {
 		return false, err
 	}
+	if _, err := p.store.EnsureWorkspace(inst.Identity, cleanMode); err != nil {
+		return false, err
+	}
 	inst.setTargetUIMode(cleanMode)
-	_, _ = p.store.EnsureWorkspace(inst.Identity, cleanMode)
 
 	if inst.Manager == nil {
 		return false, nil
@@ -1525,45 +1529,58 @@ func (p *PoolManager) CleanupWorkspaceContainer(ctx context.Context, id store.Wo
 	return p.cleanupWorkspaceContainer(ctx, id, false)
 }
 
-// DeleteWorkspace permanently stops and removes the Docker container, closes and drops the in-memory
-// WorkspaceInstance, and best-effort removes writable user profile directories for a non-standalone workspace.
+// DeleteWorkspace drops the managed container and runtime. Never remove host
+// browser profiles as a side effect of deleting a record or revoking a key.
 func (p *PoolManager) DeleteWorkspace(ctx context.Context, id store.WorkspaceIdentity) error {
+	p.slotMu.Lock()
+	defer p.slotMu.Unlock()
+	return p.deleteWorkspaceLocked(ctx, id)
+}
+
+// DeleteWorkspaceAndRecord keeps a concurrent wake from provisioning a new
+// container between Docker removal and the metadata commit.
+func (p *PoolManager) DeleteWorkspaceAndRecord(ctx context.Context, id store.WorkspaceIdentity, ip, reason string) error {
+	p.slotMu.Lock()
+	defer p.slotMu.Unlock()
+	if p.store.Stateless() {
+		return store.ErrStatelessReadOnly
+	}
+	if err := p.deleteWorkspaceLocked(ctx, id); err != nil {
+		return err
+	}
+	_, err := p.store.DeleteWorkspace(id.WorkspaceKey, ip, reason)
+	return err
+}
+
+func (p *PoolManager) deleteWorkspaceLocked(ctx context.Context, id store.WorkspaceIdentity) error {
 	if id.WorkspaceKey == store.StandaloneWorkspaceKey || id.Namespace == store.StandaloneNamespace {
 		return store.ErrCannotDeleteStandalone
 	}
-	p.slotMu.Lock()
-	defer p.slotMu.Unlock()
-
-	if inst, ok := p.Get(id.WorkspaceKey); ok {
-		inst.Proxy.CloseAllWS()
-		_, _ = inst.Manager.sleep(ctx, false)
-		inst.Manager.Close()
-		p.mu.Lock()
-		delete(p.instances, id.WorkspaceKey)
-		p.mu.Unlock()
+	if expected, err := store.DeriveWorkspaceIdentity(id.Namespace, id.UserID); err != nil || expected != id {
+		return errors.New("invalid workspace identity")
+	}
+	inst, ok := p.Get(id.WorkspaceKey)
+	if ok {
+		if _, err := inst.Manager.sleep(ctx, false); err != nil {
+			return err
+		}
 	} else {
 		stopSec := int(p.cfg.StopTimeout.Seconds())
 		if stopSec <= 0 {
 			stopSec = 20
 		}
-		_ = p.docker.StopContainer(ctx, id.ContainerName, stopSec)
+		if err := p.docker.StopContainer(ctx, id.ContainerName, stopSec); err != nil && !errors.Is(err, dockerctl.ErrContainerNotFound) {
+			return err
+		}
 	}
-
 	if err := p.docker.RemoveContainer(ctx, id.ContainerName, true); err != nil && !errors.Is(err, dockerctl.ErrContainerNotFound) {
 		return err
 	}
-
-	if strings.HasPrefix(id.Slug, "u-") && !strings.Contains(id.Slug, "/") && !strings.Contains(id.Slug, "..") {
-		p.mu.RLock()
-		hostData := strings.TrimSpace(p.hostDataDir)
-		p.mu.RUnlock()
-		for _, base := range []string{"/host-data/users", filepath.Join(hostData, "users")} {
-			if strings.TrimSpace(base) == "" || base == "users" {
-				continue
-			}
-			target := filepath.Join(base, id.Slug)
-			_ = os.RemoveAll(target)
-		}
+	if ok {
+		p.mu.Lock()
+		delete(p.instances, id.WorkspaceKey)
+		p.mu.Unlock()
+		inst.Manager.Close()
 	}
 	return nil
 }

@@ -218,6 +218,9 @@ func (s *Server) handleAPIWorkspacesTelemetry(w http.ResponseWriter, r *http.Req
 			flusher.Flush()
 
 		case <-throttleTicker.C:
+			if !s.store.ActiveIssuer(vk.ID, ns) {
+				return
+			}
 			curRT, curSnap, stErr := s.primaryStatusForCaller(vk, rawUserID)
 			if stErr != nil {
 				continue

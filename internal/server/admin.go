@@ -117,6 +117,13 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
+		// Keep the last-key check and namespace cleanup serialized with new
+		// key assignments and policy writes, including environment key changes.
+		if isMutatingMethod(r.Method) && (strings.HasPrefix(r.URL.Path, "/admin/api/keys") ||
+			(strings.HasPrefix(r.URL.Path, "/admin/api/workspaces/") && strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/delete"))) {
+			s.keyMutationMu.Lock()
+			defer s.keyMutationMu.Unlock()
+		}
 		next(w, r)
 	}
 }
@@ -1231,6 +1238,7 @@ func (s *Server) handleAdminKeysEnvPolicy(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "env_policy_failed", "message": err.Error()})
 		return
 	}
+	s.closeInvalidStreams()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
 		"ignoreEnvApiSecret": body.IgnoreEnvAPISecret,
@@ -1325,6 +1333,7 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "update_key_failed", "message": err.Error()})
 			return
 		}
+		s.closeInvalidStreams()
 		_ = s.syncNamespaceChromePolicy(updated.EffectiveNamespace)
 		if s.pool != nil {
 			s.pool.UpdateNamespacePolicy(updated.EffectiveNamespace)
@@ -1350,13 +1359,15 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "delete_key_failed", "message": err.Error()})
 			return
 		}
-		cleanedWorkspaces := 0
+		s.closeInvalidStreams()
+		cleanedWorkspaces, failedWorkspaces := 0, 0
 		if hadPrevKey && prevKey.EffectiveNamespace != "" && prevKey.EffectiveNamespace != store.StandaloneNamespace && !s.store.IsNamespaceReferenced(prevKey.EffectiveNamespace) {
-			cleanedWorkspaces = s.purgeOrphanNamespaceWorkspaces(r.Context(), prevKey.EffectiveNamespace, ip)
+			cleanedWorkspaces, failedWorkspaces = s.purgeOrphanNamespaceWorkspaces(r.Context(), prevKey.EffectiveNamespace, ip)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                true,
 			"cleanedWorkspaces": cleanedWorkspaces,
+			"failedWorkspaces":  failedWorkspaces,
 		})
 
 	default:
@@ -1677,8 +1688,13 @@ func extractProxyHostForAllowlist(rawProxy string) string {
 
 func sanitizeAuditURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.RawQuery == "" {
-		return raw
+	if err != nil {
+		return "[invalid URL]"
+	}
+	u.User = nil
+	u.Fragment, u.RawFragment = "", ""
+	if u.RawQuery == "" {
+		return u.String()
 	}
 	q := u.Query()
 	for k := range q {
@@ -1688,7 +1704,7 @@ func sanitizeAuditURL(raw string) string {
 			strings.Contains(lower, "secret") ||
 			strings.Contains(lower, "pass") ||
 			strings.Contains(lower, "auth") ||
-			strings.Contains(lower, "ticket") {
+			strings.Contains(lower, "ticket") || lower == "code" || lower == "sig" || lower == "signature" {
 			q.Set(k, "***")
 		}
 	}
@@ -1707,31 +1723,64 @@ func (s *Server) purgeWorkspace(ctx context.Context, wsID store.WorkspaceIdentit
 	if wsID.WorkspaceKey == store.StandaloneWorkspaceKey || wsID.Namespace == store.StandaloneNamespace {
 		return 0, store.ErrCannotDeleteStandalone
 	}
-	_, _ = s.store.RevokeWorkspaceSessions(wsID)
+	if s.store.Stateless() {
+		return 0, store.ErrStatelessReadOnly
+	}
+	if _, err := s.store.RevokeWorkspaceSessions(wsID); err != nil {
+		return 0, err
+	}
 	closedWS := s.closeWorkspaceWebSockets(wsID.WorkspaceKey)
 	if s.pool != nil {
-		if err := s.pool.DeleteWorkspace(ctx, wsID); err != nil {
+		if err := s.pool.DeleteWorkspaceAndRecord(ctx, wsID, ip, reason); err != nil {
 			return closedWS, err
 		}
-	}
-	if _, err := s.store.DeleteWorkspace(wsID.WorkspaceKey, ip, reason); err != nil {
+	} else if _, err := s.store.DeleteWorkspace(wsID.WorkspaceKey, ip, reason); err != nil {
 		return closedWS, err
 	}
-	if wsID.Namespace != "" &&
-		wsID.Namespace != store.StandaloneNamespace &&
-		!s.store.IsNamespaceReferenced(wsID.Namespace) &&
-		len(s.store.WorkspacesByNamespace(wsID.Namespace)) == 0 {
-		if policyRoot := strings.TrimSpace(s.cfg.ChromePolicyDir); policyRoot != "" {
-			_ = os.RemoveAll(filepath.Join(policyRoot, store.PolicyDirName(wsID.Namespace)))
+	s.wsTabsMu.Lock()
+	reg := s.wsTabs[wsID.WorkspaceKey]
+	delete(s.wsTabs, wsID.WorkspaceKey)
+	s.wsTabsMu.Unlock()
+	if reg != nil {
+		reg.mu.Lock()
+		for _, tab := range reg.tabs {
+			reg.stopCloseTimerLocked(tab)
 		}
+		clear(reg.tabs)
+		reg.mu.Unlock()
+	}
+	s.wsDevicesMu.Lock()
+	delete(s.wsDevices, wsID.WorkspaceKey)
+	s.wsDevicesMu.Unlock()
+	if !s.store.IsNamespaceReferenced(wsID.Namespace) && len(s.store.WorkspacesByNamespace(wsID.Namespace)) == 0 {
+		s.clearOrphanNamespace(wsID.Namespace, ip)
 	}
 	return closedWS, nil
 }
 
-func (s *Server) purgeOrphanNamespaceWorkspaces(ctx context.Context, namespace, ip string) int {
+func (s *Server) clearOrphanNamespace(ns, ip string) {
+	if ns == "" || ns == store.StandaloneNamespace || s.store.IsNamespaceReferenced(ns) {
+		return
+	}
+	if s.proxyBridge != nil {
+		s.proxyBridge.Unbind(ns)
+	}
+	s.policySyncMu.Lock()
+	defer s.policySyncMu.Unlock()
+	if policyRoot := strings.TrimSpace(s.cfg.ChromePolicyDir); policyRoot != "" {
+		if err := os.RemoveAll(filepath.Join(policyRoot, store.PolicyDirName(ns))); err != nil {
+			s.store.RecordAudit("POLICY_CLEANUP_FAILED", store.AuditCategoryControl, "管理员 Web 会话", ip, ns+": "+err.Error(), true)
+		}
+	}
+}
+
+func (s *Server) purgeOrphanNamespaceWorkspaces(ctx context.Context, namespace, ip string) (cleaned, failed int) {
 	ns := strings.TrimSpace(namespace)
 	if ns == "" || ns == store.StandaloneNamespace || s.store.IsNamespaceReferenced(ns) {
-		return 0
+		return 0, 0
+	}
+	if s.proxyBridge != nil {
+		s.proxyBridge.Unbind(ns)
 	}
 	targets := make(map[string]store.WorkspaceIdentity)
 	for _, id := range s.store.WorkspacesByNamespace(ns) {
@@ -1742,16 +1791,16 @@ func (s *Server) purgeOrphanNamespaceWorkspaces(ctx context.Context, namespace, 
 			targets[id.WorkspaceKey] = id
 		}
 	}
-	cleaned := 0
 	for _, id := range targets {
-		if _, err := s.purgeWorkspace(ctx, id, ip, "吊销独占 API Key 自动清理关联工作区"); err == nil {
-			cleaned++
+		if _, err := s.purgeWorkspace(ctx, id, ip, "吊销独占 API Key 自动清理关联工作区"); err != nil {
+			failed++
+			s.store.RecordAudit("WORKSPACE_DELETE_FAILED", store.AuditCategoryControl, "管理员 Web 会话", ip, id.WorkspaceKey+": "+err.Error(), true)
+			continue
 		}
+		cleaned++
 	}
 	if len(targets) == 0 {
-		if policyRoot := strings.TrimSpace(s.cfg.ChromePolicyDir); policyRoot != "" {
-			_ = os.RemoveAll(filepath.Join(policyRoot, store.PolicyDirName(ns)))
-		}
+		s.clearOrphanNamespace(ns, ip)
 	}
-	return cleaned
+	return cleaned, failed
 }

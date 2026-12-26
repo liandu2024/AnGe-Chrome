@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 )
 
 type memPoolDocker struct {
+	failRemove  bool
 	mu          sync.Mutex
 	hostData    string
 	containers  map[string]*memContainer
@@ -140,6 +142,9 @@ func (m *memPoolDocker) RemoveContainer(ctx context.Context, name string, force 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failRemove {
+		return fmt.Errorf("mock removal failure")
+	}
 	delete(m.containers, name)
 	return nil
 }
@@ -309,14 +314,16 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 	defer pool.Close()
 
 	srv, err := New(Dependencies{
-		Config: cfg,
-		Pool:   pool,
-		Store:  st,
+		ProxyBridgeListenFn: newServerPipeNet().listen,
+		Config:              cfg,
+		Pool:                pool,
+		Store:               st,
 	})
 	if err != nil {
 		t.Fatalf("server.New(Pool): %v", err)
 	}
 
+	defer srv.Close()
 	gw := testpipe.NewServer(srv)
 	defer gw.Close()
 	rawClient := gw.Client()
@@ -681,6 +688,12 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 		t.Fatalf("EnsureAwake after admin wake: %v", err)
 	}
 
+	pending, err := srv.tickets.IssueTicket(auth.TicketOptions{
+		WorkspaceKey: wsOpenBoxAlice.WorkspaceKey, Namespace: wsOpenBoxAlice.Namespace, UserID: wsOpenBoxAlice.UserID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	// POST /admin/api/workspaces/{slug}/revoke -> invalidates cookieB while preserving markerFile
 	admRevResp, admRevBytes := doJSON(http.MethodPost, "/admin/api/workspaces/"+wsOpenBoxAlice.Slug+"/revoke", adminCookie, csrf, map[string]any{})
 	if admRevResp.StatusCode != http.StatusOK {
@@ -692,6 +705,15 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 	_ = postRevokeBResp.Body.Close()
 	if postRevokeBResp.StatusCode == http.StatusOK {
 		t.Fatal("cookieB must be invalidated after POST /admin/api/workspaces/{slug}/revoke")
+	}
+
+	redeem, err := noRedir.Get(gw.BaseURL + "/launch?ticket=" + pending.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = redeem.Body.Close()
+	if redeem.Header.Get("Location") != "/error?code=ticket_invalid" || len(redeem.Cookies()) != 0 {
+		t.Error("revoked ticket was exchanged for a new session")
 	}
 
 	// DELETE /admin/api/workspaces/{slug}/container -> removes container while preserving markerFile!
@@ -733,6 +755,46 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 		t.Fatalf("expected workspace %s deleted from store", wsOpenBoxAlice.WorkspaceKey)
 	}
 
+	afterDelete, err := noRedir.Do(postRevokeBReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = afterDelete.Body.Close()
+	if afterDelete.StatusCode == http.StatusOK {
+		t.Error("deleted workspace accepted stale session")
+	}
+	if _, ok := pool.Get(wsOpenBoxAlice.WorkspaceKey); ok {
+		t.Error("deleted workspace instance recreated by stale cookie")
+	}
+	if _, err := os.Stat(markerFile); err != nil {
+		t.Errorf("deleting a record destroyed browser data: %v", err)
+	}
+
+	// Last-key cleanup must also work when no browser has been launched.
+	one, _, err := st.CreateAPIKey(store.CreateKeyInput{Name: "shared-1", Namespace: "shared"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, _, err := st.CreateAPIKey(store.CreateKeyInput{Name: "shared-2", Namespace: "shared"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	if _, _, err := st.UpdateAppPolicy("shared", store.AppPolicy{SingleTabMode: &enabled}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := srv.proxyBridge.Bind("shared", &url.URL{Scheme: "http", Host: "example.test:8080"}, time.Minute, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []store.APIKeyView{one, two} {
+		resp, _ := doJSON(http.MethodDelete, "/admin/api/keys/"+key.ID, adminCookie, csrf, nil)
+		_, policy := st.GetAppPolicy("shared")
+		bound := srv.activeNamespaceLocalProxy("shared") != ""
+		if resp.StatusCode != 200 || policy != (i == 0) || bound != (i == 0) {
+			t.Fatalf("after key %d: status=%d policy=%v proxy=%v", i, resp.StatusCode, policy, bound)
+		}
+	}
+
 	// Revoking an API key whose namespace is unshared automatically purges its orphaned workspaces & running containers
 	tempKeyView, tempToken, err := st.CreateAPIKey(store.CreateKeyInput{Name: "TempDiag"}, "127.0.0.1")
 	if err != nil {
@@ -754,6 +816,36 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 	}
 	if memDocker.hasContainer(tempWsID.ContainerName) {
 		t.Fatalf("expected orphan container %s removed after key revocation", tempWsID.ContainerName)
+	}
+
+	// A failed Docker cleanup must leave a visible, retryable record, but never restore the key.
+	retryKey, _, err := st.CreateAPIKey(store.CreateKeyInput{Name: "retry"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryID, _ := store.DeriveWorkspaceIdentity(retryKey.EffectiveNamespace, "retry")
+	if _, err := pool.EnsureAwake(context.Background(), retryID, store.UIModeStandard, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	memDocker.mu.Lock()
+	memDocker.failRemove = true
+	memDocker.mu.Unlock()
+	resp, body := doJSON(http.MethodDelete, "/admin/api/keys/"+retryKey.ID, adminCookie, csrf, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"failedWorkspaces":1`) || st.ActiveIssuer(retryKey.ID, retryID.Namespace) {
+		t.Fatalf("partial failure: %d %s", resp.StatusCode, body)
+	}
+	if _, ok := pool.Get(retryID.WorkspaceKey); !ok {
+		t.Error("failed removal lost pool instance")
+	}
+	if _, ok := st.GetWorkspace(retryID.WorkspaceKey); !ok {
+		t.Error("failed removal lost store record")
+	}
+	memDocker.mu.Lock()
+	memDocker.failRemove = false
+	memDocker.mu.Unlock()
+	resp, body = doJSON(http.MethodDelete, "/admin/api/workspaces/"+retryID.Slug+"/delete", adminCookie, csrf, nil)
+	if resp.StatusCode != 200 || memDocker.hasContainer(retryID.ContainerName) {
+		t.Fatalf("retry: %d %s", resp.StatusCode, body)
 	}
 }
 
@@ -1067,5 +1159,13 @@ console.log('OVERVIEW_DISPLAY_ESM_OK');
 		if runErr != nil || !strings.Contains(string(out), "OVERVIEW_DISPLAY_ESM_OK") {
 			t.Fatalf("Node ESM overview display verification failed: %v\n%s", runErr, string(out))
 		}
+	}
+}
+
+func TestAuditURLDropsCredentialsAndFragments(t *testing.T) {
+	raw := "https://user:private@example.test/p?code=private&sig=private&token=private&ok=1#access_token=private"
+	got := sanitizeAuditURL(raw)
+	if strings.Contains(got, "private") || !strings.Contains(got, "ok=1") {
+		t.Fatalf("unsafe URL: %s", got)
 	}
 }

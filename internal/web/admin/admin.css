@@ -138,24 +138,27 @@ body {
   max-width: min(92vw, 520px);
   padding: 8px 14px;
   border-radius: var(--r-sm);
-  background: var(--toast-bg);
-  color: var(--toast-ink);
+  background: #15803d;
+  color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: var(--shadow-toast);
   font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: opacity 200ms ease, transform 200ms ease;
+}
+.toast[data-kind="err"] {
+  background: #b91c1c;
+}
+.toast.is-closing {
+  opacity: 0;
+  transform: translate(-50%, -16px);
   pointer-events: none;
 }
 .toast-icon {
   display: inline-flex;
-  color: #2DD4BF;
-}
-.toast[data-kind="err"] .toast-icon {
-  color: #F87171;
-}
-.toast[data-kind="warn"] .toast-icon {
-  color: #FBBF24;
 }
 
 /* Brand Identity (Strictly Single-Line, Zero Wrapping) */

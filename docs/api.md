@@ -12,14 +12,14 @@
 
 ### 1.1 Bearer API 密钥认证
 
-所有 `/api/v1/*` 接口均强制要求携带服务端共享密钥（即环境变量 `ANGE_CHROME_API_SECRET`，长度 ≥ 32 字节），并在服务端采用恒定时间（Constant-Time）比对：
+所有 `/api/v1/*` 接口均要求携带后台签发的 `agc_*` 密钥或已启用的环境变量主密钥 `ANGE_CHROME_API_SECRET`。v0.4.2 起，所有有效密钥都具有其命名空间下全部四项浏览器权限。旧版密钥的 `scopes` 子集不再限制操作。下文 Scope 表示功能分类。
 
 ```http
-Authorization: Bearer <ANGE_CHROME_API_SECRET>
+Authorization: Bearer <API_KEY>
 Content-Type: application/json
 ```
 
-> **安全边界**：`ANGE_CHROME_API_SECRET` 属于服务端到服务端（Server-to-Server / BFF）控制密钥，请勿硬编码在公开前端网页 JS 中。浏览器端应使用服务端换取的 30 秒一次性 `launchPath`（`/launch?ticket=...`）访问。
+> **安全边界**：所有 API 密钥均属于服务端到服务端（Server-to-Server / BFF）控制密钥，请勿硬编码在公开前端网页 JS 中。浏览器端应使用服务端换取的 30 秒一次性 `launchPath`（`/launch?ticket=...`）访问。
 
 ### 1.2 标准错误格式与状态码
 
@@ -35,19 +35,25 @@ Content-Type: application/json
 | HTTP 状态码 | `error` 枚举示例 | 触发原因与处理建议 |
 | :---: | :--- | :--- |
 | `400` | `invalid_json` / `invalid_target_url` / `invalid_wait_ms` / `invalid_timeout_ms` / `invalid_proxy_server` / `invalid_probe_options` / `invalid_keepalive` | 请求 JSON 格式错误、目标 URL 非 Web 协议或命中 SSRF 拦截、参数超出允许区间 |
-| `401` | `unauthorized` | `Authorization: Bearer <secret>` 缺失或不匹配（计入 IP 失败滑窗） |
+| `401` | `unauthorized` | `Authorization: Bearer <secret>` 缺失、无效、已停用或过期 |
 | `405` | `method_not_allowed` | HTTP 方法不匹配（如对 `POST` 端点发起 `GET`） |
 | `409` | `browser_not_ready` | 调用 `POST /api/v1/open` 且显式指定 `"wakeNow": false` 时，浏览器容器当前处于休眠态 |
-| `429` | `rate_limited` / `probe_concurrency_exceeded` | 鉴权连续失败触发 IP 临时锁定，或并发 `probe` 超过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY`（默认 `2`）；请按 `Retry-After` 头退避重试 |
+| `429` | `capacity_reached` / `probe_concurrency_exceeded` | 活跃工作区达到上限且无法回收，或并发 `probe` 超过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY`（默认 `2`）；请按 `Retry-After` 头退避重试 |
 | `502` | `wake_failed` / `probe_failed` / `open_failed` / `cdp_list_failed` | 容器冷启动超时或内部 CDP 通信异常 |
 
 ### 1.3 内置安全与资源保护机制
 
 - **URL SSRF 防护**：所有接收网址的接口（`tickets`、`open`、`probe`）永久硬拦截非 `http`/`https` 协议、云厂商元数据地址（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254`、`metadata.google.internal` 等）与非标准十六进制/十进制变形 IP；当 `ANGE_CHROME_ALLOW_PRIVATE_URLS=false` 时进一步阻断 RFC1918 私网、Loopback 与 CGNAT 网段。
-- **鉴权防爆破滑窗**：同一客户端 IP 在时间窗口内连续鉴权失败或无效 Ticket 兑换达到阈值后自动触发 `429 rate_limited` 锁定并携带 `Retry-After` 响应头。
-- **探针并发硬限流**：单个 Chrome 渲染进程与无痕上下文会消耗百兆级内存，网关默认限制最多 **`2` 个并发 `probe`**（可通过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY` 调整，范围 `1..32`），超限立即无阻塞返回 `429 probe_concurrency_exceeded`，保护 2 GB 容器永不 OOM。
+- **登录限流**　管理与独立口令登录保留 IP 失败限流。Bearer 鉴权失败返回 401，无效启动票据跳转到错误页。两者均不会锁定来源 IP。
+- **探针并发硬限流**：单个 Chrome 渲染进程与无痕上下文会消耗百兆级内存，网关默认限制最多 **`2` 个并发 `probe`**（可通过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY` 调整，范围 `1..32`），超限立即无阻塞返回 `429 probe_concurrency_exceeded`。
 
 ---
+
+### 1.4 会话与清理
+
+`POST /api/v1/sessions/revoke` 接收 `{"userId":"u_1001"}`，注销当前命名空间中该用户的桌面会话、未兑换票据和活跃串流。后续新票据仍可登录。删除工作区后即使使用相同 ID 重建，原 Cookie 仍然失效。磁盘上的 Chrome 用户数据会保留。
+
+管理员吊销密钥时，`DELETE /admin/api/keys/{id}` 返回 `cleanedWorkspaces` 和 `failedWorkspaces`。失败数大于零时，密钥已经吊销，请在概览中重试失败项。若命名空间仍有其他密钥，网关保留其工作区和策略。升级前的旧 Cookie 没有签发密钥标识，如需在共享命名空间作废旧会话，请执行工作区注销。
 
 ## 2. 接口契约全集
 
@@ -77,7 +83,7 @@ Content-Type: application/json
   ```json
   {
     "ok": true,
-    "version": "0.4.2",
+    "version": "0.4.3",
     "driver": "selkies",
     "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",
@@ -260,7 +266,7 @@ Content-Type: application/json
 
 ### 2.8 `PUT / DELETE /api/v1/workspaces/proxy` — 内存态热切代理桥与零重启策略同步
 
-- **权限 Scope**：`browser:control`
+- **功能分类**：`browser:control`
 - **`PUT /api/v1/workspaces/proxy` 请求体**：
   ```json
   {
@@ -297,7 +303,7 @@ Content-Type: application/json
    - 在命名空间独立策略中配置 `frameAncestors`（合法 Origin 列表，禁止 `*` 通配符）后，该命名空间下的浏览器响应移除 `X-Frame-Options: DENY`，改为输出 `Content-Security-Policy: frame-ancestors 'self' <origins...>`；
    - 在 HTTPS 请求（或受信任反代 `X-Forwarded-Proto: https`）下签发 `ange_chrome_sid` 时自动附加 `SameSite=None; Secure; Partitioned`（CHIPS 分区 Cookie），未配置 `frameAncestors` 的常规命名空间保持 `X-Frame-Options: DENY` 与 `SameSite=Lax` 不变。
 2. **同源零拷贝反代模式（`X-AnGe-Embed-*`）**：
-   - 上游同源面板剥离路径前缀（如 `/_chrome`）反代到网关时附加 `X-AnGe-Embed-Prefix: /_chrome`、`X-AnGe-Embed-Ts`（Unix 秒，`±300s` 防重放）、`X-AnGe-Embed-User`、可选 `X-AnGe-Embed-Key-Id` 以及 `X-AnGe-Embed-Sig`（以具备 `browser:launch` 权限的 `agc_*` 密钥全文作为 HMAC-SHA256 key 对 `prefix + "\n" + ts + "\n" + userId` 计算的 hex 或 base64url 签名）；
+   - 上游同源面板剥离路径前缀（如 `/_chrome`）反代到网关时附加 `X-AnGe-Embed-Prefix: /_chrome`、`X-AnGe-Embed-Ts`（Unix 秒，`±300s` 防重放）、`X-AnGe-Embed-User`、可选 `X-AnGe-Embed-Key-Id` 以及 `X-AnGe-Embed-Sig`（以有效的 `agc_*` 密钥全文作为 HMAC-SHA256 key 对 `prefix + "\n" + ts + "\n" + userId` 计算的 hex 或 base64url 签名）；
    - 验签通过后免 `/launch?ticket=` 二次跳转直通工作区会话，输出 `Content-Security-Policy: frame-ancestors 'self'`，内部 `302` 跳转自动冠以 `embedPrefix`，并在 HTML `<head>` 注入 `<base href="/_chrome/">` 与同源子路径重写微垫片（覆盖 `fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、`history`）；
    - 携带 `X-AnGe-Embed-Profile: troubleshoot`（或同源 `embedPrefix` 激活时）自动下发排错轻量高清晰流档位（`15 fps`、`2 Mbps`、`videoCrf: 26`、`usePaintOver: true`、`paintOverCrf: 14`）。
 

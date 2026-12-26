@@ -31,7 +31,20 @@ case "$*" in
   *) echo "Unexpected Docker command: $*" >&2; exit 2 ;;
 esac
 MOCK
-chmod +x "$work/bin/docker"
+# Exercise the unprivileged fallback regardless of the UID running CI.
+printf '#!/usr/bin/env bash\nexit 1\n' > "$work/bin/chown"
+printf '#!/usr/bin/env bash\necho Linux\n' > "$work/bin/uname"
+cat > "$work/bin/setfacl" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" != "-m" || -f "$MOCK_STATE/fail-acl" ]]; then exit 1; fi
+case "$2" in
+  u:65534:rwx,g::---,o::---) chmod 700 "$3" ;;
+  u:65534:rwx,g::r-x,o::r-x) chmod 755 "$3" ;;
+  *) exit 1 ;;
+esac
+MOCK
+chmod +x "$work/bin/docker" "$work/bin/chown" "$work/bin/setfacl" "$work/bin/uname"
 [[ "$(command -v docker)" == "$work/bin/docker" ]]
 
 # 1. Repo-based install & interrupted/idempotent upgrade recovery
@@ -74,6 +87,12 @@ rm -f "$work/browser"
 test -f "$work/browser"
 test -f "$work/standalone/deploy/docker-compose.yml"
 test -f "$work/standalone/deploy/.env"
+if find "$work/standalone/deploy/data" -type d -perm -0002 | grep -q .; then
+  echo "Installer left world-writable data directories" >&2
+  exit 1
+fi
+test -z "$(find "$work/standalone/deploy/.env" ! -perm 0600)"
+test -z "$(find "$work/standalone/deploy/data/gateway" -perm -0004)"
 grep -Fxq 'GATEWAY_BIND=0.0.0.0:18088' "$work/standalone/deploy/.env"
 grep -Fxq 'GATEWAY_TLS_BIND=0.0.0.0:18443' "$work/standalone/deploy/.env"
 grep -Fxq 'ANGE_CHROME_TLS_HOSTS=192.168.3.20,chrome.local' "$work/standalone/deploy/.env"
@@ -101,3 +120,33 @@ if (cd "$work" && cat "$repo/scripts/install.sh" | bash -s -- --dir "$work/fail-
   echo "Expected standalone piped --build without repo Dockerfile to fail" >&2
   exit 1
 fi
+
+# 5. Ownership and ACL failures must stop installation before credentials or services are created.
+touch "$work/fail-acl"
+if bash "$repo/scripts/install.sh" --dir "$work/no-access" >/dev/null 2>&1; then
+  echo "Expected installation without gateway access to fail" >&2
+  exit 1
+fi
+test ! -e "$work/no-access/deploy/.env"
+rm "$work/fail-acl"
+
+# 6. Upgrade with a changed local Compose template and an existing backup.
+mkdir -p "$work/app/.git"
+cp "$work/app/deploy/docker-compose.yml" "$work/before.yml"
+echo previous > "$work/app/deploy/docker-compose.yml.bak"
+cp "$work/before.yml" "$work/next.yml"
+printf '\n# test revision\n' >> "$work/next.yml"
+REPO_COMPOSE_OVERRIDE="$work/next.yml" bash "$work/app/scripts/upgrade.sh" --dir "$work/app" --if-changed --quiet
+cmp "$work/app/deploy/docker-compose.yml" "$work/next.yml"
+cmp "$work/app/deploy/docker-compose.yml.bak" "$work/before.yml"
+
+# A partial copy may pass the template sanity checks despite a write error.
+cat > "$work/bin/cp" <<'MOCK'
+#!/usr/bin/env bash
+printf 'services:\n  ange-chrome-gateway:\n' > "$2"
+exit 1
+MOCK
+chmod +x "$work/bin/cp"
+REPO_COMPOSE_OVERRIDE="$work/before.yml" bash "$work/app/scripts/upgrade.sh" --dir "$work/app" --if-changed --quiet
+cmp "$work/app/deploy/docker-compose.yml" "$work/next.yml"
+cmp "$work/app/deploy/docker-compose.yml.bak" "$work/before.yml"
