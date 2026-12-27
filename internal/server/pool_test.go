@@ -548,6 +548,37 @@ func TestMultiWorkspaceTicketsRevokeIsolationAdminWorkspacesAndBrandRegression(t
 		t.Fatalf("EnsureAwake B: %v", err)
 	}
 
+	// Regression: when pool mode is active and a namespace has a running user workspace (ange-panel/alice)
+	// while ange-panel/shared was never started, /api/v1/whoami, /health, and /status without userId MUST
+	// report READY for ange-panel, remain SLEEPING for an explicit unused userId (bob), and remain strictly
+	// isolated (SLEEPING) for a separate namespace with no running workspaces (idle-probe).
+	idleKeyResp, idleKeyBytes := doJSON(http.MethodPost, "/admin/api/keys", adminCookie, csrf, map[string]any{
+		"name":      "Idle Probe",
+		"namespace": "idle-probe",
+		"scopes":    []string{"browser:read"},
+	})
+	if idleKeyResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create idle-probe key failed: %d %s", idleKeyResp.StatusCode, idleKeyBytes)
+	}
+	var idleKeyData struct {
+		Key string `json:"key"`
+	}
+	_ = json.Unmarshal(idleKeyBytes, &idleKeyData)
+	for _, ep := range []string{"/api/v1/whoami", "/api/v1/health", "/api/v1/status"} {
+		rA, bA := doJSON(http.MethodGet, ep, nil, map[string]string{"Authorization": "Bearer " + keyAData.Key}, nil)
+		if rA.StatusCode != http.StatusOK || !strings.Contains(string(bA), `"state":"READY"`) {
+			t.Fatalf("expected %s for active ange-panel namespace to report READY, got %d %s", ep, rA.StatusCode, bA)
+		}
+		rIdle, bIdle := doJSON(http.MethodGet, ep, nil, map[string]string{"Authorization": "Bearer " + idleKeyData.Key}, nil)
+		if rIdle.StatusCode != http.StatusOK || !strings.Contains(string(bIdle), `"state":"SLEEPING"`) {
+			t.Fatalf("expected %s for idle-probe namespace to stay SLEEPING, got %d %s", ep, rIdle.StatusCode, bIdle)
+		}
+	}
+	bobResp, bobBytes := doJSON(http.MethodGet, "/api/v1/status?userId=bob", nil, map[string]string{"Authorization": "Bearer " + keyAData.Key}, nil)
+	if bobResp.StatusCode != http.StatusOK || !strings.Contains(string(bobBytes), `"state":"SLEEPING"`) {
+		t.Fatalf("expected explicit idle userId=bob status to stay SLEEPING, got %d %s", bobResp.StatusCode, bobBytes)
+	}
+
 	// 4. Verify strict upstream proxy routing & shell tabRegistry isolation between cookieA and cookieB!
 	streamAResp, streamABytes := doJSON(http.MethodGet, "/_s/", cookieA, nil, nil)
 	if streamAResp.StatusCode != http.StatusOK || !strings.Contains(string(streamABytes), wsPanelAlice.ContainerName+":3000") {

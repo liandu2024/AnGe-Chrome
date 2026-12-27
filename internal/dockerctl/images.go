@@ -76,12 +76,7 @@ func (c *Client) InspectImage(ctx context.Context, imageRef string) (ImageInfo, 
 	if cleanRef == "" {
 		return ImageInfo{}, errors.New("docker image reference must not be empty")
 	}
-	urlStr := c.endpoint("/images/" + url.PathEscape(cleanRef) + "/json")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return ImageInfo{}, err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodGet, "/images/"+url.PathEscape(cleanRef)+"/json", "", nil)
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("docker inspect image %q failed: %w", cleanRef, err)
 	}
@@ -146,12 +141,7 @@ func (c *Client) InspectImage(ctx context.Context, imageRef string) (ImageInfo, 
 
 // ListImages queries GET /v1.xx/images/json.
 func (c *Client) ListImages(ctx context.Context) ([]ImageInfo, error) {
-	urlStr := c.endpoint("/images/json")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodGet, "/images/json", "", nil)
 	if err != nil {
 		return nil, fmt.Errorf("docker list images failed: %w", err)
 	}
@@ -215,17 +205,11 @@ func (c *Client) PullImage(ctx context.Context, imageRef string, onProgress func
 	if tag != "" {
 		q.Set("tag", tag)
 	}
-	urlStr := c.endpoint("/images/create?" + q.Encode())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, nil)
-	if err != nil {
-		return err
-	}
-
 	httpCli := c.pullClient
 	if httpCli == nil {
 		httpCli = c.httpClient
 	}
-	resp, err := httpCli.Do(req)
+	resp, err := c.doAPI(ctx, httpCli, http.MethodPost, "/images/create?"+q.Encode(), "", nil)
 	if err != nil {
 		return fmt.Errorf("docker pull %q failed: %w", imageRef, err)
 	}
@@ -415,12 +399,7 @@ func (c *Client) RemoveImage(ctx context.Context, imageID string) error {
 	if err := ValidateImageDigestID(cleanID); err != nil {
 		return err
 	}
-	urlStr := c.endpoint("/images/" + cleanID + "?force=false")
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, urlStr, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodDelete, "/images/"+cleanID+"?force=false", "", nil)
 	if err != nil {
 		return fmt.Errorf("docker remove image %q failed: %w", cleanID, err)
 	}

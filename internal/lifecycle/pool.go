@@ -663,6 +663,21 @@ func (p *PoolManager) RunningInstances() []*WorkspaceInstance {
 	return out
 }
 
+// InstancesByNamespace returns all initialized workspace instances belonging to the given namespace
+// without creating or mutating any instance.
+func (p *PoolManager) InstancesByNamespace(namespace string) []*WorkspaceInstance {
+	ns := strings.TrimSpace(namespace)
+	p.mu.RLock()
+	out := make([]*WorkspaceInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		if inst != nil && inst.Identity.Namespace == ns {
+			out = append(out, inst)
+		}
+	}
+	p.mu.RUnlock()
+	return out
+}
+
 // GetOrCreate returns the isolated WorkspaceInstance for id, creating its in-memory Manager/Proxy/CDP if needed
 // (without starting any Docker container yet).
 func (p *PoolManager) GetOrCreate(id store.WorkspaceIdentity, requestedUIMode string) (*WorkspaceInstance, error) {

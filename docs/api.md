@@ -83,7 +83,7 @@ Content-Type: application/json
   ```json
   {
     "ok": true,
-    "version": "0.4.3",
+    "version": "0.4.4",
     "driver": "selkies",
     "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",

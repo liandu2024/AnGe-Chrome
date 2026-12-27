@@ -212,3 +212,52 @@ func TestIdleTimeoutZeroDisablesAutoSleep(t *testing.T) {
 		t.Fatalf("expected negative ANGE_CHROME_IDLE_TIMEOUT to fail validation")
 	}
 }
+
+func TestBrowserCPUsZeroDisablesLimit(t *testing.T) {
+	for _, raw := range []string{"0", "0.0", "none", "OFF", "unlimited"} {
+		env := validBaseEnv()
+		env["BROWSER_CPUS"] = raw
+		cfg, err := LoadFromLookup(mapLookup(env))
+		if err != nil {
+			t.Fatalf("BROWSER_CPUS=%q expected valid, got error: %v", raw, err)
+		}
+		if cfg.BrowserTemplate.NanoCPUs != 0 {
+			t.Fatalf("BROWSER_CPUS=%q got NanoCPUs=%d, want 0", raw, cfg.BrowserTemplate.NanoCPUs)
+		}
+	}
+
+	for _, bad := range []string{"-1", "-0.5", "300", "abc"} {
+		env := validBaseEnv()
+		env["BROWSER_CPUS"] = bad
+		if _, err := LoadFromLookup(mapLookup(env)); err == nil {
+			t.Fatalf("expected BROWSER_CPUS=%q to fail validation", bad)
+		}
+	}
+}
+
+func TestBrowserMemLimitZeroDisablesLimit(t *testing.T) {
+	for _, raw := range []string{"0", "0m", "0g", "none", "OFF", "unlimited"} {
+		env := validBaseEnv()
+		env["BROWSER_MEM_LIMIT"] = raw
+		cfg, err := LoadFromLookup(mapLookup(env))
+		if err != nil {
+			t.Fatalf("BROWSER_MEM_LIMIT=%q expected valid, got error: %v", raw, err)
+		}
+		if cfg.BrowserTemplate.MemLimitBytes != 0 {
+			t.Fatalf("BROWSER_MEM_LIMIT=%q got MemLimitBytes=%d, want 0", raw, cfg.BrowserTemplate.MemLimitBytes)
+		}
+	}
+
+	// Negative memory limit and zero SHM size must still fail validation.
+	for _, tc := range []struct{ key, val string }{
+		{"BROWSER_MEM_LIMIT", "-1g"},
+		{"BROWSER_MEM_LIMIT", "not-a-size"},
+		{"BROWSER_SHM_SIZE", "0"},
+	} {
+		env := validBaseEnv()
+		env[tc.key] = tc.val
+		if _, err := LoadFromLookup(mapLookup(env)); err == nil {
+			t.Fatalf("expected %s=%q to fail validation", tc.key, tc.val)
+		}
+	}
+}

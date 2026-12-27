@@ -223,7 +223,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		tpl.ShmSizeBytes = shmBytes
 	}
 	if rawMem := getRawEnv("BROWSER_MEM_LIMIT", ""); rawMem != "" {
-		memBytes, err := ParseByteSize(rawMem)
+		memBytes, err := ParseOptionalByteSize(rawMem)
 		if err != nil {
 			return nil, fmt.Errorf("invalid BROWSER_MEM_LIMIT %q: %w", rawMem, err)
 		}
@@ -484,11 +484,31 @@ func ParseByteSize(raw string) (int64, error) {
 	return int64(math.Round(val * mult)), nil
 }
 
+// ParseOptionalByteSize parses a Docker byte size like ParseByteSize while also allowing explicit zero
+// ("0", "0m", "0g", "none", "off", "unlimited") to disable an optional memory quota.
+func ParseOptionalByteSize(raw string) (int64, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "0", "0b", "0k", "0kb", "0kib", "0m", "0mb", "0mib", "0g", "0gb", "0gib", "none", "off", "unlimited":
+		return 0, nil
+	}
+	return ParseByteSize(raw)
+}
+
 // ParseNanoCPUs parses fractional CPU strings (e.g. "2.0", "3.5") into Docker NanoCPUs (1e9 per core).
+// Explicit zero ("0", "none", "off", "unlimited") disables the CPU quota so hosts without kernel CFS bandwidth support can opt out.
 func ParseNanoCPUs(raw string) (int64, error) {
-	val, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || val <= 0 || val > 256 || math.IsNaN(val) || math.IsInf(val, 0) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "0", "0.0", "none", "off", "unlimited":
+		return 0, nil
+	}
+	val, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || val < 0 || val > 256 || math.IsNaN(val) || math.IsInf(val, 0) {
 		return 0, fmt.Errorf("invalid CPU limit %q", raw)
+	}
+	if val == 0 {
+		return 0, nil
 	}
 	return int64(math.Round(val * 1e9)), nil
 }

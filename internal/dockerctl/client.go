@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +49,7 @@ var (
 
 	managedContainerPattern = regexp.MustCompile(`^ange-chrome-u-[a-z0-9-]+$`)
 	validImageDigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	dockerMaxAPIVerPattern  = regexp.MustCompile(`(?i)maximum supported api version is\s+v?([0-9]+\.[0-9]+)`)
 )
 
 // DialContextFunc matches net.Dialer.DialContext.
@@ -128,10 +132,14 @@ func ValidateManagedContainerName(name string) error {
 
 // Client is a zero-dependency Docker Engine HTTP API client supporting TCP and Unix Domain Sockets.
 type Client struct {
-	baseURL    string
-	apiVersion string
-	httpClient *http.Client
-	pullClient *http.Client
+	baseURL     string
+	mu          sync.RWMutex
+	apiVersion  string
+	cpuCFSOff   atomic.Bool
+	memLimitOff atomic.Bool
+	seccompOff  atomic.Bool
+	httpClient  *http.Client
+	pullClient  *http.Client
 }
 
 // NewClient constructs a Docker Engine client for unix:///path, /path.sock, http(s)://host:port, tcp://host:port, or host:port.
@@ -207,14 +215,187 @@ func NewClientWithDialer(addr string, apiVersion string, customDial DialContextF
 	}, nil
 }
 
-func (c *Client) endpoint(path string) string {
-	if c.apiVersion == "" || path == "/_ping" {
-		return c.baseURL + path
-	}
-	return c.baseURL + "/" + c.apiVersion + path
+// APIVersion returns the currently active Docker Engine API version prefix (e.g. "v1.45" or negotiated "v1.43").
+func (c *Client) APIVersion() string {
+	c.mu.RLock()
+	v := c.apiVersion
+	c.mu.RUnlock()
+	return v
 }
 
-// Ping checks connectivity to the Docker daemon or socket-proxy via GET /_ping.
+func (c *Client) endpoint(path string) string {
+	ver := c.APIVersion()
+	if ver == "" || path == "/_ping" {
+		return c.baseURL + path
+	}
+	return c.baseURL + "/" + ver + path
+}
+
+func parseDockerAPIVersion(raw string) (major, minor int, ok bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(raw)), "v")
+	parts := strings.Split(s, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, 0, false
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	min, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || maj < 1 || min < 0 {
+		return 0, 0, false
+	}
+	return maj, min, true
+}
+
+// negotiateAPIVersion clamps c.apiVersion down to serverMax when the daemon's maximum supported API
+// version is lower than the configured client version (e.g. Synology DSM Docker API 1.41/1.43 vs v1.45).
+func (c *Client) negotiateAPIVersion(serverMax string) (bool, string) {
+	srvMaj, srvMin, ok := parseDockerAPIVersion(serverMax)
+	if !ok || (srvMaj == 1 && srvMin < 24) {
+		return false, c.APIVersion()
+	}
+	target := fmt.Sprintf("v%d.%d", srvMaj, srvMin)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	prev := c.apiVersion
+	if prev != "" {
+		curMaj, curMin, curOK := parseDockerAPIVersion(prev)
+		if curOK && (curMaj < srvMaj || (curMaj == srvMaj && curMin <= srvMin)) {
+			return false, prev
+		}
+	}
+	c.apiVersion = target
+	if prev != "" {
+		log.Printf("[ange-chrome] negotiated Docker API version %s -> %s (daemon maximum)", prev, target)
+	}
+	return true, target
+}
+
+func extractMaxSupportedAPIVersion(hdr http.Header, body []byte) string {
+	if m := dockerMaxAPIVerPattern.FindSubmatch(body); len(m) == 2 {
+		return string(m[1])
+	}
+	lower := strings.ToLower(string(body))
+	if strings.Contains(lower, "client version") && strings.Contains(lower, "too new") && hdr != nil {
+		if v := strings.TrimSpace(hdr.Get("Api-Version")); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isNanoCPUsUnsupportedError(statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	if !strings.Contains(lower, "nanocpus") {
+		return false
+	}
+	return strings.Contains(lower, "cfs") ||
+		strings.Contains(lower, "cgroup") ||
+		strings.Contains(lower, "can not be set") ||
+		strings.Contains(lower, "cannot be set") ||
+		strings.Contains(lower, "not supported")
+}
+
+func isMemoryLimitUnsupportedError(statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusInternalServerError {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	if !strings.Contains(lower, "memory") || strings.Contains(lower, "minimum memory limit") {
+		return false
+	}
+	return strings.Contains(lower, "does not support") ||
+		strings.Contains(lower, "not supported") ||
+		(strings.Contains(lower, "cgroup") && strings.Contains(lower, "not mounted")) ||
+		strings.Contains(lower, "can not be set") ||
+		strings.Contains(lower, "cannot be set")
+}
+
+func isSeccompUnsupportedError(statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusInternalServerError {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	if !strings.Contains(lower, "seccomp") {
+		return false
+	}
+	return strings.Contains(lower, "not enabled") ||
+		strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "does not support") ||
+		strings.Contains(lower, "not compiled")
+}
+
+func filterSeccompOpts(opts []string) (filtered []string, hasSeccomp bool) {
+	if len(opts) == 0 {
+		return nil, false
+	}
+	filtered = make([]string, 0, len(opts))
+	for _, opt := range opts {
+		trimmed := strings.TrimSpace(opt)
+		if strings.HasPrefix(strings.ToLower(trimmed), "seccomp") {
+			hasSeccomp = true
+			continue
+		}
+		filtered = append(filtered, opt)
+	}
+	return filtered, hasSeccomp
+}
+
+// doAPI executes a Docker Engine API request and automatically downgrades & retries once when
+// the daemon rejects the client API version as too new (HTTP 400 "client version ... is too new").
+// Non-400 responses (including 200 streaming image pulls) are returned untouched without buffering.
+func (c *Client) doAPI(ctx context.Context, httpCli *http.Client, method, path, contentType string, payload []byte) (*http.Response, error) {
+	if httpCli == nil {
+		httpCli = c.httpClient
+	}
+	buildReq := func() (*http.Request, error) {
+		var bodyReader io.Reader
+		if payload != nil {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.endpoint(path), bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		return req, nil
+	}
+
+	req, err := buildReq()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		return resp, nil
+	}
+
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	if maxVer := extractMaxSupportedAPIVersion(resp.Header, errBody); maxVer != "" {
+		if changed, _ := c.negotiateAPIVersion(maxVer); changed {
+			_ = resp.Body.Close()
+			retryReq, rErr := buildReq()
+			if rErr != nil {
+				return nil, rErr
+			}
+			return httpCli.Do(retryReq)
+		}
+	}
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(errBody))
+	return resp, nil
+}
+
+// Ping checks connectivity to the Docker daemon or socket-proxy via GET /_ping and negotiates API version when lower.
 func (c *Client) Ping(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/_ping", nil)
 	if err != nil {
@@ -229,17 +410,15 @@ func (c *Client) Ping(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("docker ping returned HTTP %d", resp.StatusCode)
 	}
+	if srvVer := strings.TrimSpace(resp.Header.Get("Api-Version")); srvVer != "" {
+		c.negotiateAPIVersion(srvVer)
+	}
 	return nil
 }
 
 // InspectContainer queries GET /v1.xx/containers/{name}/json and extracts runtime State, Config.Labels, and Mounts.
 func (c *Client) InspectContainer(ctx context.Context, name string) (ContainerState, error) {
-	urlStr := c.endpoint("/containers/" + url.PathEscape(name) + "/json")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return ContainerState{}, err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", "", nil)
 	if err != nil {
 		return ContainerState{}, fmt.Errorf("docker inspect %q failed: %w", name, err)
 	}
@@ -308,12 +487,7 @@ func (c *Client) InspectContainer(ctx context.Context, name string) (ContainerSt
 // ListManagedContainers queries GET /v1.xx/containers/json?all=1&filters=... for containers labeled ange.chrome.managed=true.
 func (c *Client) ListManagedContainers(ctx context.Context) ([]ManagedContainer, error) {
 	filterJSON := `{"label":["` + LabelManaged + `=true"]}`
-	urlStr := c.endpoint("/containers/json?all=1&filters=" + url.QueryEscape(filterJSON))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodGet, "/containers/json?all=1&filters="+url.QueryEscape(filterJSON), "", nil)
 	if err != nil {
 		return nil, fmt.Errorf("docker list managed containers failed: %w", err)
 	}
@@ -397,10 +571,21 @@ func (c *Client) CreateContainer(ctx context.Context, spec CreateContainerSpec) 
 		restartPolicy = "no"
 	}
 
+	secOpts := append([]string(nil), spec.SecurityOpt...)
+	filteredNonSeccomp, hasSeccompOpt := filterSeccompOpts(secOpts)
+	sentSeccomp := false
+	if c.seccompOff.Load() && hasSeccompOpt {
+		secOpts = filteredNonSeccomp
+	} else if hasSeccompOpt {
+		sentSeccomp = true
+	}
+
 	hostCfg := map[string]any{
 		"Binds":         append([]string(nil), spec.Binds...),
-		"SecurityOpt":   append([]string(nil), spec.SecurityOpt...),
 		"RestartPolicy": map[string]any{"Name": restartPolicy},
+	}
+	if len(secOpts) > 0 || !c.seccompOff.Load() {
+		hostCfg["SecurityOpt"] = secOpts
 	}
 	if spec.NetworkMode != "" {
 		hostCfg["NetworkMode"] = spec.NetworkMode
@@ -408,11 +593,15 @@ func (c *Client) CreateContainer(ctx context.Context, spec CreateContainerSpec) 
 	if spec.ShmSize > 0 {
 		hostCfg["ShmSize"] = spec.ShmSize
 	}
-	if spec.Memory > 0 {
+	sentMemory := false
+	if spec.Memory > 0 && !c.memLimitOff.Load() {
 		hostCfg["Memory"] = spec.Memory
+		sentMemory = true
 	}
-	if spec.NanoCPUs > 0 {
+	sentNanoCPUs := false
+	if spec.NanoCPUs > 0 && !c.cpuCFSOff.Load() {
 		hostCfg["NanoCPUs"] = spec.NanoCPUs
+		sentNanoCPUs = true
 	}
 
 	payload := map[string]any{
@@ -433,25 +622,60 @@ func (c *Client) CreateContainer(ctx context.Context, spec CreateContainerSpec) 
 		}
 	}
 
-	rawJSON, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("marshal create container payload: %w", err)
+	createPath := "/containers/create?name=" + url.QueryEscape(spec.Name)
+	doCreate := func() (*http.Response, []byte, error) {
+		rawJSON, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return nil, nil, fmt.Errorf("marshal create container payload: %w", mErr)
+		}
+		resp, rErr := c.doAPI(ctx, c.httpClient, http.MethodPost, createPath, "application/json", rawJSON)
+		if rErr != nil {
+			return nil, nil, fmt.Errorf("docker create %q failed: %w", spec.Name, rErr)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+		return resp, body, nil
 	}
 
-	urlStr := c.endpoint("/containers/create?name=" + url.QueryEscape(spec.Name))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(rawJSON))
-	if err != nil {
-		return "", err
+	var (
+		resp *http.Response
+		body []byte
+		err  error
+	)
+	for attempt := 0; attempt < 4; attempt++ {
+		resp, body, err = doCreate()
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode == http.StatusCreated {
+			break
+		}
+		switch {
+		case sentNanoCPUs && isNanoCPUsUnsupportedError(resp.StatusCode, body):
+			c.cpuCFSOff.Store(true)
+			sentNanoCPUs = false
+			delete(hostCfg, "NanoCPUs")
+			log.Printf("[ange-chrome] docker host kernel does not support CPU CFS quota (NanoCPUs); retrying container %q without CPU limit", spec.Name)
+			continue
+		case sentMemory && isMemoryLimitUnsupportedError(resp.StatusCode, body):
+			c.memLimitOff.Store(true)
+			sentMemory = false
+			delete(hostCfg, "Memory")
+			log.Printf("[ange-chrome] docker host kernel does not support memory cgroup limit; retrying container %q without Memory limit", spec.Name)
+			continue
+		case sentSeccomp && isSeccompUnsupportedError(resp.StatusCode, body):
+			c.seccompOff.Store(true)
+			sentSeccomp = false
+			if len(filteredNonSeccomp) > 0 {
+				hostCfg["SecurityOpt"] = filteredNonSeccomp
+			} else {
+				delete(hostCfg, "SecurityOpt")
+			}
+			log.Printf("[ange-chrome] docker host kernel does not support seccomp SecurityOpt; retrying container %q without seccomp option", spec.Name)
+			continue
+		}
+		break
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("docker create %q failed: %w", spec.Name, err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if resp.StatusCode != http.StatusCreated {
 		return "", fmt.Errorf("docker create %q returned HTTP %d: %s", spec.Name, resp.StatusCode, sanitizeErrBody(body))
 	}
@@ -472,12 +696,7 @@ func (c *Client) RemoveContainer(ctx context.Context, name string, force bool) e
 	if force {
 		q = "?force=1"
 	}
-	urlStr := c.endpoint("/containers/" + url.PathEscape(name) + q)
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, urlStr, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodDelete, "/containers/"+url.PathEscape(name)+q, "", nil)
 	if err != nil {
 		return fmt.Errorf("docker remove %q failed: %w", name, err)
 	}
@@ -492,12 +711,7 @@ func (c *Client) RemoveContainer(ctx context.Context, name string, force bool) e
 
 // StartContainer calls POST /v1.xx/containers/{name}/start; HTTP 204 and 304 are both treated as success.
 func (c *Client) StartContainer(ctx context.Context, name string) error {
-	urlStr := c.endpoint("/containers/" + url.PathEscape(name) + "/start")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodPost, "/containers/"+url.PathEscape(name)+"/start", "", nil)
 	if err != nil {
 		return fmt.Errorf("docker start %q failed: %w", name, err)
 	}
@@ -518,12 +732,7 @@ func (c *Client) StopContainer(ctx context.Context, name string, timeoutSec int)
 	if timeoutSec <= 0 {
 		timeoutSec = 20
 	}
-	urlStr := c.endpoint("/containers/" + url.PathEscape(name) + "/stop?t=" + strconv.Itoa(timeoutSec))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doAPI(ctx, c.httpClient, http.MethodPost, "/containers/"+url.PathEscape(name)+"/stop?t="+strconv.Itoa(timeoutSec), "", nil)
 	if err != nil {
 		return fmt.Errorf("docker stop %q failed: %w", name, err)
 	}

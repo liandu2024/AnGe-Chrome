@@ -219,7 +219,7 @@ func TestAdminConsoleZeroCLISetupCSRFIsolationScopesRevealAndHotReload(t *testin
 		Version       string `json:"version"`
 	}
 	_ = json.Unmarshal(bootBytes, &bootData)
-	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.4.3" {
+	if bootData.Initialized || bootData.Authenticated || bootData.Version != "0.4.4" {
 		t.Fatalf("unexpected initial bootstrap: %+v", bootData)
 	}
 
@@ -1524,6 +1524,31 @@ assert.strictEqual(i18n.t('keys.copiedUrlToast'), 'Copied service URL');
 	}
 	if strings.Contains(aboutSrc, "https://open-box.sbs") {
 		t.Fatal("views/about.js Open-Box card link must point to GitHub repository https://github.com/liandu2024/Open-Box")
+	}
+	// Verify About view GitHub buttons & community links layout updates
+	if !strings.Contains(aboutSrc, `class="btn about-release-btn" href="${ANGE_CHROME_REPO_URL}"`) ||
+		!strings.Contains(aboutSrc, `t('about.githubRepoBtn')`) ||
+		!strings.Contains(fileContents["i18n.js"], `'about.githubRepoBtn': 'GitHub 仓库'`) {
+		t.Fatal("views/about.js hero button must link to ANGE_CHROME_REPO_URL with GitHub icon and 'GitHub 仓库' label")
+	}
+	if !strings.Contains(aboutSrc, `href="${ANGE_PANEL_REPO_URL}" target="_blank" rel="noopener noreferrer">`+"\n            ${BRAND_GITHUB_COLOR_SVG}\n            <span>GitHub</span>") {
+		t.Fatal("views/about.js AnGe-Panel GitHub button must include BRAND_GITHUB_COLOR_SVG icon")
+	}
+	if strings.Contains(aboutSrc, `{ label: 'GitHub', href: ANGE_CHROME_REPO_URL`) {
+		t.Fatal("views/about.js communityLinks must remove the duplicate GitHub chip")
+	}
+	// Verify .select dropdown chevron keeps safe right-edge padding without background shorthand overriding background-image
+	cssSrc := fileContents["admin.css"]
+	for _, wantCSS := range []string{
+		"appearance: none;",
+		"padding-right: 34px;",
+		"background-position: right 12px center;",
+		"background-color: var(--surface);",
+		"background-color: var(--surface-well);",
+	} {
+		if !strings.Contains(cssSrc, wantCSS) {
+			t.Fatalf("admin.css missing required .select safe-margin style %q", wantCSS)
+		}
 	}
 
 	// 5. Verify HTTP serving of audit.js via both /admin/views/audit.js and /admin/assets/views/audit.js

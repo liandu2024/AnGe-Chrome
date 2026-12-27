@@ -82,6 +82,9 @@ func main() {
 	if err != nil {
 		logger.Fatalf("docker client init failed: %v", err)
 	}
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = dockerCli.Ping(pingCtx)
+	pingCancel()
 
 	var (
 		deps    = server.Dependencies{Config: cfg, Store: st}

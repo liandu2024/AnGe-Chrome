@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.3"
+	Version = "0.4.4"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -1607,9 +1607,89 @@ func (s *Server) primaryStatusForCaller(vk *store.VerifiedKey, rawUserID string)
 	return rt, inst.Manager.Status(), nil
 }
 
+func workspaceStatePriority(st lifecycle.State) int {
+	switch st {
+	case lifecycle.StateReady:
+		return 3
+	case lifecycle.StateWaking:
+		return 2
+	case lifecycle.StateError:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// statusSummaryForCaller returns read-only lifecycle status for /api/v1/whoami, /api/v1/health, and /api/v1/status.
+// When pool mode is enabled and the caller omits userId (e.g. AnGe-Panel instance health probe), it aggregates the
+// highest active workspace state within the caller's own namespace instead of only inspecting the unused <ns>/shared slot.
+func (s *Server) statusSummaryForCaller(vk *store.VerifiedKey, rawUserID string) (*workspaceRuntime, lifecycle.StatusSnapshot, error) {
+	rt, snap, err := s.primaryStatusForCaller(vk, rawUserID)
+	if err != nil || s.pool == nil || strings.TrimSpace(rawUserID) != "" || rt == nil {
+		return rt, snap, err
+	}
+
+	instances := s.pool.InstancesByNamespace(rt.id.Namespace)
+	if len(instances) == 0 {
+		return rt, snap, nil
+	}
+
+	var (
+		bestInst        *lifecycle.WorkspaceInstance
+		bestSnap        lifecycle.StatusSnapshot
+		bestRank        = -1
+		totalActiveWS   int64
+		maxLastActiveAt int64
+	)
+	for _, inst := range instances {
+		if inst == nil || inst.Manager == nil {
+			continue
+		}
+		st := inst.Manager.Status()
+		totalActiveWS += st.ActiveWS
+		if st.LastActiveAt > maxLastActiveAt {
+			maxLastActiveAt = st.LastActiveAt
+		}
+		rank := workspaceStatePriority(st.State)
+		better := bestInst == nil ||
+			rank > bestRank ||
+			(rank == bestRank && st.ActiveWS > bestSnap.ActiveWS) ||
+			(rank == bestRank && st.ActiveWS == bestSnap.ActiveWS && st.LastActiveAt > bestSnap.LastActiveAt) ||
+			(rank == bestRank && st.ActiveWS == bestSnap.ActiveWS && st.LastActiveAt == bestSnap.LastActiveAt && inst.Identity.WorkspaceKey < bestInst.Identity.WorkspaceKey)
+		if better {
+			bestInst = inst
+			bestSnap = st
+			bestRank = rank
+		}
+	}
+	if bestInst == nil {
+		return rt, snap, nil
+	}
+	if bestRank <= 0 && workspaceStatePriority(snap.State) > 0 {
+		return rt, snap, nil
+	}
+	bestSnap.ActiveWS = totalActiveWS
+	if maxLastActiveAt > bestSnap.LastActiveAt {
+		bestSnap.LastActiveAt = maxLastActiveAt
+	}
+	s.wsTabsMu.Lock()
+	tabs := s.wsTabs[bestInst.Identity.WorkspaceKey]
+	s.wsTabsMu.Unlock()
+	aggRT := &workspaceRuntime{
+		id:     bestInst.Identity,
+		uiMode: bestInst.UIMode(),
+		mgr:    bestInst.Manager,
+		drv:    bestInst.Driver,
+		px:     bestInst.Proxy,
+		cdp:    bestInst.CDP,
+		tabs:   tabs,
+	}
+	return aggRT, bestSnap, nil
+}
+
 func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
 	vk := verifiedCallerFromCtx(r.Context())
-	_, snap, _ := s.primaryStatusForCaller(vk, r.URL.Query().Get("userId"))
+	_, snap, _ := s.statusSummaryForCaller(vk, r.URL.Query().Get("userId"))
 	basePol := s.effectivePolicy(store.StandaloneNamespace)
 	defMode := s.effectiveDefaultUIMode()
 	mediaPolicy := basePol.NewTabMediaPolicy
@@ -1652,7 +1732,7 @@ func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 	vk := verifiedCallerFromCtx(r.Context())
-	rt, snap, _ := s.primaryStatusForCaller(vk, r.URL.Query().Get("userId"))
+	rt, snap, _ := s.statusSummaryForCaller(vk, r.URL.Query().Get("userId"))
 	targetName := s.cfg.TargetContainer
 	if rt != nil && rt.id.ContainerName != "" {
 		targetName = rt.id.ContainerName
@@ -1673,7 +1753,7 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	vk := verifiedCallerFromCtx(r.Context())
-	_, snap, err := s.primaryStatusForCaller(vk, r.URL.Query().Get("userId"))
+	_, snap, err := s.statusSummaryForCaller(vk, r.URL.Query().Get("userId"))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_user_id", "message": err.Error()})
 		return

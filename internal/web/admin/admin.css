@@ -1181,16 +1181,29 @@ input[type="radio"] {
   padding: 7px 11px;
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
-  background: var(--surface);
+  background-color: var(--surface);
   color: var(--ink);
   font-size: 13px;
   line-height: 1.4;
   outline: none;
   transition: border-color 130ms ease, box-shadow 130ms ease;
 }
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 34px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2371717A' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 14px 14px;
+}
+[data-theme="dark"] .select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23A1A1AA' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
 .input.well,
 .select.well {
-  background: var(--surface-well);
+  background-color: var(--surface-well);
 }
 .input.num-sm {
   width: 86px;
@@ -1203,7 +1216,7 @@ input[type="radio"] {
 }
 .input:disabled,
 .select:disabled {
-  background: var(--surface-well);
+  background-color: var(--surface-well);
   color: var(--ink-muted);
   cursor: not-allowed;
   opacity: 0.78;
@@ -3124,7 +3137,7 @@ input[type="radio"] {
 }
 .updates-sched-ctrls .select {
   width: auto;
-  min-width: 88px;
+  min-width: 96px;
 }
 
 .updates-cmd-sec {
