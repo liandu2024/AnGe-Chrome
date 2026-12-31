@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.4"
+	Version = "0.4.5"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -79,9 +79,11 @@ type Dependencies struct {
 	Tickets             *auth.TicketStore
 	Sessions            *auth.SessionManager
 	AdminSessions       *auth.AdminSessionManager
-	RateLimiter         *auth.RateLimiter
-	ProxyBridgeListenFn func(network, address string) (net.Listener, error)
-	ProxyBridgeDialFn   func(ctx context.Context, network, addr string) (net.Conn, error)
+	RateLimiter              *auth.RateLimiter
+	ProxyBridgeListenFn      func(network, address string) (net.Listener, error)
+	ProxyBridgeDialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
+	ProxyBridgeNow           func() time.Time
+	ProxyBridgeSweepInterval time.Duration
 }
 
 // Server wires HTTP control routes, /admin management console, launch ticket exchange, SSE wake progress, diagnostic probes, and reverse proxy streaming.
@@ -121,7 +123,10 @@ type Server struct {
 	probeLimit   int
 	policyActive atomic.Bool
 
-	proxyBridge *proxybridge.Manager
+	proxyBridge        *proxybridge.Manager
+	pendingProxySyncMu sync.Mutex
+	pendingProxySyncNS map[string]struct{}
+	lastProxyReconcile time.Time
 
 	mux *http.ServeMux
 }
@@ -250,10 +255,11 @@ func New(deps Dependencies) (*Server, error) {
 		limiter:       limiter,
 		revealLimiter: auth.NewQuotaLimiter(time.Minute, RevealMaxPerMinute),
 		aboutIcons:    newAboutSiteIconResolver(),
-		wsTabs:        make(map[string]*tabRegistry),
-		wsDevices:     make(map[string]*workspaceDeviceState),
-		probeLimit:    config.DefaultProbeMaxConcurrency,
-		mux:           http.NewServeMux(),
+		wsTabs:             make(map[string]*tabRegistry),
+		wsDevices:          make(map[string]*workspaceDeviceState),
+		pendingProxySyncNS: make(map[string]struct{}),
+		probeLimit:         config.DefaultProbeMaxConcurrency,
+		mux:                http.NewServeMux(),
 	}
 	s.extIcons = newExtensionIconResolver(deps.Config.DataDir, deps.Config.Stateless, s.fetchStandaloneExtensionIcon)
 	if cdpInspector != nil && deps.Lifecycle != nil {

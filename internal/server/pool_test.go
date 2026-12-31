@@ -29,11 +29,12 @@ import (
 )
 
 type memPoolDocker struct {
-	failRemove  bool
-	mu          sync.Mutex
-	hostData    string
-	containers  map[string]*memContainer
-	createCount int
+	failRemove      bool
+	mu              sync.Mutex
+	hostData        string
+	gatewayNetworks map[string]dockerctl.ContainerNetwork
+	containers      map[string]*memContainer
+	createCount     int
 }
 
 type memContainer struct {
@@ -54,6 +55,13 @@ func (m *memPoolDocker) InspectContainer(ctx context.Context, name string) (dock
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if name == "ange-chrome-gateway" {
+		var nets map[string]dockerctl.ContainerNetwork
+		if len(m.gatewayNetworks) > 0 {
+			nets = make(map[string]dockerctl.ContainerNetwork, len(m.gatewayNetworks))
+			for k, v := range m.gatewayNetworks {
+				nets[k] = v
+			}
+		}
 		return dockerctl.ContainerState{
 			ID:      "gw",
 			Name:    "ange-chrome-gateway",
@@ -62,6 +70,7 @@ func (m *memPoolDocker) InspectContainer(ctx context.Context, name string) (dock
 			Mounts: []dockerctl.MountPoint{
 				{Type: "bind", Source: filepath.Join(m.hostData, "gateway"), Destination: "/data", RW: true},
 			},
+			Networks: nets,
 		}, nil
 	}
 	c, ok := m.containers[name]

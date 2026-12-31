@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"ange-chrome/internal/proxybridge"
 	"ange-chrome/internal/store"
 )
+
+const proxyPolicyPeriodicReconcileInterval = 30 * time.Second
 
 type cdpNetworkCacheFlusher interface {
 	FlushNetworkCacheBestEffort(ctx context.Context) error
@@ -37,32 +41,194 @@ func extractListenPort(addr string) int {
 	return p
 }
 
-func detectPoolBridgeListenAddr() string {
+func isUsableBridgeUnicastIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	return true
+}
+
+func localUnicastInterfacePrefixes() []netip.Prefix {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return "127.0.0.1:0"
+		return nil
 	}
+	var out []netip.Prefix
+	seen := make(map[netip.Addr]struct{})
 	for _, a := range addrs {
 		ipNet, ok := a.(*net.IPNet)
-		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() {
+		if !ok || ipNet.IP == nil {
 			continue
 		}
-		if v4 := ipNet.IP.To4(); v4 != nil && v4.IsPrivate() {
-			return net.JoinHostPort(v4.String(), "0")
+		parsed, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		unmapped := parsed.Unmap()
+		if !isUsableBridgeUnicastIP(unmapped) {
+			continue
+		}
+		if _, dup := seen[unmapped]; dup {
+			continue
+		}
+		seen[unmapped] = struct{}{}
+		ones, _ := ipNet.Mask.Size()
+		if ipNet.IP.To4() != nil && len(ipNet.Mask) == 16 {
+			ones -= 96
+		}
+		if ones < 0 {
+			ones = unmapped.BitLen()
+		}
+		if pref := netip.PrefixFrom(unmapped, ones); pref.IsValid() {
+			out = append(out, pref)
 		}
 	}
-	return "127.0.0.1:0"
+	return out
+}
+
+func lookupGatewayHostIPs(host string) []netip.Addr {
+	clean := strings.TrimSpace(host)
+	if clean == "" {
+		return nil
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(clean, "[]")); err == nil {
+		if isUsableBridgeUnicastIP(ip) {
+			return []netip.Addr{ip.Unmap()}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", clean)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if isUsableBridgeUnicastIP(ip) {
+			out = append(out, ip.Unmap())
+		}
+	}
+	return out
+}
+
+// selectPoolBridgeListenAddr chooses the TCP bind address and optional client-subnet allowlist for pool mode.
+// Unlike net.IP.IsPrivate(), it supports any non-RFC1918 Docker bridge subnet (such as 172.0.19.0/24 or 100.64.0.0/10),
+// prefers the gateway's exact PoolNetwork endpoint when multi-homed, and falls back to ":0" (never "127.0.0.1:0")
+// whenever multiple interfaces exist or exact network discovery is unavailable.
+func selectPoolBridgeListenAddr(
+	poolNetIPs []netip.Addr,
+	poolPrefixes []netip.Prefix,
+	dnsIPs []netip.Addr,
+	ifacePrefixes []netip.Prefix,
+) (listenAddr string, allowedPrefixes []netip.Prefix) {
+	localIPs := make([]netip.Addr, 0, len(ifacePrefixes))
+	localPrefixByIP := make(map[netip.Addr]netip.Prefix, len(ifacePrefixes))
+	for _, pref := range ifacePrefixes {
+		if !pref.IsValid() {
+			continue
+		}
+		ip := pref.Addr().Unmap()
+		if !isUsableBridgeUnicastIP(ip) {
+			continue
+		}
+		if _, dup := localPrefixByIP[ip]; dup {
+			continue
+		}
+		localPrefixByIP[ip] = pref.Masked()
+		localIPs = append(localIPs, ip)
+	}
+
+	dedupCleanPrefixes := func(in []netip.Prefix) []netip.Prefix {
+		var out []netip.Prefix
+		seen := make(map[netip.Prefix]struct{}, len(in))
+		for _, p := range in {
+			if !p.IsValid() {
+				continue
+			}
+			m := netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+			if !m.IsValid() {
+				continue
+			}
+			if _, dup := seen[m]; !dup {
+				seen[m] = struct{}{}
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	filterToLocal := func(candidates []netip.Addr) ([]netip.Addr, []netip.Prefix) {
+		var matched []netip.Addr
+		var prefixes []netip.Prefix
+		seen := make(map[netip.Addr]struct{}, len(candidates))
+		for _, raw := range candidates {
+			ip := raw.Unmap()
+			if !isUsableBridgeUnicastIP(ip) {
+				continue
+			}
+			if _, dup := seen[ip]; dup {
+				continue
+			}
+			if len(localPrefixByIP) > 0 {
+				pref, ok := localPrefixByIP[ip]
+				if !ok {
+					continue
+				}
+				prefixes = append(prefixes, pref)
+			}
+			seen[ip] = struct{}{}
+			matched = append(matched, ip)
+		}
+		return matched, dedupCleanPrefixes(prefixes)
+	}
+
+	// 1. Prefer gateway's exact PoolNetwork endpoint(s) from Docker ContainerInspect.
+	if matched, localMatchedPrefs := filterToLocal(poolNetIPs); len(matched) > 0 {
+		allowed := dedupCleanPrefixes(poolPrefixes)
+		if len(allowed) == 0 {
+			allowed = localMatchedPrefs
+		}
+		if len(matched) == 1 {
+			return net.JoinHostPort(matched[0].String(), "0"), allowed
+		}
+		return ":0", allowed
+	}
+
+	// 2. Fallback to Docker embedded DNS resolution of gatewayHost intersected with local interfaces.
+	if matched, matchedPrefs := filterToLocal(dnsIPs); len(matched) > 0 {
+		if len(matched) == 1 {
+			return net.JoinHostPort(matched[0].String(), "0"), matchedPrefs
+		}
+		return ":0", matchedPrefs
+	}
+
+	// 3. Fallback to local non-loopback unicast interfaces (supporting any subnet, including 172.0.19.0/24).
+	if len(localIPs) == 1 {
+		return net.JoinHostPort(localIPs[0].String(), "0"), nil
+	}
+	return ":0", nil
 }
 
 func (s *Server) initProxyBridge(deps Dependencies) {
 	gatewayHost := "127.0.0.1"
 	listenAddr := "127.0.0.1:0"
+	var allowedPrefixes []netip.Prefix
 	if s.pool != nil {
 		gatewayHost = strings.TrimSpace(s.cfg.GatewayContainer)
 		if gatewayHost == "" {
 			gatewayHost = "ange-chrome-gateway"
 		}
-		listenAddr = detectPoolBridgeListenAddr()
+		poolIPs, poolPrefixes := s.pool.GatewayPoolNetworkAddrs()
+		var dnsIPs []netip.Addr
+		if len(poolIPs) == 0 {
+			dnsIPs = lookupGatewayHostIPs(gatewayHost)
+		}
+		listenAddr, allowedPrefixes = selectPoolBridgeListenAddr(poolIPs, poolPrefixes, dnsIPs, localUnicastInterfacePrefixes())
 	}
 
 	var selfPorts []int
@@ -74,31 +240,124 @@ func (s *Server) initProxyBridge(deps Dependencies) {
 	}
 
 	s.proxyBridge = proxybridge.NewManager(proxybridge.Options{
-		GatewayHost: gatewayHost,
-		ListenAddr:  listenAddr,
-		SelfPorts:   selfPorts,
-		ListenFunc:  deps.ProxyBridgeListenFn,
-		DialContext: deps.ProxyBridgeDialFn,
-		HasActiveWS: s.namespaceHasActiveWS,
+		GatewayHost:           gatewayHost,
+		ListenAddr:            listenAddr,
+		SelfPorts:             selfPorts,
+		AllowedClientPrefixes: allowedPrefixes,
+		SweepInterval:         deps.ProxyBridgeSweepInterval,
+		Now:                   deps.ProxyBridgeNow,
+		ListenFunc:            deps.ProxyBridgeListenFn,
+		DialContext:           deps.ProxyBridgeDialFn,
+		HasActiveWS:           s.namespaceHasActiveWS,
 		OnExpire: func(ns string) {
-			_ = s.syncNamespaceChromePolicy(ns)
+			_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "lease_expired")
+			go s.flushNamespaceNetworkCacheBestEffort(ns)
 		},
+		OnSweep: s.onProxyBridgeSweep,
 	})
 	if s.pool != nil {
 		s.pool.SetNamespaceProxyLookup(s.activeNamespaceLocalProxy)
+		s.pool.SetNamespacePolicySync(s.syncNamespaceChromePolicy)
+		s.pool.SetNamespaceSleepHook(s.cleanupNamespaceProxyIfIdle)
+	} else if s.mgr != nil {
+		s.mgr.SetOnSleep(s.cleanupLegacyProxiesIfIdle)
 	}
 }
 
-// Close releases background proxy bridge listeners and workspace telemetry collectors.
+// Close releases background proxy bridge listeners, clears their Chrome proxy policies,
+// and stops workspace telemetry collectors.
 func (s *Server) Close() {
 	if s == nil {
 		return
 	}
 	if s.proxyBridge != nil {
-		s.proxyBridge.Close()
+		closedNS := s.proxyBridge.Close()
+		for _, ns := range closedNS {
+			_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "server_shutdown")
+		}
 	}
 	if s.cdp != nil {
 		stopTelemetryIfPresent(s.cdp)
+	}
+}
+
+func (s *Server) syncNamespaceChromePolicyAfterProxyChange(namespace, reason string) error {
+	ns := strings.ToLower(strings.TrimSpace(namespace))
+	if ns == "" {
+		ns = store.StandaloneNamespace
+	}
+	err := s.syncNamespaceChromePolicy(ns)
+	s.pendingProxySyncMu.Lock()
+	if s.pendingProxySyncNS == nil {
+		s.pendingProxySyncNS = make(map[string]struct{})
+	}
+	if err != nil {
+		s.pendingProxySyncNS[ns] = struct{}{}
+	} else {
+		delete(s.pendingProxySyncNS, ns)
+	}
+	s.pendingProxySyncMu.Unlock()
+	if err != nil {
+		log.Printf("[ange-chrome] warning: failed to sync Chrome proxy policy for namespace %q (%s): %v", ns, reason, err)
+	}
+	return err
+}
+
+func (s *Server) clearPendingProxyPolicySync(namespace string) {
+	ns := strings.ToLower(strings.TrimSpace(namespace))
+	if ns == "" {
+		ns = store.StandaloneNamespace
+	}
+	s.pendingProxySyncMu.Lock()
+	delete(s.pendingProxySyncNS, ns)
+	s.pendingProxySyncMu.Unlock()
+}
+
+func (s *Server) onProxyBridgeSweep() {
+	if s == nil {
+		return
+	}
+	s.pendingProxySyncMu.Lock()
+	pending := make([]string, 0, len(s.pendingProxySyncNS))
+	for ns := range s.pendingProxySyncNS {
+		pending = append(pending, ns)
+	}
+	now := time.Now()
+	needPeriodicReconcile := len(pending) > 0 || s.lastProxyReconcile.IsZero() || now.Sub(s.lastProxyReconcile) >= proxyPolicyPeriodicReconcileInterval
+	if needPeriodicReconcile {
+		s.lastProxyReconcile = now
+	}
+	s.pendingProxySyncMu.Unlock()
+
+	for _, ns := range pending {
+		_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "sweep_retry")
+	}
+	if needPeriodicReconcile {
+		s.reconcileStaleChromeProxyPolicies()
+	}
+}
+
+func (s *Server) flushNamespaceNetworkCacheBestEffort(namespace string) {
+	if s == nil {
+		return
+	}
+	if s.pool != nil {
+		inspectors := s.pool.ReadyCDPInspectorsByNamespace(namespace)
+		for _, insp := range inspectors {
+			if flusher, ok := insp.(cdpNetworkCacheFlusher); ok {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = flusher.FlushNetworkCacheBestEffort(ctx)
+				cancel()
+			}
+		}
+		return
+	}
+	if s.mgr != nil && s.mgr.State() == lifecycle.StateReady && s.cdp != nil {
+		if flusher, ok := s.cdp.(cdpNetworkCacheFlusher); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = flusher.FlushNetworkCacheBestEffort(ctx)
+			cancel()
+		}
 	}
 }
 
@@ -135,7 +394,21 @@ func (s *Server) cleanupNamespaceProxyIfIdle(namespace string) {
 		return
 	}
 	if s.proxyBridge.Unbind(ns) {
-		_ = s.syncNamespaceChromePolicy(ns)
+		_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "workspace_idle")
+	}
+}
+
+func (s *Server) cleanupLegacyProxiesIfIdle() {
+	if s == nil || s.pool != nil || s.proxyBridge == nil {
+		return
+	}
+	if s.namespaceHasActiveWorkspaces(store.StandaloneNamespace) {
+		return
+	}
+	for ns := range s.proxyBridge.ActiveLocalProxies() {
+		if s.proxyBridge.Unbind(ns) {
+			_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "legacy_workspace_idle")
+		}
 	}
 }
 
@@ -269,9 +542,9 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 	}
 
 	if changed {
-		if err := s.syncNamespaceChromePolicy(ns); err != nil {
+		if err := s.syncNamespaceChromePolicyAfterProxyChange(ns, "proxy_bind"); err != nil {
 			s.proxyBridge.Unbind(ns)
-			_ = s.syncNamespaceChromePolicy(ns)
+			_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "proxy_bind_rollback")
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "proxy_policy_sync_failed"})
 			return
 		}
@@ -294,6 +567,9 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 			fmt.Sprintf("热切工作区代理 [%s] -> %s (TTL=%ds)", ns, redactedUpstream, expSec),
 			false,
 		)
+	} else {
+		// Idempotent renewal: verify on-disk policy stays in sync (byte-identical no-op in the normal path).
+		_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "proxy_renew")
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -325,12 +601,13 @@ func (s *Server) handleAPIWorkspacesProxyDelete(w http.ResponseWriter, r *http.R
 		return
 	}
 	wasBound := s.proxyBridge.Unbind(ns)
-	if err := s.syncNamespaceChromePolicy(ns); err != nil {
+	if err := s.syncNamespaceChromePolicyAfterProxyChange(ns, "proxy_unbind"); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "proxy_policy_sync_failed"})
 		return
 	}
 
 	if wasBound {
+		s.flushNamespaceNetworkCacheBestEffort(ns)
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)
 		s.store.RecordAudit(
 			"WORKSPACE_PROXY_UNBIND",

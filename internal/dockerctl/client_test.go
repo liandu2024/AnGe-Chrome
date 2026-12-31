@@ -441,3 +441,45 @@ func TestCreateContainerFallsBackWhenMemoryAndSeccompUnsupported(t *testing.T) {
 		}
 	})
 }
+
+func TestInspectContainerDecodesNetworks(t *testing.T) {
+	srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1.45/containers/ange-chrome-gateway/json" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"Id":"gw1",
+			"Name":"/ange-chrome-gateway",
+			"State":{"Status":"running","Running":true,"ExitCode":0},
+			"NetworkSettings":{
+				"Networks":{
+					"ange-chrome-net":{
+						"IPAddress":"172.0.19.2",
+						"IPPrefixLen":24,
+						"GlobalIPv6Address":"fd00:19::2",
+						"GlobalIPv6PrefixLen":64
+					}
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	cli, err := NewClientWithDialer("socket-proxy:2375", "v1.45", srv.Listener.DialContext)
+	if err != nil {
+		t.Fatalf("NewClientWithDialer: %v", err)
+	}
+	st, err := cli.InspectContainer(context.Background(), "ange-chrome-gateway")
+	if err != nil {
+		t.Fatalf("InspectContainer: %v", err)
+	}
+	ep, ok := st.Networks["ange-chrome-net"]
+	if !ok {
+		t.Fatalf("expected ange-chrome-net network in %+v", st.Networks)
+	}
+	if ep.IPAddress != "172.0.19.2" || ep.IPPrefixLen != 24 || ep.GlobalIPv6Address != "fd00:19::2" || ep.GlobalIPv6PrefixLen != 64 {
+		t.Fatalf("unexpected network endpoint: %+v", ep)
+	}
+}

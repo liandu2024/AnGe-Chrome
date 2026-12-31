@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"ange-chrome/internal/cdp"
 	"ange-chrome/internal/config"
 	"ange-chrome/internal/dockerctl"
 	"ange-chrome/internal/driver"
@@ -483,5 +485,463 @@ func TestWorkspaceProxyAPI_VerifyBindManagedPolicyAndSleepCleanup(t *testing.T) 
 	})
 	if resp.StatusCode != 500 || !strings.Contains(string(body), "proxy_policy_sync_failed") || srvHandler.activeNamespaceLocalProxy("open-box") != "" {
 		t.Fatalf("policy failure left live proxy or false success: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestSelectPoolBridgeListenAddr(t *testing.T) {
+	mustPref := netip.MustParsePrefix
+	mustAddr := netip.MustParseAddr
+
+	t.Run("non-RFC1918 single-homed 172.0.19.2/24 binds bridge IP instead of 127.0.0.1", func(t *testing.T) {
+		listen, allowed := selectPoolBridgeListenAddr(
+			nil,
+			nil,
+			nil,
+			[]netip.Prefix{mustPref("172.0.19.2/24")},
+		)
+		if listen != "172.0.19.2:0" {
+			t.Fatalf("listenAddr = %q, want 172.0.19.2:0", listen)
+		}
+		if len(allowed) != 0 {
+			t.Fatalf("expected nil explicit allowed prefixes, got %v", allowed)
+		}
+	})
+
+	t.Run("CGNAT 100.64.1.5/24 binds bridge IP instead of 127.0.0.1", func(t *testing.T) {
+		listen, _ := selectPoolBridgeListenAddr(
+			nil,
+			nil,
+			nil,
+			[]netip.Prefix{mustPref("100.64.1.5/24")},
+		)
+		if listen != "100.64.1.5:0" {
+			t.Fatalf("listenAddr = %q, want 100.64.1.5:0", listen)
+		}
+	})
+
+	t.Run("multi-homed prefers Docker PoolNetwork IP and pins AllowedClientPrefixes", func(t *testing.T) {
+		listen, allowed := selectPoolBridgeListenAddr(
+			[]netip.Addr{mustAddr("172.0.19.2")},
+			[]netip.Prefix{mustPref("172.0.19.0/24")},
+			nil,
+			[]netip.Prefix{mustPref("172.18.0.2/16"), mustPref("172.0.19.2/24")},
+		)
+		if listen != "172.0.19.2:0" {
+			t.Fatalf("listenAddr = %q, want 172.0.19.2:0", listen)
+		}
+		if len(allowed) != 1 || allowed[0] != mustPref("172.0.19.0/24") {
+			t.Fatalf("allowed = %v, want [172.0.19.0/24]", allowed)
+		}
+	})
+
+	t.Run("multi-homed without Docker inspect or DNS falls back to :0 never 127.0.0.1:0", func(t *testing.T) {
+		listen, _ := selectPoolBridgeListenAddr(
+			nil,
+			nil,
+			nil,
+			[]netip.Prefix{mustPref("172.18.0.2/16"), mustPref("172.0.19.2/24")},
+		)
+		if listen != ":0" {
+			t.Fatalf("listenAddr = %q, want :0", listen)
+		}
+	})
+
+	t.Run("dual-stack PoolNetwork binds :0 and pins both subnets", func(t *testing.T) {
+		listen, allowed := selectPoolBridgeListenAddr(
+			[]netip.Addr{mustAddr("172.0.19.2"), mustAddr("fd00:19::2")},
+			[]netip.Prefix{mustPref("172.0.19.0/24"), mustPref("fd00:19::/64")},
+			nil,
+			[]netip.Prefix{mustPref("172.0.19.2/24"), mustPref("fd00:19::2/64")},
+		)
+		if listen != ":0" {
+			t.Fatalf("listenAddr = %q, want :0", listen)
+		}
+		if len(allowed) != 2 {
+			t.Fatalf("allowed = %v, want 2 dual-stack prefixes", allowed)
+		}
+	})
+
+	t.Run("DNS fallback matches local interface when Docker inspect is empty", func(t *testing.T) {
+		listen, allowed := selectPoolBridgeListenAddr(
+			nil,
+			nil,
+			[]netip.Addr{mustAddr("172.0.19.2")},
+			[]netip.Prefix{mustPref("172.18.0.2/16"), mustPref("172.0.19.2/24")},
+		)
+		if listen != "172.0.19.2:0" {
+			t.Fatalf("listenAddr = %q, want 172.0.19.2:0", listen)
+		}
+		if len(allowed) != 1 || allowed[0] != mustPref("172.0.19.0/24") {
+			t.Fatalf("allowed = %v, want [172.0.19.0/24]", allowed)
+		}
+	})
+
+	t.Run("zero non-loopback interfaces falls back to :0 never 127.0.0.1:0", func(t *testing.T) {
+		listen, _ := selectPoolBridgeListenAddr(nil, nil, nil, nil)
+		if listen != ":0" {
+			t.Fatalf("listenAddr = %q, want :0", listen)
+		}
+	})
+}
+
+func TestWorkspaceProxyPoolMode_LeaseExpiryRetryRaceShutdownAndOrphanReconcile(t *testing.T) {
+	pn := newServerPipeNet()
+	socksPrefix := "socks5" + "://"
+	upstreamAddr := startMinimalSOCKS5HandshakeServer(t, pn, "obuser", "obpass")
+	_, upstreamPort, _ := net.SplitHostPort(upstreamAddr)
+
+	rootDir := t.TempDir()
+	dataDir := filepath.Join(rootDir, "gateway")
+	policyDir := filepath.Join(rootDir, "chrome-policy")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(policyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant stale ProxySettings in an orphan ns-* directory NOT present in Store.KnownPolicyNamespaces().
+	orphanDir := filepath.Join(policyDir, "ns-deadbeefcafe")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orphanPolicyPath := filepath.Join(orphanDir, store.ChromeManagedPolicyFileName)
+	orphanStale := `{
+  "BrowserSignin": 0,
+  "ProxySettings": {
+    "ProxyMode": "fixed_servers",
+    "ProxyServer": "socks5://ange-chrome-gateway:49999"
+  },
+  "QuicAllowed": false,
+  "WebRtcIPHandling": "disable_non_proxied_udp"
+}
+`
+	if err := os.WriteFile(orphanPolicyPath, []byte(orphanStale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Listen:              ":8080",
+		Driver:              config.DriverSelkies,
+		DataDir:             dataDir,
+		HostDataDir:         rootDir,
+		ChromePolicyDir:     policyDir,
+		GatewayContainer:    "ange-chrome-gateway",
+		PoolEnabled:         true,
+		PoolNetwork:         "ange-chrome-net",
+		MaxActiveBrowsers:   2,
+		DefaultUIMode:       store.UIModeImmersive,
+		IdleTimeout:         15 * time.Minute,
+		DisconnectGrace:     120 * time.Second,
+		StopTimeout:         5 * time.Second,
+		WakingTimeout:       5 * time.Second,
+		SessionTTL:          time.Hour,
+		KeepAliveMaxMin:     360,
+		AllowPrivateURLs:    false,
+		ProbeMaxConcurrency: 2,
+		TrustProxy:          true,
+		InsecureCookie:      true,
+		APISecret:           strings.Repeat("P", 32),
+		SessionSecret:       strings.Repeat("Q", 32),
+		UpstreamUser:        "ange",
+		UpstreamPass:        "pass",
+		CDPProxyPort:        config.DefaultCDPProxyPort,
+	}
+
+	st, err := store.NewFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("store.NewFromConfig: %v", err)
+	}
+	defer st.Close()
+
+	_, openBoxKey, err := st.CreateAPIKey(store.CreateKeyInput{
+		Name:      "Open-Box Pool",
+		Caller:    "open-box",
+		Namespace: "open-box",
+		Scopes:    []string{store.ScopeBrowserRead, store.ScopeBrowserLaunch, store.ScopeBrowserControl},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	dockerMock := newMemPoolDocker(rootDir)
+	dockerMock.gatewayNetworks = map[string]dockerctl.ContainerNetwork{
+		"ange-chrome-net": {
+			IPAddress:   "172.0.19.2",
+			IPPrefixLen: 24,
+		},
+	}
+
+	var clockMu sync.Mutex
+	curNow := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	pool, err := lifecycle.NewPoolManager(lifecycle.PoolOptions{
+		Config:        cfg,
+		Docker:        dockerMock,
+		Store:         st,
+		ProbeInterval: 10 * time.Millisecond,
+		IdleCheckTick: time.Hour,
+		Now:           nowFn,
+		NewDriver: func(containerName, upstreamAddr, cdpAddr string) (driver.BrowserDriver, error) {
+			return &poolTestDriver{
+				docker:        dockerMock,
+				containerName: containerName,
+				upstreamAddr:  upstreamAddr,
+				cdpAddr:       cdpAddr,
+			}, nil
+		},
+		NewCDP: func(containerName, cdpAddr string, allowPrivate bool) cdp.Inspector {
+			return &fakeCDPInspector{}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer pool.Close()
+
+	if err := pool.ResolveHostMounts(context.Background()); err != nil {
+		t.Fatalf("ResolveHostMounts: %v", err)
+	}
+	gwAddrs, gwPrefs := pool.GatewayPoolNetworkAddrs()
+	if len(gwAddrs) != 1 || gwAddrs[0].String() != "172.0.19.2" || len(gwPrefs) != 1 || gwPrefs[0].String() != "172.0.19.0/24" {
+		t.Fatalf("GatewayPoolNetworkAddrs = (%v, %v), want (172.0.19.2, 172.0.19.0/24)", gwAddrs, gwPrefs)
+	}
+
+	var listenAddrMu sync.Mutex
+	var lastListenAddr string
+	srvHandler, err := New(Dependencies{
+		Config:                   cfg,
+		Store:                    st,
+		Pool:                     pool,
+		ProxyBridgeNow:           nowFn,
+		ProxyBridgeSweepInterval: 15 * time.Millisecond,
+		ProxyBridgeListenFn: func(network, address string) (net.Listener, error) {
+			listenAddrMu.Lock()
+			lastListenAddr = address
+			listenAddrMu.Unlock()
+			return pn.listen(network, address)
+		},
+		ProxyBridgeDialFn: pn.dial,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	readJSONMap := func(path string) map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", path, err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", path, err)
+		}
+		return out
+	}
+
+	// 1. Startup must reconcile orphan ns-*/ange-chrome.json and strip stale ProxySettings while keeping BrowserSignin.
+	orphanAfterStart := readJSONMap(orphanPolicyPath)
+	for _, k := range []string{"ProxySettings", "QuicAllowed", "WebRtcIPHandling"} {
+		if _, exists := orphanAfterStart[k]; exists {
+			t.Fatalf("startup failed to strip stale %s from orphan policy: %+v", k, orphanAfterStart)
+		}
+	}
+	if _, hasSignin := orphanAfterStart["BrowserSignin"]; !hasSignin {
+		t.Fatalf("startup reconciliation unexpectedly removed BrowserSignin: %+v", orphanAfterStart)
+	}
+
+	// 2. Pool-mode proxybridge MUST NOT listen on loopback (127.0.0.1:0).
+	if host, _, err := net.SplitHostPort(srvHandler.proxyBridge.ListenAddr()); err == nil && (host == "127.0.0.1" || host == "::1" || host == "localhost") {
+		t.Fatalf("pool-mode proxybridge ListenAddr must not be loopback, got %q", srvHandler.proxyBridge.ListenAddr())
+	}
+
+	gw := testpipe.NewServer(srvHandler)
+	defer gw.Close()
+	apiClient := gw.Client()
+
+	putProxy := func(ttlSec int) string {
+		t.Helper()
+		rawBody, _ := json.Marshal(map[string]any{
+			"userId":      "openbox-diag",
+			"proxyServer": socksPrefix + "obuser:obpass@127.0.0.1:" + upstreamPort,
+			"ttlSec":      ttlSec,
+		})
+		req, _ := http.NewRequest(http.MethodPut, gw.BaseURL+"/api/v1/workspaces/proxy", bytes.NewReader(rawBody))
+		req.Header.Set("Authorization", "Bearer "+openBoxKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := apiClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT proxy: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT proxy status=%d body=%s", resp.StatusCode, b)
+		}
+		var out struct {
+			LocalProxy string `json:"localProxy"`
+		}
+		_ = json.Unmarshal(b, &out)
+		return out.LocalProxy
+	}
+
+	nsPolicyPath := filepath.Join(policyDir, store.PolicyDirName("open-box"), store.ChromeManagedPolicyFileName)
+	localProxy := putProxy(30)
+	if !strings.HasPrefix(localProxy, socksPrefix+"ange-chrome-gateway:") {
+		t.Fatalf("localProxy = %q, want socks5://ange-chrome-gateway:<port>", localProxy)
+	}
+	listenAddrMu.Lock()
+	gotListen := lastListenAddr
+	listenAddrMu.Unlock()
+	if host, _, err := net.SplitHostPort(gotListen); err == nil && (host == "127.0.0.1" || host == "::1" || host == "localhost") {
+		t.Fatalf("pool-mode proxybridge bound loopback address %q for policy %q", gotListen, localProxy)
+	}
+
+	polBound := readJSONMap(nsPolicyPath)
+	if _, hasProxy := polBound["ProxySettings"]; !hasProxy {
+		t.Fatalf("expected ProxySettings written on bind, got %+v", polBound)
+	}
+
+	// 3. Lease expiry: listener closes AND ns-*/ange-chrome.json has ProxySettings stripped!
+	advance(35 * time.Second)
+	waitUntil := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	waitUntil("lease expiry policy cleanup", func() bool {
+		if srvHandler.activeNamespaceLocalProxy("open-box") != "" {
+			return false
+		}
+		raw, err := os.ReadFile(nsPolicyPath)
+		if err != nil {
+			return false
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil {
+			return false
+		}
+		_, hasProxy := m["ProxySettings"]
+		_, hasQuic := m["QuicAllowed"]
+		_, hasWebRTC := m["WebRtcIPHandling"]
+		return !hasProxy && !hasQuic && !hasWebRTC
+	})
+
+	// 4. Transient policy write failure during lease expiry self-heals on next OnSweep tick!
+	_ = putProxy(30)
+	if err := os.Remove(nsPolicyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(nsPolicyPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	advance(35 * time.Second)
+	waitUntil("listener expiry during unwritable policy", func() bool {
+		return srvHandler.activeNamespaceLocalProxy("open-box") == ""
+	})
+	// Restore file with stale ProxySettings while directory block is lifted -> OnSweep retry must strip it!
+	if err := os.Remove(nsPolicyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nsPolicyPath, []byte(orphanStale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil("sweep retry strips stale ProxySettings after transient failure", func() bool {
+		raw, err := os.ReadFile(nsPolicyPath)
+		if err != nil {
+			return false
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil {
+			return false
+		}
+		_, hasProxy := m["ProxySettings"]
+		return !hasProxy
+	})
+
+	// 5. Concurrent sync vs unbind under -race never leaves stale ProxySettings once unbound!
+	for i := 0; i < 8; i++ {
+		_ = putProxy(60)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = srvHandler.syncNamespaceChromePolicy("open-box")
+		}()
+		go func() {
+			defer wg.Done()
+			if srvHandler.proxyBridge.Unbind("open-box") {
+				_ = srvHandler.syncNamespaceChromePolicyAfterProxyChange("open-box", "race_test")
+			}
+		}()
+		wg.Wait()
+		polAfterRace := readJSONMap(nsPolicyPath)
+		if _, hasProxy := polAfterRace["ProxySettings"]; hasProxy {
+			t.Fatalf("iter %d: race left stale ProxySettings after unbind: %+v", i, polAfterRace)
+		}
+	}
+
+	// 6. Auto-sleep (OnSleep hook) unbinds active namespace proxy and strips ProxySettings!
+	_ = putProxy(180)
+	wsID, err := store.DeriveWorkspaceIdentity("open-box", "openbox-diag")
+	if err != nil {
+		t.Fatalf("DeriveWorkspaceIdentity: %v", err)
+	}
+	inst, err := pool.GetOrCreate(wsID, store.UIModeImmersive)
+	if err != nil {
+		t.Fatalf("pool.GetOrCreate: %v", err)
+	}
+	if _, err := inst.Manager.SleepNow(context.Background()); err != nil {
+		t.Fatalf("inst.Manager.SleepNow: %v", err)
+	}
+	// Make container running so SleepNow performs an actual transition to SLEEPING -> fires OnSleep hook.
+	dockerMock.mu.Lock()
+	dockerMock.containers[wsID.ContainerName] = &memContainer{
+		spec:    dockerctl.CreateContainerSpec{Name: wsID.ContainerName},
+		running: true,
+	}
+	dockerMock.mu.Unlock()
+	if err := inst.Manager.SyncState(context.Background()); err != nil {
+		t.Fatalf("SyncState: %v", err)
+	}
+	if _, err := inst.Manager.SleepNow(context.Background()); err != nil {
+		t.Fatalf("SleepNow running->sleeping: %v", err)
+	}
+	if got := srvHandler.activeNamespaceLocalProxy("open-box"); got != "" {
+		t.Fatalf("expected OnSleep hook to unbind proxy, still bound to %q", got)
+	}
+	if _, hasProxy := readJSONMap(nsPolicyPath)["ProxySettings"]; hasProxy {
+		t.Fatalf("expected OnSleep hook to strip ProxySettings from %s", nsPolicyPath)
+	}
+
+	// 7. Server.Close() shuts down active bridge AND strips ProxySettings from ns-*/ange-chrome.json!
+	_ = putProxy(180)
+	if _, hasProxy := readJSONMap(nsPolicyPath)["ProxySettings"]; !hasProxy {
+		t.Fatalf("expected ProxySettings present before Close()")
+	}
+	srvHandler.Close()
+	polAfterClose := readJSONMap(nsPolicyPath)
+	for _, k := range []string{"ProxySettings", "QuicAllowed", "WebRtcIPHandling"} {
+		if _, exists := polAfterClose[k]; exists {
+			t.Fatalf("Server.Close() left stale %s in %s: %+v", k, nsPolicyPath, polAfterClose)
+		}
 	}
 }

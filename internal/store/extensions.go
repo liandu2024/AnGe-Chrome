@@ -334,6 +334,13 @@ func WriteChromeManagedPolicyFileWithOptions(targetDir, filename string, syncCfg
 // WriteChromeManagedPolicyFileWithProxy atomically writes Chrome's official Linux managed policy JSON
 // (mode 0644, dir 0755) including optional zero-restart ProxySettings into targetDir/<filename>.
 func WriteChromeManagedPolicyFileWithProxy(targetDir, filename string, syncCfg ChromeSyncSettings, extCfg ChromeExtensionsSettings, allowNotifications bool, proxyServer string) error {
+	policy := BuildChromeManagedPolicyWithProxy(syncCfg, extCfg, allowNotifications, proxyServer)
+	return WriteChromeManagedPolicyMapAtomic(targetDir, filename, policy)
+}
+
+// WriteChromeManagedPolicyMapAtomic atomically writes policy as formatted JSON (mode 0644, dir 0755)
+// into targetDir/<filename>, skipping the write when existing file contents are byte-identical.
+func WriteChromeManagedPolicyMapAtomic(targetDir, filename string, policy map[string]any) error {
 	dir := strings.TrimSpace(targetDir)
 	if dir == "" {
 		return nil
@@ -346,7 +353,6 @@ func WriteChromeManagedPolicyFileWithProxy(targetDir, filename string, syncCfg C
 	}
 	_ = os.Chmod(dir, 0o755)
 
-	policy := BuildChromeManagedPolicyWithProxy(syncCfg, extCfg, allowNotifications, proxyServer)
 	payload, err := json.MarshalIndent(policy, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal chrome managed policy: %w", err)

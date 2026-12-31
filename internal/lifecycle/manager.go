@@ -77,6 +77,7 @@ type Options struct {
 	Now           func() time.Time
 	CloseAllWS    func() int
 	BeforeStart   func(ctx context.Context) error
+	OnSleep       func()
 }
 
 type wakeFlight struct {
@@ -191,6 +192,13 @@ func (m *Manager) SetBeforeStart(fn func(ctx context.Context) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.opts.BeforeStart = fn
+}
+
+// SetOnSleep wires an optional callback invoked whenever this manager transitions into SLEEPING state.
+func (m *Manager) SetOnSleep(fn func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.opts.OnSleep = fn
 }
 
 // ActiveWS returns the live count of open WebSocket streams for this manager.
@@ -1014,7 +1022,12 @@ func (m *Manager) sleep(ctx context.Context, onlyIdle bool) (State, error) {
 	m.drainDone = nil
 	close(drainDone)
 	finalState := m.state
+	onSleep := m.opts.OnSleep
 	m.mu.Unlock()
+
+	if finalState == StateSleeping && err == nil && onSleep != nil {
+		onSleep()
+	}
 
 	return finalState, err
 }
@@ -1179,5 +1192,10 @@ func (m *Manager) checkIdleOnce() {
 	}
 	m.drainDone = nil
 	close(drainDone)
+	onSleep := m.opts.OnSleep
 	m.mu.Unlock()
+
+	if err == nil && onSleep != nil {
+		onSleep()
+	}
 }

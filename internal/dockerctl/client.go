@@ -63,6 +63,14 @@ type MountPoint struct {
 	RW          bool   `json:"RW"`
 }
 
+// ContainerNetwork represents a Docker container's endpoint on a specific Docker network.
+type ContainerNetwork struct {
+	IPAddress           string `json:"IPAddress"`
+	IPPrefixLen         int    `json:"IPPrefixLen"`
+	GlobalIPv6Address   string `json:"GlobalIPv6Address"`
+	GlobalIPv6PrefixLen int    `json:"GlobalIPv6PrefixLen"`
+}
+
 // ContainerState represents the subset of Docker ContainerInspect used by AnGe-Chrome.
 type ContainerState struct {
 	ID        string
@@ -77,6 +85,7 @@ type ContainerState struct {
 	Env       []string
 	Labels    map[string]string
 	Mounts    []MountPoint
+	Networks  map[string]ContainerNetwork
 }
 
 // ManagedContainer summarizes a managed user browser container returned by ListManagedContainers.
@@ -451,7 +460,10 @@ func (c *Client) InspectContainer(ctx context.Context, name string) (ContainerSt
 			Env    []string          `json:"Env"`
 			Labels map[string]string `json:"Labels"`
 		} `json:"Config"`
-		Mounts []MountPoint `json:"Mounts"`
+		Mounts          []MountPoint `json:"Mounts"`
+		NetworkSettings struct {
+			Networks map[string]ContainerNetwork `json:"Networks"`
+		} `json:"NetworkSettings"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return ContainerState{}, fmt.Errorf("docker inspect decode JSON: %w", err)
@@ -468,6 +480,13 @@ func (c *Client) InspectContainer(ctx context.Context, name string) (ContainerSt
 	}
 	envCopy := make([]string, len(payload.Config.Env))
 	copy(envCopy, payload.Config.Env)
+	var networks map[string]ContainerNetwork
+	if len(payload.NetworkSettings.Networks) > 0 {
+		networks = make(map[string]ContainerNetwork, len(payload.NetworkSettings.Networks))
+		for k, v := range payload.NetworkSettings.Networks {
+			networks[k] = v
+		}
+	}
 	return ContainerState{
 		ID:        payload.ID,
 		Name:      strings.TrimPrefix(payload.Name, "/"),
@@ -481,6 +500,7 @@ func (c *Client) InspectContainer(ctx context.Context, name string) (ContainerSt
 		Env:       envCopy,
 		Labels:    labels,
 		Mounts:    payload.Mounts,
+		Networks:  networks,
 	}, nil
 }
 

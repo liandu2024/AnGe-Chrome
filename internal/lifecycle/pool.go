@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -179,10 +180,15 @@ type PoolManager struct {
 	hostFontsDir       string
 	hostInitDir        string
 	hostInitExplicit   bool
-	hostPolicyDir      string
-	targetImageID      string
-	snippetFn          func(r *http.Request) string
-	proxyLookupFn      func(namespace string) string
+	hostPolicyDir       string
+	targetImageID       string
+	gatewayPoolAddrs    []netip.Addr
+	gatewayPoolPrefixes []netip.Prefix
+	gatewayNetResolved  bool
+	snippetFn           func(r *http.Request) string
+	proxyLookupFn       func(namespace string) string
+	policySyncFn        func(namespace string) error
+	onNamespaceSleepFn  func(namespace string)
 }
 
 // NewPoolManager initializes a dynamic multi-user browser container pool.
@@ -264,6 +270,80 @@ func (p *PoolManager) SetNamespaceProxyLookup(fn func(namespace string) string) 
 	p.mu.Lock()
 	p.proxyLookupFn = fn
 	p.mu.Unlock()
+}
+
+// SetNamespacePolicySync wires the server's serialized namespace Chrome policy sync callback so container
+// provisioning cannot race with proxy unbind/expiry policy cleanup.
+func (p *PoolManager) SetNamespacePolicySync(fn func(namespace string) error) {
+	p.mu.Lock()
+	p.policySyncFn = fn
+	p.mu.Unlock()
+}
+
+// SetNamespaceSleepHook wires an optional callback invoked whenever a workspace container transitions to SLEEPING.
+func (p *PoolManager) SetNamespaceSleepHook(fn func(namespace string)) {
+	p.mu.Lock()
+	p.onNamespaceSleepFn = fn
+	list := make([]*WorkspaceInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		list = append(list, inst)
+	}
+	p.mu.Unlock()
+
+	for _, inst := range list {
+		ns := inst.Identity.Namespace
+		if fn == nil {
+			inst.Manager.SetOnSleep(nil)
+		} else {
+			inst.Manager.SetOnSleep(func() {
+				p.notifyNamespaceSleep(ns)
+			})
+		}
+	}
+}
+
+func (p *PoolManager) notifyNamespaceSleep(namespace string) {
+	p.mu.RLock()
+	fn := p.onNamespaceSleepFn
+	p.mu.RUnlock()
+	if fn != nil {
+		fn(namespace)
+	}
+}
+
+// GatewayPoolNetworkAddrs returns the gateway container's discovered IP addresses and subnets on PoolNetwork.
+func (p *PoolManager) GatewayPoolNetworkAddrs() ([]netip.Addr, []netip.Prefix) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	addrs := make([]netip.Addr, len(p.gatewayPoolAddrs))
+	copy(addrs, p.gatewayPoolAddrs)
+	prefixes := make([]netip.Prefix, len(p.gatewayPoolPrefixes))
+	copy(prefixes, p.gatewayPoolPrefixes)
+	return addrs, prefixes
+}
+
+// ReadyCDPInspectorsByNamespace returns CDP inspectors for all currently READY workspaces in namespace.
+func (p *PoolManager) ReadyCDPInspectorsByNamespace(namespace string) []cdp.Inspector {
+	ns := strings.ToLower(strings.TrimSpace(namespace))
+	if ns == "" {
+		ns = store.StandaloneNamespace
+	}
+	p.mu.RLock()
+	list := make([]*WorkspaceInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		if strings.EqualFold(inst.Identity.Namespace, ns) {
+			list = append(list, inst)
+		}
+	}
+	p.mu.RUnlock()
+
+	var ready []cdp.Inspector
+	for _, inst := range list {
+		if inst.Manager != nil && inst.CDP != nil && inst.Manager.State() == StateReady {
+			ready = append(ready, inst.CDP)
+		}
+	}
+	return ready
 }
 
 // NamespaceHasActiveWS reports whether any workspace belonging to namespace currently has an open desktop WebSocket stream.
@@ -384,15 +464,18 @@ func (p *PoolManager) UpdateNamespacePolicy(namespace string) {
 
 // ResolveHostMounts inspects the gateway container's own mounts when ANGE_CHROME_HOST_DATA_DIR / HOST_FONTS_DIR /
 // HOST_INIT_DIR / HOST_POLICY_DIR are not explicitly configured, deriving exact host paths so `docker compose up -d` works zero-config.
+// It also captures the gateway container's endpoint IP(s) and subnet(s) on PoolNetwork for pool-mode proxybridge binding.
 func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 	p.mu.RLock()
 	needData := p.hostDataDir == ""
 	needFonts := p.hostFontsDir == "" && strings.TrimSpace(p.cfg.FontsDir) != ""
 	needInit := !p.hostInitExplicit && (p.hostInitDir == "" || p.hostGatewayDataDir == "")
 	needPolicy := p.hostPolicyDir == "" && strings.TrimSpace(p.cfg.ChromePolicyDir) != ""
+	needMounts := needData || needFonts || needInit || needPolicy
+	needNetwork := !p.gatewayNetResolved && strings.TrimSpace(p.cfg.GatewayContainer) != ""
 	p.mu.RUnlock()
 
-	if !needData && !needFonts && !needInit && !needPolicy {
+	if !needMounts && !needNetwork {
 		p.mu.Lock()
 		if p.hostFontsDir == "" && p.hostDataDir != "" {
 			p.hostFontsDir = filepath.Join(p.hostDataDir, "fonts")
@@ -426,6 +509,26 @@ func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if inspected != nil {
+		p.recordGatewayPoolNetworkLocked(inspected.Networks)
+	} else if !needMounts {
+		// Host mounts were already explicitly configured; gateway inspect for network discovery is best-effort.
+		p.gatewayNetResolved = true
+		if p.hostFontsDir == "" && p.hostDataDir != "" {
+			p.hostFontsDir = filepath.Join(p.hostDataDir, "fonts")
+		}
+		p.refreshEmbeddedHostInitLocked()
+		return nil
+	}
+
+	if !needMounts {
+		if p.hostFontsDir == "" && p.hostDataDir != "" {
+			p.hostFontsDir = filepath.Join(p.hostDataDir, "fonts")
+		}
+		p.refreshEmbeddedHostInitLocked()
+		return nil
+	}
 
 	if inspected == nil && lastErr != nil {
 		return fmt.Errorf("inspect gateway mounts: %w", lastErr)
@@ -501,6 +604,73 @@ func (p *PoolManager) ResolveHostMounts(ctx context.Context) error {
 	}
 	p.refreshEmbeddedHostInitLocked()
 	return nil
+}
+
+func (p *PoolManager) recordGatewayPoolNetworkLocked(networks map[string]dockerctl.ContainerNetwork) {
+	p.gatewayNetResolved = true
+	if len(networks) == 0 {
+		return
+	}
+	poolNet := strings.TrimSpace(p.cfg.PoolNetwork)
+	if poolNet == "" {
+		poolNet = "ange-chrome-net"
+	}
+
+	var matched []dockerctl.ContainerNetwork
+	if ep, ok := networks[poolNet]; ok {
+		matched = append(matched, ep)
+	} else {
+		var suffixMatches []string
+		for name := range networks {
+			if strings.EqualFold(name, poolNet) || strings.HasSuffix(strings.ToLower(name), "_"+strings.ToLower(poolNet)) {
+				suffixMatches = append(suffixMatches, name)
+			}
+		}
+		sort.Strings(suffixMatches)
+		for _, name := range suffixMatches {
+			matched = append(matched, networks[name])
+		}
+	}
+
+	var addrs []netip.Addr
+	var prefixes []netip.Prefix
+	seenAddr := make(map[netip.Addr]struct{})
+	seenPref := make(map[netip.Prefix]struct{})
+	addEndpoint := func(rawIP string, prefixLen int) {
+		raw := strings.TrimSpace(rawIP)
+		if raw == "" {
+			return
+		}
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			return
+		}
+		ip = ip.Unmap()
+		if !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+			return
+		}
+		if _, dup := seenAddr[ip]; !dup {
+			seenAddr[ip] = struct{}{}
+			addrs = append(addrs, ip)
+		}
+		if prefixLen > 0 {
+			if pref := netip.PrefixFrom(ip, prefixLen); pref.IsValid() {
+				masked := pref.Masked()
+				if _, dup := seenPref[masked]; !dup {
+					seenPref[masked] = struct{}{}
+					prefixes = append(prefixes, masked)
+				}
+			}
+		}
+	}
+	for _, ep := range matched {
+		addEndpoint(ep.IPAddress, ep.IPPrefixLen)
+		addEndpoint(ep.GlobalIPv6Address, ep.GlobalIPv6PrefixLen)
+	}
+	if len(addrs) > 0 {
+		p.gatewayPoolAddrs = addrs
+		p.gatewayPoolPrefixes = prefixes
+	}
 }
 
 // Reconcile discovers existing managed containers (ange.chrome.managed=true) and persisted workspace records on startup.
@@ -759,6 +929,7 @@ func (p *PoolManager) GetOrCreate(id store.WorkspaceIdentity, requestedUIMode st
 	}
 
 	effIdle := time.Duration(eff.IdleTimeoutMin) * time.Minute
+	ns := id.Namespace
 	mgr := NewManager(p.docker, drv, cdpInspector, Options{
 		TargetContainer:       id.ContainerName,
 		AllowMissingContainer: true,
@@ -773,6 +944,9 @@ func (p *PoolManager) GetOrCreate(id store.WorkspaceIdentity, requestedUIMode st
 		Now:                   p.opts.Now,
 		BeforeStart: func(ctx context.Context) error {
 			return p.ensureWorkspaceContainerProvisioned(ctx, inst)
+		},
+		OnSleep: func() {
+			p.notifyNamespaceSleep(ns)
 		},
 	})
 
@@ -1176,13 +1350,18 @@ func (p *PoolManager) needStandaloneExtTemplatesUpgrade(id store.WorkspaceIdenti
 }
 
 func (p *PoolManager) ensureNamespacePolicyFileBestEffort(namespace string) {
+	p.mu.RLock()
+	syncFn := p.policySyncFn
+	lookup := p.proxyLookupFn
+	p.mu.RUnlock()
+	if syncFn != nil {
+		_ = syncFn(namespace)
+		return
+	}
 	baseDir := strings.TrimSpace(p.cfg.ChromePolicyDir)
 	if baseDir == "" {
 		return
 	}
-	p.mu.RLock()
-	lookup := p.proxyLookupFn
-	p.mu.RUnlock()
 	localProxy := ""
 	if lookup != nil {
 		localProxy = lookup(namespace)

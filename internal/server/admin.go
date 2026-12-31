@@ -1338,6 +1338,11 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 		if s.pool != nil {
 			s.pool.UpdateNamespacePolicy(updated.EffectiveNamespace)
 		}
+		if hadPrevKey && prevKey.EffectiveNamespace != "" && prevKey.EffectiveNamespace != store.StandaloneNamespace && !s.store.IsNamespaceReferenced(prevKey.EffectiveNamespace) {
+			if s.proxyBridge != nil && s.proxyBridge.Unbind(prevKey.EffectiveNamespace) {
+				_ = s.syncNamespaceChromePolicyAfterProxyChange(prevKey.EffectiveNamespace, "key_namespace_unreferenced")
+			}
+		}
 		if hadPrevKey && prevKey.EffectiveNamespace != updated.EffectiveNamespace {
 			s.hotSwitchUIModeWorkspaces(r.Context(), updated.EffectiveNamespace)
 			s.hotSyncMobileAutoAdaptWorkspaces(r.Context(), updated.EffectiveNamespace)
@@ -1762,14 +1767,16 @@ func (s *Server) clearOrphanNamespace(ns, ip string) {
 	if ns == "" || ns == store.StandaloneNamespace || s.store.IsNamespaceReferenced(ns) {
 		return
 	}
-	if s.proxyBridge != nil {
-		s.proxyBridge.Unbind(ns)
+	if s.proxyBridge != nil && s.proxyBridge.Unbind(ns) {
+		_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "orphan_namespace_purge")
 	}
 	s.policySyncMu.Lock()
 	defer s.policySyncMu.Unlock()
 	if policyRoot := strings.TrimSpace(s.cfg.ChromePolicyDir); policyRoot != "" {
 		if err := os.RemoveAll(filepath.Join(policyRoot, store.PolicyDirName(ns))); err != nil {
 			s.store.RecordAudit("POLICY_CLEANUP_FAILED", store.AuditCategoryControl, "管理员 Web 会话", ip, ns+": "+err.Error(), true)
+		} else {
+			s.clearPendingProxyPolicySync(ns)
 		}
 	}
 }
@@ -1779,8 +1786,8 @@ func (s *Server) purgeOrphanNamespaceWorkspaces(ctx context.Context, namespace, 
 	if ns == "" || ns == store.StandaloneNamespace || s.store.IsNamespaceReferenced(ns) {
 		return 0, 0
 	}
-	if s.proxyBridge != nil {
-		s.proxyBridge.Unbind(ns)
+	if s.proxyBridge != nil && s.proxyBridge.Unbind(ns) {
+		_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "orphan_namespace_purge")
 	}
 	targets := make(map[string]store.WorkspaceIdentity)
 	for _, id := range s.store.WorkspacesByNamespace(ns) {

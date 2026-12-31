@@ -42,18 +42,20 @@ var copyBufPool = sync.Pool{
 
 // Options configures a workspace SOCKS5 proxy bridge Manager.
 type Options struct {
-	GatewayHost      string
-	ListenAddr       string
-	SelfPorts        []int
-	SelfHosts        []string
-	DialTimeout      time.Duration
-	SweepInterval    time.Duration
-	Now              func() time.Time
-	ListenFunc       func(network, address string) (net.Listener, error)
-	DialContext      func(ctx context.Context, network, address string) (net.Conn, error)
-	HasActiveWS      func(namespace string) bool
-	OnExpire         func(namespace string)
-	AllowedClientIPs func(namespace string) []netip.Addr
+	GatewayHost           string
+	ListenAddr            string
+	SelfPorts             []int
+	SelfHosts             []string
+	AllowedClientPrefixes []netip.Prefix
+	DialTimeout           time.Duration
+	SweepInterval         time.Duration
+	Now                   func() time.Time
+	ListenFunc            func(network, address string) (net.Listener, error)
+	DialContext           func(ctx context.Context, network, address string) (net.Conn, error)
+	HasActiveWS           func(namespace string) bool
+	OnExpire              func(namespace string)
+	OnSweep               func()
+	AllowedClientIPs      func(namespace string) []netip.Addr
 }
 
 type upstreamConfig struct {
@@ -89,19 +91,81 @@ type Manager struct {
 	dialFn           func(ctx context.Context, network, address string) (net.Conn, error)
 	hasActiveWS      func(namespace string) bool
 	onExpire         func(namespace string)
+	onSweep          func()
 	allowedClientIPs func(namespace string) []netip.Addr
 
-	selfPorts     map[int]struct{}
-	selfHosts     map[string]struct{}
-	selfIPs       map[netip.Addr]struct{}
-	allowedClient []netip.Prefix
+	selfPorts       map[int]struct{}
+	selfHosts       map[string]struct{}
+	explicitAllowed bool
+
+	netMu              sync.RWMutex
+	selfIPs            map[netip.Addr]struct{}
+	allowedClient      []netip.Prefix
+	lastAllowedRefresh time.Time
 
 	mu      sync.RWMutex
 	bridges map[string]*namespaceBridge
 	closed  bool
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	stopCh    chan struct{}
+	sweepDone chan struct{}
+	stopOnce  sync.Once
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	return isLoopbackHost(host)
+}
+
+func snapshotLocalInterfaceNetInfo() (map[netip.Addr]struct{}, []netip.Prefix) {
+	selfIPs := make(map[netip.Addr]struct{})
+	var prefixes []netip.Prefix
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return selfIPs, prefixes
+	}
+	seenPrefix := make(map[netip.Prefix]struct{})
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		parsed, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		unmapped := parsed.Unmap()
+		selfIPs[unmapped] = struct{}{}
+		ones, _ := ipNet.Mask.Size()
+		if ipNet.IP.To4() != nil && len(ipNet.Mask) == 16 {
+			ones -= 96
+		}
+		if ones >= 0 {
+			if pref := netip.PrefixFrom(unmapped, ones); pref.IsValid() {
+				masked := pref.Masked()
+				if _, dup := seenPrefix[masked]; !dup {
+					seenPrefix[masked] = struct{}{}
+					prefixes = append(prefixes, masked)
+				}
+			}
+		}
+	}
+	return selfIPs, prefixes
 }
 
 // NewManager creates and starts a WorkspaceProxyBridge Manager.
@@ -112,7 +176,12 @@ func NewManager(opts Options) *Manager {
 	}
 	listenAddr := strings.TrimSpace(opts.ListenAddr)
 	if listenAddr == "" {
-		listenAddr = "0.0.0.0:0"
+		listenAddr = ":0"
+	}
+	// Never pair a remote container GatewayHost (e.g. "ange-chrome-gateway") with a loopback-only
+	// listen address; browser containers on the bridge network would always get ECONNREFUSED.
+	if !isLoopbackHost(gwHost) && isLoopbackListenAddr(listenAddr) {
+		listenAddr = ":0"
 	}
 	dialTimeout := opts.DialTimeout
 	if dialTimeout <= 0 {
@@ -152,24 +221,30 @@ func NewManager(opts Options) *Manager {
 		}
 	}
 
-	selfIPs := make(map[netip.Addr]struct{})
+	selfIPs, ifacePrefixes := snapshotLocalInterfaceNetInfo()
 	var allowedClient []netip.Prefix
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range addrs {
-			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
-				if parsed, ok := netip.AddrFromSlice(ipNet.IP); ok {
-					unmapped := parsed.Unmap()
-					selfIPs[unmapped] = struct{}{}
-					ones, _ := ipNet.Mask.Size()
-					if ipNet.IP.To4() != nil && len(ipNet.Mask) == 16 {
-						ones -= 96
-					}
-					if ones >= 0 {
-						allowedClient = append(allowedClient, netip.PrefixFrom(unmapped, ones).Masked())
-					}
-				}
+	explicitAllowed := false
+	if len(opts.AllowedClientPrefixes) > 0 {
+		seen := make(map[netip.Prefix]struct{}, len(opts.AllowedClientPrefixes))
+		for _, p := range opts.AllowedClientPrefixes {
+			if !p.IsValid() {
+				continue
+			}
+			masked := netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+			if !masked.IsValid() {
+				continue
+			}
+			if _, dup := seen[masked]; !dup {
+				seen[masked] = struct{}{}
+				allowedClient = append(allowedClient, masked)
 			}
 		}
+		if len(allowedClient) > 0 {
+			explicitAllowed = true
+		}
+	}
+	if !explicitAllowed {
+		allowedClient = ifacePrefixes
 	}
 
 	m := &Manager{
@@ -181,13 +256,16 @@ func NewManager(opts Options) *Manager {
 		dialFn:           opts.DialContext,
 		hasActiveWS:      opts.HasActiveWS,
 		onExpire:         opts.OnExpire,
+		onSweep:          opts.OnSweep,
 		allowedClientIPs: opts.AllowedClientIPs,
 		selfPorts:        selfPorts,
 		selfHosts:        selfHosts,
+		explicitAllowed:  explicitAllowed,
 		selfIPs:          selfIPs,
 		allowedClient:    allowedClient,
 		bridges:          make(map[string]*namespaceBridge),
 		stopCh:           make(chan struct{}),
+		sweepDone:        make(chan struct{}),
 	}
 
 	if m.dialFn == nil {
@@ -210,10 +288,7 @@ func NewManager(opts Options) *Manager {
 				}
 				if p, pErr := strconv.Atoi(portStr); pErr == nil {
 					if m.isSelfOrBridgePort(p) {
-						if ip.IsLoopback() {
-							return errors.New("resolved upstream proxy targets gateway self or bridge port")
-						}
-						if _, isSelfIP := selfIPs[ip]; isSelfIP {
+						if ip.IsLoopback() || m.isSelfIP(ip) {
 							return errors.New("resolved upstream proxy targets gateway self or bridge port")
 						}
 					}
@@ -226,6 +301,21 @@ func NewManager(opts Options) *Manager {
 
 	go m.sweepLoop(sweepInterval)
 	return m
+}
+
+// ListenAddr returns the configured TCP listen address template used when opening bridge listeners.
+func (m *Manager) ListenAddr() string {
+	if m == nil {
+		return ""
+	}
+	return m.listenAddr
+}
+
+func (m *Manager) isSelfIP(ip netip.Addr) bool {
+	m.netMu.RLock()
+	_, ok := m.selfIPs[ip.Unmap()]
+	m.netMu.RUnlock()
+	return ok
 }
 
 func trueHashVal() struct{} { return struct{}{} }
@@ -252,8 +342,9 @@ func normalizeNamespaceKey(namespace string) string {
 	return ns
 }
 
-// Close stops the background lease sweeper and tears down all active namespace bridges.
-func (m *Manager) Close() {
+// Close stops the background lease sweeper, tears down all active namespace bridges,
+// and returns the list of namespaces whose listeners were closed.
+func (m *Manager) Close() []string {
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
 	})
@@ -261,8 +352,10 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
 	list := make([]*namespaceBridge, 0, len(m.bridges))
+	closedNS := make([]string, 0, len(m.bridges))
 	for ns, br := range m.bridges {
 		list = append(list, br)
+		closedNS = append(closedNS, ns)
 		delete(m.bridges, ns)
 	}
 	m.mu.Unlock()
@@ -270,6 +363,8 @@ func (m *Manager) Close() {
 	for _, br := range list {
 		br.shutdown()
 	}
+	<-m.sweepDone
+	return closedNS
 }
 
 // Bind creates or atomically updates the local SOCKS5 proxy bridge for namespace.
@@ -315,6 +410,9 @@ func (m *Manager) BindOrRenew(namespace string, upstream *url.URL, ttl time.Dura
 	}
 
 	ln, err := m.listenFn("tcp", m.listenAddr)
+	if err != nil && errors.Is(err, syscall.EADDRNOTAVAIL) && m.listenAddr != ":0" && !isLoopbackHost(m.gatewayHost) {
+		ln, err = m.listenFn("tcp", ":0")
+	}
 	if err != nil {
 		m.mu.Unlock()
 		return "", 0, false, fmt.Errorf("listen local workspace proxy bridge: %w", err)
@@ -402,6 +500,22 @@ func (m *Manager) ActiveLocalProxy(namespace string) string {
 	return br.localURL
 }
 
+// ActiveLocalProxies returns a snapshot map of all currently active namespace -> local SOCKS5 URL bindings.
+func (m *Manager) ActiveLocalProxies() map[string]string {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]string, len(m.bridges))
+	for ns, br := range m.bridges {
+		if br != nil && br.localURL != "" {
+			out[ns] = br.localURL
+		}
+	}
+	return out
+}
+
 // VerifyUpstream verifies TCP reachability and protocol/authentication handshake against upstream
 // without binding or mutating any workspace state.
 func (m *Manager) VerifyUpstream(ctx context.Context, upstream *url.URL) error {
@@ -463,6 +577,7 @@ func (m *Manager) VerifyUpstream(ctx context.Context, upstream *url.URL) error {
 }
 
 func (m *Manager) sweepLoop(interval time.Duration) {
+	defer close(m.sweepDone)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -471,6 +586,9 @@ func (m *Manager) sweepLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			m.sweepExpired()
+			if m.onSweep != nil {
+				m.onSweep()
+			}
 		}
 	}
 }
@@ -668,9 +786,30 @@ func (m *Manager) isAllowedClientConn(namespace string, c net.Conn) bool {
 			return false
 		}
 	}
+	m.netMu.RLock()
 	for _, pref := range m.allowedClient {
 		if pref.Contains(ip) {
+			m.netMu.RUnlock()
 			return true
+		}
+	}
+	needRefresh := !m.explicitAllowed && (len(m.allowedClient) == 0 || m.now().Sub(m.lastAllowedRefresh) >= 30*time.Second)
+	m.netMu.RUnlock()
+
+	if needRefresh {
+		selfIPs, ifacePrefixes := snapshotLocalInterfaceNetInfo()
+		m.netMu.Lock()
+		m.selfIPs = selfIPs
+		if !m.explicitAllowed {
+			m.allowedClient = ifacePrefixes
+		}
+		m.lastAllowedRefresh = m.now()
+		allowed := m.allowedClient
+		m.netMu.Unlock()
+		for _, pref := range allowed {
+			if pref.Contains(ip) {
+				return true
+			}
 		}
 	}
 	return false
@@ -872,8 +1011,7 @@ func (m *Manager) isGatewaySelfEndpoint(rawHost string, port int) bool {
 		if unmapped.IsLoopback() || unmapped.IsUnspecified() {
 			return true
 		}
-		_, isOwnIP := m.selfIPs[unmapped]
-		return isOwnIP
+		return m.isSelfIP(unmapped)
 	}
 	if _, ok := m.selfHosts[hostLower]; ok {
 		return true

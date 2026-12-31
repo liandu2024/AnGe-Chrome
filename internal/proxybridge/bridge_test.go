@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -781,5 +782,84 @@ func TestManager_BindOrRenewIdempotentPreservesInFlightConnections(t *testing.T)
 	_, rErr := conn.Read(probe[:])
 	if ne, ok := rErr.(net.Error); !ok || !ne.Timeout() {
 		t.Fatalf("expected active connection to remain open after idempotent renewal, got read err=%v", rErr)
+	}
+}
+
+type fakeRemoteAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c fakeRemoteAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestManager_RemoteGatewayHostGuardClientPrefixesAndCloseReturnsNamespaces(t *testing.T) {
+	pn := newPipeNetwork()
+	socksPrefix := "socks5" + "://"
+	up := startMockSOCKS5Upstream(t, pn, "", "", "NODE-NET", false)
+
+	var sweepCount atomic.Int32
+	var boundAddr string
+	mgr := NewManager(Options{
+		GatewayHost: "ange-chrome-gateway",
+		ListenAddr:  "127.0.0.1:0", // Deliberately broken loopback listenAddr for remote gateway host; must be guarded to ":0".
+		AllowedClientPrefixes: []netip.Prefix{
+			netip.MustParsePrefix("172.0.19.0/24"),
+		},
+		SweepInterval: 10 * time.Millisecond,
+		OnSweep: func() {
+			sweepCount.Add(1)
+		},
+		ListenFunc: func(network, address string) (net.Listener, error) {
+			boundAddr = address
+			return pn.listen(network, address)
+		},
+		DialContext: pn.dialContext,
+	})
+
+	if mgr.ListenAddr() != ":0" {
+		t.Fatalf("expected non-loopback GatewayHost to override loopback ListenAddr to :0, got %q", mgr.ListenAddr())
+	}
+
+	if _, _, err := mgr.Bind("open-box", mustParseProxyURL(t, socksPrefix+up.addr), 120*time.Second, false); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if boundAddr != ":0" {
+		t.Fatalf("listen called with %q, want :0", boundAddr)
+	}
+
+	// Verify explicit AllowedClientPrefixes permits 172.0.19.0/24 and loopback while rejecting foreign subnets.
+	allowedConn := fakeRemoteAddrConn{remote: &net.TCPAddr{IP: net.ParseIP("172.0.19.10"), Port: 54321}}
+	if !mgr.isAllowedClientConn("open-box", allowedConn) {
+		t.Fatalf("expected 172.0.19.10 to be allowed by AllowedClientPrefixes")
+	}
+	deniedConn := fakeRemoteAddrConn{remote: &net.TCPAddr{IP: net.ParseIP("172.18.0.5"), Port: 54321}}
+	if mgr.isAllowedClientConn("open-box", deniedConn) {
+		t.Fatalf("expected foreign subnet 172.18.0.5 to be denied when AllowedClientPrefixes is pinned to 172.0.19.0/24")
+	}
+	loopbackConn := fakeRemoteAddrConn{remote: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}}
+	if !mgr.isAllowedClientConn("open-box", loopbackConn) {
+		t.Fatalf("expected loopback 127.0.0.1 to remain allowed")
+	}
+
+	active := mgr.ActiveLocalProxies()
+	if len(active) != 1 || active["open-box"] == "" {
+		t.Fatalf("ActiveLocalProxies = %+v, want open-box entry", active)
+	}
+
+	// Wait briefly to confirm OnSweep runs.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && sweepCount.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sweepCount.Load() == 0 {
+		t.Fatalf("expected OnSweep callback to be invoked")
+	}
+
+	closedNS := mgr.Close()
+	if len(closedNS) != 1 || closedNS[0] != "open-box" {
+		t.Fatalf("Close() returned %v, want [open-box]", closedNS)
+	}
+	if len(mgr.ActiveLocalProxies()) != 0 {
+		t.Fatalf("expected no active local proxies after Close()")
 	}
 }
