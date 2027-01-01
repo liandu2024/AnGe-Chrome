@@ -50,6 +50,12 @@ var baselineLatinFallbacks = []string{
 	"Liberation Sans",
 }
 
+var baselineMonoFallbacks = []string{
+	"JetBrains Mono",
+	"Liberation Mono",
+	"Noto Sans Mono CJK SC",
+}
+
 // BuiltinFontSpec defines a commercial-safe open-source built-in font family group.
 type BuiltinFontSpec struct {
 	ID              string   `json:"id"`
@@ -121,9 +127,10 @@ type Inventory struct {
 	CustomFiles             []CustomFontFile        `json:"customFiles"`
 	AvailableFallbacks      []string                `json:"availableFallbacks"`
 	AvailableLatinFallbacks []string                `json:"availableLatinFallbacks"`
+	AvailableMonoFallbacks  []string                `json:"availableMonoFallbacks"`
 }
 
-// BuiltinFontCatalog returns the 5 canonical built-in open-source font groups.
+// BuiltinFontCatalog returns the 6 canonical built-in open-source font groups.
 func BuiltinFontCatalog() []BuiltinFontSpec {
 	return []BuiltinFontSpec{
 		{
@@ -160,18 +167,26 @@ func BuiltinFontCatalog() []BuiltinFontSpec {
 			MatchFamilies: []string{"Inter", "Inter Variable"},
 		},
 		{
+			ID:            "jetbrains-mono",
+			Name:          "JetBrains Mono",
+			Glyph:         "{}",
+			Role:          "latin_mono",
+			License:       "sil_ofl",
+			MatchFamilies: []string{"JetBrains Mono", "JetBrainsMono"},
+		},
+		{
 			ID:              "system-base",
 			Name:            "Noto Sans CJK SC / Liberation / Emoji",
 			Glyph:           "基",
 			Role:            "image_base",
 			License:         "preinstalled",
 			AlwaysInstalled: true,
-			MatchFamilies:   []string{"Noto Sans CJK SC", "Liberation Sans", "Noto Color Emoji"},
+			MatchFamilies:   []string{"Noto Sans CJK SC", "Liberation Sans", "Liberation Mono", "Noto Sans Mono CJK SC", "Noto Color Emoji"},
 		},
 	}
 }
 
-// ProprietaryFontCatalog returns the 7 commercial font reference rows.
+// ProprietaryFontCatalog returns the 8 commercial font reference rows.
 func ProprietaryFontCatalog() []ProprietaryFontRef {
 	appleFontsURL := "https://" + "developer.apple.com/fonts/"
 	return []ProprietaryFontRef{
@@ -223,6 +238,21 @@ func ProprietaryFontCatalog() []ProprietaryFontRef {
 				{Label: "Apple Developer Fonts", Kind: "url", Target: appleFontsURL},
 			},
 			MatchFamilies: []string{"SF Pro", "SF Pro Text", "SF Pro Display", "SF Pro Rounded"},
+		},
+		{
+			ID:             "sf-mono",
+			Name:           "苹果等宽 · SF Mono / Menlo",
+			NameZhTW:       "蘋果等寬 · SF Mono / Menlo",
+			NameEn:         "Apple Monospace · SF Mono / Menlo",
+			SuggestedFiles: "SF-Mono-*.otf / SFNSMono.ttf / Menlo.ttc",
+			SourceHint:     "Apple Developer Fonts / macOS 系统字体",
+			SourceHintZhTW: "Apple Developer Fonts / macOS 系統字體",
+			SourceHintEn:   "Apple Developer Fonts / macOS System Fonts",
+			SourceLinks: []FontSourceLink{
+				{Label: "Apple Developer Fonts", Kind: "url", Target: appleFontsURL},
+				{Label: "macOS /System/Library/Fonts/", Kind: "path", Target: "/System/Library/Fonts/", OS: "macos"},
+			},
+			MatchFamilies: []string{"SF Mono", "SFMono-Regular", ".SF NS Mono", "Menlo", "Monaco", "Consolas"},
 		},
 		{
 			ID:             "microsoft-yahei",
@@ -564,14 +594,18 @@ func containsHanRune(s string) bool {
 	return false
 }
 
-func buildKnownScriptSets(builtinSpecs []BuiltinFontSpec, propSpecs []ProprietaryFontRef) (knownCJK, knownLatin map[string]bool) {
+func buildKnownScriptSets(builtinSpecs []BuiltinFontSpec, propSpecs []ProprietaryFontRef) (knownCJK, knownLatin, knownMono map[string]bool) {
 	knownCJK = make(map[string]bool)
 	knownLatin = make(map[string]bool)
+	knownMono = make(map[string]bool)
 	for _, fam := range baselineFallbacks {
 		knownCJK[strings.ToLower(strings.TrimSpace(fam))] = true
 	}
 	for _, fam := range baselineLatinFallbacks {
 		knownLatin[strings.ToLower(strings.TrimSpace(fam))] = true
+	}
+	for _, fam := range baselineMonoFallbacks {
+		knownMono[strings.ToLower(strings.TrimSpace(fam))] = true
 	}
 	for _, spec := range builtinSpecs {
 		switch spec.Role {
@@ -583,20 +617,40 @@ func buildKnownScriptSets(builtinSpecs []BuiltinFontSpec, propSpecs []Proprietar
 			for _, mf := range spec.MatchFamilies {
 				knownLatin[strings.ToLower(strings.TrimSpace(mf))] = true
 			}
+		case "latin_mono":
+			for _, mf := range spec.MatchFamilies {
+				knownMono[strings.ToLower(strings.TrimSpace(mf))] = true
+			}
 		}
 	}
 	for _, spec := range propSpecs {
-		isLatinProp := spec.ID == "sf-pro" || spec.ID == "segoe-arial"
 		for _, mf := range spec.MatchFamilies {
 			key := strings.ToLower(strings.TrimSpace(mf))
-			if isLatinProp {
+			switch spec.ID {
+			case "sf-mono":
+				knownMono[key] = true
+			case "sf-pro", "segoe-arial":
 				knownLatin[key] = true
-			} else {
+			default:
 				knownCJK[key] = true
 			}
 		}
 	}
-	return knownCJK, knownLatin
+	return knownCJK, knownLatin, knownMono
+}
+
+func isMonoFontFamily(fam string, coverage scriptCoverage, knownCJK, knownLatin, knownMono map[string]bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(fam))
+	if lower == "" {
+		return false
+	}
+	if knownMono[lower] {
+		return true
+	}
+	if knownCJK[lower] || knownLatin[lower] {
+		return false
+	}
+	return coverage.mono
 }
 
 func isPureLatinFontFamily(fam string, coverage scriptCoverage, knownCJK, knownLatin map[string]bool) bool {
@@ -711,7 +765,7 @@ func ScanInventory(fontsDir string) Inventory {
 		})
 	}
 
-	knownCJK, knownLatin := buildKnownScriptSets(builtinSpecs, propSpecs)
+	knownCJK, knownLatin, knownMono := buildKnownScriptSets(builtinSpecs, propSpecs)
 	// Different weights or subsets of the same family can live in separate
 	// files. Use their combined coverage so a family appears in only one list.
 	coverage := make(map[string]scriptCoverage)
@@ -755,16 +809,39 @@ func ScanInventory(fontsDir string) Inventory {
 		}
 	}
 
+	monoFallbacks := make([]string, 0, len(baselineMonoFallbacks)+len(customEntries)*2)
+	seenMonoFallback := make(map[string]bool)
+	addMonoFallback := func(fam string) {
+		trimmed := strings.TrimSpace(fam)
+		if !selectableFallback(trimmed) {
+			return
+		}
+		k := strings.ToLower(trimmed)
+		if k == "jetbrainsmono" && seenMonoFallback["jetbrains mono"] {
+			return
+		}
+		if !seenMonoFallback[k] {
+			seenMonoFallback[k] = true
+			monoFallbacks = append(monoFallbacks, trimmed)
+		}
+	}
+
 	for _, base := range baselineFallbacks {
 		addFallback(base)
 	}
 	for _, base := range baselineLatinFallbacks {
 		addLatinFallback(base)
 	}
+	for _, base := range baselineMonoFallbacks {
+		addMonoFallback(base)
+	}
 	for _, list := range [][]scannedFontEntry{builtinEntries, customEntries} {
 		for _, e := range list {
 			for _, fam := range e.families {
-				if isPureLatinFontFamily(fam, coverage[strings.ToLower(fam)], knownCJK, knownLatin) {
+				cov := coverage[strings.ToLower(fam)]
+				if isMonoFontFamily(fam, cov, knownCJK, knownLatin, knownMono) {
+					addMonoFallback(fam)
+				} else if isPureLatinFontFamily(fam, cov, knownCJK, knownLatin) {
 					addLatinFallback(fam)
 				} else {
 					addFallback(fam)
@@ -800,6 +877,7 @@ func ScanInventory(fontsDir string) Inventory {
 		CustomFiles:             customFiles,
 		AvailableFallbacks:      fallbacks,
 		AvailableLatinFallbacks: latinFallbacks,
+		AvailableMonoFallbacks:  monoFallbacks,
 	}
 }
 

@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.6</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.7</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.4.6`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.4.7`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
 网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过按命名空间隔离的 HTTP JSON API 接入。
 
@@ -89,7 +89,7 @@
 ### 4. 通用 Chrome 插件、预置开源字体与滚动条管理
 
 - **通用插件管理**：内置 AdGuard 广告拦截预设，支持输入 32 位扩展 ID 或 Chrome 应用商店链接添加扩展，通过 Chrome 官方 `ExtensionInstallForcelist` 托管策略实时下发至 `/chrome-policy`；支持将独立主工作区已配置好的扩展状态自动快照为模板供新用户工作区初始化复用，并支持按 API Key 独立勾选启用的扩展。
-- **预置开源中文字体与流式上传**：官方多架构镜像已直接预打包 4 套免费商用开源字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），网关启动时通过固定 `32 KiB` 流式缓冲自动原子同步至共享字体卷 `builtin/` 目录（零 Go 二进制内存膨胀），并支持在后台流式上传自备版权字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`，单文件上限 `128 MiB`，纯 Go 解析 SFNT/TTC `name` 表识别中英文字体族名）。管理台支持独立选择中文和西文兜底字体，西文字体留空时跟随中文设置。容器内 `99-ange-fonts.conf` 仅配置 `sans-serif`、`system-ui`、`serif`、`monospace` 通用字体族兜底链并校准中文 `500` 字重至常规字重，不覆盖网页显式声明的 `font-family` 与 `@font-face`。
+- **预置开源中文字体与流式上传**：官方多架构镜像已直接预打包 5 套免费商用开源字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`、`JetBrains Mono`），网关启动时通过固定 `32 KiB` 流式缓冲自动原子同步至共享字体卷 `builtin/` 目录（零 Go 二进制内存膨胀），并支持在后台流式上传自备版权字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`，单文件上限 `128 MiB`，纯 Go 解析 SFNT/TTC `name`/`OS/2`/`post` 表识别中英文字体族名与等宽属性）。管理台支持独立选择中文、西文/数字和等宽兜底字体（西文留空跟随中文，等宽默认自动优先 `SF Mono` / `JetBrains Mono`）。容器内 `99-ange-fonts.conf` 仅配置 `sans-serif`、`system-ui`、`serif`、`monospace`、`ui-monospace` 通用字体族兜底链并校准中文 `500` 字重至常规字重，不覆盖网页显式声明的 `font-family` 与 `@font-face`。
 - **滚动条样式**：支持通过 `--enable-features=OverlayScrollbar` 启用非侵入式悬浮滚动条（`overlay`，默认，不挤压视口宽度）与经典常驻滚动条（`classic`），可全局设置或按 API Key 独立覆盖。
 
 ### 5. 关于与双轨更新中心（`/admin#/about?updates`）
@@ -253,7 +253,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | 方法与路径 | 功能分类 | 功能说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes`、`capabilities` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.6`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.7`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
 | `PUT / DELETE /api/v1/workspaces/proxy` | `browser:control` | 零重启热切/验证/解绑工作区 SOCKS5 代理桥并同步 Chrome 托管策略 |

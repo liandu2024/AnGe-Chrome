@@ -1611,7 +1611,8 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		scrollbarStyleChanged := store.NormalizeScrollbarStyle(prevSettings.ScrollbarStyle) != store.NormalizeScrollbarStyle(saved.ScrollbarStyle)
 		fontLatinFallbackChanged := store.NormalizeFontLatinFallback(prevSettings.FontLatinFallback) != store.NormalizeFontLatinFallback(saved.FontLatinFallback)
-		fontFallbackChanged := store.NormalizeFontFallback(prevSettings.FontFallback) != store.NormalizeFontFallback(saved.FontFallback) || fontLatinFallbackChanged
+		fontMonoFallbackChanged := store.NormalizeFontMonoFallback(prevSettings.FontMonoFallback) != store.NormalizeFontMonoFallback(saved.FontMonoFallback)
+		fontFallbackChanged := store.NormalizeFontFallback(prevSettings.FontFallback) != store.NormalizeFontFallback(saved.FontFallback) || fontLatinFallbackChanged || fontMonoFallbackChanged
 		reconciledIdle, activeAffected := 0, 0
 		if s.pool != nil {
 			if fontFallbackChanged {
@@ -1627,6 +1628,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			"scrollbarStyleChanged":    scrollbarStyleChanged,
 			"fontFallbackChanged":      fontFallbackChanged,
 			"fontLatinFallbackChanged": fontLatinFallbackChanged,
+			"fontMonoFallbackChanged":  fontMonoFallbackChanged,
 			"reconciledIdleCount":      reconciledIdle,
 			"activeAffectedCount":      activeAffected,
 		})

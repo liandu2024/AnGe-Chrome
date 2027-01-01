@@ -3,17 +3,25 @@ import { api, onUnauthorized, ApiError, validNewPasswordLength } from '../admin/
 import { reconcileFontDraft } from '../admin/views/settings.js';
 
 const cjk = 'HarmonyOS Sans SC';
-const inventory = { availableFallbacks: [cjk, 'MiSans'], availableLatinFallbacks: ['Inter'] };
-const settings = (fontFallback, fontLatinFallback) => ({ fontFallback, fontLatinFallback });
-const saved = settings(cjk, '');
-const previous = settings('Removed CJK', 'Removed Latin');
-const validDraft = settings('MiSans', 'Inter Variable');
+const inventory = {
+  availableFallbacks: [cjk, 'MiSans'],
+  availableLatinFallbacks: ['Inter'],
+  availableMonoFallbacks: ['JetBrains Mono', 'Liberation Mono'],
+};
+const settings = (fontFallback, fontLatinFallback, fontMonoFallback = '') => ({
+  fontFallback,
+  fontLatinFallback,
+  fontMonoFallback,
+});
+const saved = settings(cjk, '', '');
+const previous = settings('Removed CJK', 'Removed Latin', 'Removed Mono');
+const validDraft = settings('MiSans', 'Inter Variable', 'JetBrainsMono');
 assert.deepEqual(reconcileFontDraft(previous, previous, saved, inventory), saved);
 assert.deepEqual(reconcileFontDraft(validDraft, previous, saved, inventory), validDraft);
 assert.deepEqual(reconcileFontDraft(previous, saved, saved, inventory), saved);
-assert.deepEqual(reconcileFontDraft(settings('MiSans', 'Removed Latin'), previous, saved, inventory), settings('MiSans', ''));
-assert.deepEqual(reconcileFontDraft(settings(cjk, ''), previous, settings(cjk, 'Inter'), inventory), saved);
-assert.deepEqual(reconcileFontDraft(previous, previous, { fontFallback: cjk }, inventory), settings(cjk, 'Removed Latin'));
+assert.deepEqual(reconcileFontDraft(settings('MiSans', 'Removed Latin', 'Removed Mono'), previous, saved, inventory), settings('MiSans', '', ''));
+assert.deepEqual(reconcileFontDraft(settings(cjk, '', ''), previous, settings(cjk, 'Inter', 'JetBrains Mono'), inventory), saved);
+assert.deepEqual(reconcileFontDraft(previous, previous, { fontFallback: cjk }, inventory), settings(cjk, 'Removed Latin', 'Removed Mono'));
 
 for (const char of ['a', '字', String.fromCodePoint(0x1f512)]) {
   for (const count of [7, 8, 128, 129]) {

@@ -199,4 +199,74 @@ func TestScrollbarStyleAndFontFallbackDefaultsValidationAndLegacyState(t *testin
 	if err != nil || savedClear.FontLatinFallback != "" || savedClear.FontRevision != 6 {
 		t.Fatalf("savedClear = (%q, rev=%d, err=%v), want (\"\", 6, nil)", savedClear.FontLatinFallback, savedClear.FontRevision, err)
 	}
+
+	// 8. FontMonoFallback defaults to "" (auto), validates/normalizes safely, preserves on partial JSON, clears on explicit "" JSON, and auto-resets on custom delete
+	if got, err := ValidateFontMonoFallback(""); err != nil || got != DefaultFontMonoFallback {
+		t.Fatalf("empty ValidateFontMonoFallback = (%q, %v), want empty", got, err)
+	}
+	if got, err := ValidateFontMonoFallback("  SF   Mono  "); err != nil || got != "SF Mono" {
+		t.Fatalf("whitespace ValidateFontMonoFallback = (%q, %v), want SF Mono", got, err)
+	}
+	for _, bad := range []string{"Evil<mono>", `Bad"Quote`, "Line\nBreak", strings.Repeat("M", MaxFontFallbackRunes+1)} {
+		if _, err := ValidateFontMonoFallback(bad); err == nil {
+			t.Fatalf("ValidateFontMonoFallback(%q) expected error, got nil", bad)
+		}
+	}
+	if st.GetSettings().FontMonoFallback != "" {
+		t.Fatalf("default FontMonoFallback = %q, want empty (auto)", st.GetSettings().FontMonoFallback)
+	}
+
+	curMono := st.GetSettings()
+	curMono.FontMonoFallback = "SF Mono"
+	savedMono, err := st.UpdateSettings(curMono, "127.0.0.1")
+	if err != nil || savedMono.FontMonoFallback != "SF Mono" || savedMono.FontRevision != 7 {
+		t.Fatalf("savedMono = (%q, rev=%d, err=%v), want (SF Mono, 7, nil)", savedMono.FontMonoFallback, savedMono.FontRevision, err)
+	}
+	if eff := st.ResolveEffectivePolicy("appb"); eff.FontMonoFallback != "SF Mono" {
+		t.Fatalf("effective policy FontMonoFallback = %q, want SF Mono", eff.FontMonoFallback)
+	}
+
+	// Partial JSON omitting fontMonoFallback must preserve "SF Mono"
+	var partialMonoIn RuntimeSettings
+	if err := json.Unmarshal([]byte(partialJSON), &partialMonoIn); err != nil {
+		t.Fatalf("Unmarshal(partialJSON): %v", err)
+	}
+	savedPartialMono, err := st.UpdateSettings(partialMonoIn, "127.0.0.1")
+	if err != nil || savedPartialMono.FontMonoFallback != "SF Mono" || savedPartialMono.FontRevision != 7 {
+		t.Fatalf("partial JSON clobbered FontMonoFallback: (%q, rev=%d, err=%v)", savedPartialMono.FontMonoFallback, savedPartialMono.FontRevision, err)
+	}
+
+	// BumpFontRevisionWithAllFallbacks auto-resets FontMonoFallback to "" when removed from allowedMonoFallbacks
+	bumpedMono, err := st.BumpFontRevisionWithAllFallbacks(
+		DefaultFontFallback,
+		[]string{"HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC"},
+		[]string{"Inter", "Liberation Sans"},
+		[]string{"JetBrains Mono", "Liberation Mono", "Noto Sans Mono CJK SC"},
+		"font_deleted",
+		"127.0.0.1",
+		"删除自备字体 SF-Mono.otf",
+	)
+	if err != nil || bumpedMono.FontMonoFallback != "" || bumpedMono.FontRevision != 8 {
+		t.Fatalf("after BumpFontRevisionWithAllFallbacks = (%q, rev=%d, err=%v), want (\"\", 8, nil)", bumpedMono.FontMonoFallback, bumpedMono.FontRevision, err)
+	}
+
+	// Explicit JSON set "JetBrains Mono" then clear to ""
+	setJBJSON := `{"idleTimeoutMin":15,"keepAliveMaxMin":180,"probeMaxConcurrency":2,"fontFallback":"HarmonyOS Sans SC","fontMonoFallback":"JetBrains Mono"}`
+	var setJBIn RuntimeSettings
+	if err := json.Unmarshal([]byte(setJBJSON), &setJBIn); err != nil {
+		t.Fatalf("Unmarshal(setJBJSON): %v", err)
+	}
+	savedJB, err := st.UpdateSettings(setJBIn, "127.0.0.1")
+	if err != nil || savedJB.FontMonoFallback != "JetBrains Mono" || savedJB.FontRevision != 9 {
+		t.Fatalf("savedJB = (%q, rev=%d, err=%v), want (JetBrains Mono, 9, nil)", savedJB.FontMonoFallback, savedJB.FontRevision, err)
+	}
+	clearMonoJSON := `{"idleTimeoutMin":15,"keepAliveMaxMin":180,"probeMaxConcurrency":2,"fontFallback":"HarmonyOS Sans SC","fontMonoFallback":""}`
+	var clearMonoIn RuntimeSettings
+	if err := json.Unmarshal([]byte(clearMonoJSON), &clearMonoIn); err != nil {
+		t.Fatalf("Unmarshal(clearMonoJSON): %v", err)
+	}
+	savedClearMono, err := st.UpdateSettings(clearMonoIn, "127.0.0.1")
+	if err != nil || savedClearMono.FontMonoFallback != "" || savedClearMono.FontRevision != 10 {
+		t.Fatalf("savedClearMono = (%q, rev=%d, err=%v), want (\"\", 10, nil)", savedClearMono.FontMonoFallback, savedClearMono.FontRevision, err)
+	}
 }

@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.6"
+	Version = "0.4.7"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0

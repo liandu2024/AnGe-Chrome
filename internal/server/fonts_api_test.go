@@ -372,6 +372,7 @@ func TestFontsAdminAPISecurityStreamingUploadDeleteSettingsAndPerKeyScrollbar(t 
 		FontsDir                string                        `json:"fontsDir"`
 		FontFallback            string                        `json:"fontFallback"`
 		FontLatinFallback       string                        `json:"fontLatinFallback"`
+		FontMonoFallback        string                        `json:"fontMonoFallback"`
 		ScrollbarStyle          string                        `json:"scrollbarStyle"`
 		FontRevision            int64                         `json:"fontRevision"`
 		MaxFileBytes            int64                         `json:"maxFileBytes"`
@@ -380,15 +381,19 @@ func TestFontsAdminAPISecurityStreamingUploadDeleteSettingsAndPerKeyScrollbar(t 
 		CustomFiles             []fonts.CustomFontFile        `json:"customFiles"`
 		AvailableFallbacks      []string                      `json:"availableFallbacks"`
 		AvailableLatinFallbacks []string                      `json:"availableLatinFallbacks"`
+		AvailableMonoFallbacks  []string                      `json:"availableMonoFallbacks"`
 	}
 	if err := json.Unmarshal(get1.Body.Bytes(), &fontsResp1); err != nil {
 		t.Fatalf("unmarshal fontsResp1: %v", err)
 	}
-	if !fontsResp1.OK || fontsResp1.FontsDir != fontsDir || fontsResp1.FontFallback != "HarmonyOS Sans SC" || fontsResp1.FontLatinFallback != "" || fontsResp1.ScrollbarStyle != "overlay" || fontsResp1.MaxFileBytes != 128<<20 {
+	if !fontsResp1.OK || fontsResp1.FontsDir != fontsDir || fontsResp1.FontFallback != "HarmonyOS Sans SC" || fontsResp1.FontLatinFallback != "" || fontsResp1.FontMonoFallback != "" || fontsResp1.ScrollbarStyle != "overlay" || fontsResp1.MaxFileBytes != 128<<20 {
 		t.Fatalf("unexpected initial GET /admin/api/fonts: %+v", fontsResp1)
 	}
 	if len(fontsResp1.AvailableLatinFallbacks) < 2 || fontsResp1.AvailableLatinFallbacks[0] != "Inter" {
 		t.Fatalf("expected Inter baseline in availableLatinFallbacks, got %v", fontsResp1.AvailableLatinFallbacks)
+	}
+	if len(fontsResp1.AvailableMonoFallbacks) < 3 || fontsResp1.AvailableMonoFallbacks[0] != "JetBrains Mono" {
+		t.Fatalf("expected JetBrains Mono baseline in availableMonoFallbacks, got %v", fontsResp1.AvailableMonoFallbacks)
 	}
 	var checkedPF, checkedSK bool
 	for _, pr := range fontsResp1.ProprietaryRefs {
@@ -405,7 +410,7 @@ func TestFontsAdminAPISecurityStreamingUploadDeleteSettingsAndPerKeyScrollbar(t 
 	if !checkedPF || !checkedSK {
 		t.Fatalf("expected updated pingfang-sc (%v) and songti-kaiti (%v) sourceLinks in GET /admin/api/fonts: %+v", checkedPF, checkedSK, fontsResp1.ProprietaryRefs)
 	}
-	if len(fontsResp1.Builtin) != 5 || len(fontsResp1.ProprietaryRefs) != 7 || len(fontsResp1.CustomFiles) != 0 {
+	if len(fontsResp1.Builtin) != 6 || len(fontsResp1.ProprietaryRefs) != 8 || len(fontsResp1.CustomFiles) != 0 {
 		t.Fatalf("unexpected catalog counts: builtin=%d prop=%d custom=%d", len(fontsResp1.Builtin), len(fontsResp1.ProprietaryRefs), len(fontsResp1.CustomFiles))
 	}
 	var harmonyReady bool
@@ -701,6 +706,80 @@ func TestFontsAdminAPISecurityStreamingUploadDeleteSettingsAndPerKeyScrollbar(t 
 		t.Fatalf("expected deleting active SF-Pro.ttf to reset fontLatinFallback to empty, got %+v", delSFResp)
 	}
 
+	// 6c. Upload custom monospace font (SF-Mono.otf), select as fontMonoFallback, verify classification & auto-reset on delete
+	sfMonoOTF := buildTestSFNT("OTTO", []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, text: "SF Mono", utf16BE: true},
+	})
+	sfMonoStream, sfMonoCT := buildMultipartStream("file", "SF-Mono.otf", bytes.NewReader(sfMonoOTF))
+	sfMonoUpRec := doAdminReq(http.MethodPost, "/admin/api/fonts/upload", sfMonoStream, sfMonoCT)
+	if sfMonoUpRec.Code != http.StatusOK {
+		t.Fatalf("upload SF-Mono.otf failed: %d %s", sfMonoUpRec.Code, sfMonoUpRec.Body.String())
+	}
+	getAfterSFMono := doAdminReq(http.MethodGet, "/admin/api/fonts", nil, "")
+	var fontsAfterSFMono struct {
+		AvailableFallbacks      []string `json:"availableFallbacks"`
+		AvailableLatinFallbacks []string `json:"availableLatinFallbacks"`
+		AvailableMonoFallbacks  []string `json:"availableMonoFallbacks"`
+	}
+	if err := json.Unmarshal(getAfterSFMono.Body.Bytes(), &fontsAfterSFMono); err != nil {
+		t.Fatalf("unmarshal fontsAfterSFMono: %v", err)
+	}
+	foundSFInMono := false
+	for _, f := range fontsAfterSFMono.AvailableMonoFallbacks {
+		if f == "SF Mono" {
+			foundSFInMono = true
+		}
+	}
+	if !foundSFInMono {
+		t.Fatalf("expected SF Mono in availableMonoFallbacks, got %v", fontsAfterSFMono.AvailableMonoFallbacks)
+	}
+	for _, f := range append(append([]string{}, fontsAfterSFMono.AvailableFallbacks...), fontsAfterSFMono.AvailableLatinFallbacks...) {
+		if f == "SF Mono" {
+			t.Fatalf("monospace SF Mono must not appear in CJK or Latin sans lists")
+		}
+	}
+
+	curSettingsRec3 := doAdminReq(http.MethodGet, "/admin/api/settings", nil, "")
+	var curSettingsWrap3 struct {
+		Settings map[string]any `json:"settings"`
+	}
+	_ = json.Unmarshal(curSettingsRec3.Body.Bytes(), &curSettingsWrap3)
+	curSettingsWrap3.Settings["fontMonoFallback"] = "SF Mono"
+	putMonoBytes, _ := json.Marshal(curSettingsWrap3.Settings)
+	putMonoRec := doAdminReq(http.MethodPut, "/admin/api/settings", bytes.NewReader(putMonoBytes), "application/json")
+	if putMonoRec.Code != http.StatusOK {
+		t.Fatalf("PUT fontMonoFallback=SF Mono failed: %d %s", putMonoRec.Code, putMonoRec.Body.String())
+	}
+	var putMonoResp struct {
+		OK                      bool                  `json:"ok"`
+		FontFallbackChanged     bool                  `json:"fontFallbackChanged"`
+		FontMonoFallbackChanged bool                  `json:"fontMonoFallbackChanged"`
+		Settings                store.RuntimeSettings `json:"settings"`
+	}
+	if err := json.Unmarshal(putMonoRec.Body.Bytes(), &putMonoResp); err != nil {
+		t.Fatalf("unmarshal putMonoResp: %v", err)
+	}
+	if !putMonoResp.OK || !putMonoResp.FontFallbackChanged || !putMonoResp.FontMonoFallbackChanged || putMonoResp.Settings.FontMonoFallback != "SF Mono" {
+		t.Fatalf("unexpected putMonoResp: %+v", putMonoResp)
+	}
+
+	delSFMonoRec := doAdminReq(http.MethodDelete, "/admin/api/fonts/custom?name=SF-Mono.otf", nil, "")
+	if delSFMonoRec.Code != http.StatusOK {
+		t.Fatalf("delete SF-Mono.otf failed: %d %s", delSFMonoRec.Code, delSFMonoRec.Body.String())
+	}
+	var delSFMonoResp struct {
+		OK                bool                  `json:"ok"`
+		FallbackReset     bool                  `json:"fallbackReset"`
+		MonoFallbackReset bool                  `json:"monoFallbackReset"`
+		Settings          store.RuntimeSettings `json:"settings"`
+	}
+	if err := json.Unmarshal(delSFMonoRec.Body.Bytes(), &delSFMonoResp); err != nil {
+		t.Fatalf("unmarshal delSFMonoResp: %v", err)
+	}
+	if !delSFMonoResp.OK || delSFMonoResp.FallbackReset || !delSFMonoResp.MonoFallbackReset || delSFMonoResp.Settings.FontMonoFallback != "" {
+		t.Fatalf("expected deleting active SF-Mono.otf to reset fontMonoFallback to empty, got %+v", delSFMonoResp)
+	}
+
 	// Verify audit trail captured font_uploaded and font_deleted
 	audits := st.ListAudit(store.AuditCategoryAll, 50)
 	var sawUploaded, sawDeleted bool
@@ -799,6 +878,10 @@ func TestAdminFontsFrontendSubtabKeysDrawerAndStitchMetadataContract(t *testing.
 		`fontLatinFallback`,
 		`st.fontLatinFallbackName`,
 		`st.fontLatinOptFollowCjk`,
+		`id="st-font-mono-fallback"`,
+		`fontMonoFallback`,
+		`st.fontMonoFallbackName`,
+		`st.fontMonoOptAuto`,
 		`id="st-font-builtin-card"`,
 		`id="st-font-builtin-list"`,
 		`id="st-font-custom-card"`,

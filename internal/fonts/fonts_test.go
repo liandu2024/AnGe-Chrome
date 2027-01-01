@@ -336,8 +336,8 @@ func TestSaveScanMatchAndDeleteCustomFontsEndToEnd(t *testing.T) {
 	if !inv.Writable {
 		t.Fatal("expected Writable=true on temp fontsDir")
 	}
-	if inv.BuiltinReadyCount != 3 || inv.BuiltinTotalCount != 5 {
-		t.Fatalf("builtin ready/total = %d/%d, want 3/5", inv.BuiltinReadyCount, inv.BuiltinTotalCount)
+	if inv.BuiltinReadyCount != 3 || inv.BuiltinTotalCount != 6 {
+		t.Fatalf("builtin ready/total = %d/%d, want 3/6", inv.BuiltinReadyCount, inv.BuiltinTotalCount)
 	}
 	if inv.CustomFileCount != 1 || len(inv.CustomFiles) != 1 {
 		t.Fatalf("custom files = %d, want 1", inv.CustomFileCount)
@@ -438,8 +438,8 @@ func (r *virtualZeroTailReader) Read(p []byte) (int, error) {
 
 func TestProprietaryFontCatalogSourceLinksNoFileScheme(t *testing.T) {
 	cat := ProprietaryFontCatalog()
-	if len(cat) != 7 {
-		t.Fatalf("ProprietaryFontCatalog len = %d, want 7", len(cat))
+	if len(cat) != 8 {
+		t.Fatalf("ProprietaryFontCatalog len = %d, want 8", len(cat))
 	}
 	wantAppleURL := "https://" + "developer.apple.com/fonts/"
 	wantPingFangCmd := `open -R "$(find /System/Library/AssetsV2 /System/Library/Fonts -name PingFang.ttc 2>/dev/null | head -n 1)"`
@@ -484,6 +484,9 @@ func TestProprietaryFontCatalogSourceLinksNoFileScheme(t *testing.T) {
 	}
 	if sf := byID["sf-pro"]; len(sf.SourceLinks) != 1 || sf.SourceLinks[0].Kind != "url" || sf.SourceLinks[0].Target != wantAppleURL {
 		t.Fatalf("unexpected sf-pro SourceLinks: %+v", sf.SourceLinks)
+	}
+	if sfm := byID["sf-mono"]; len(sfm.SourceLinks) != 2 || sfm.SourceLinks[0].Kind != "url" || sfm.SourceLinks[0].Target != wantAppleURL || sfm.SourceLinks[1].Kind != "path" || sfm.SourceLinks[1].OS != "macos" {
+		t.Fatalf("unexpected sf-mono SourceLinks: %+v", sfm.SourceLinks)
 	}
 	sk := byID["songti-kaiti"]
 	if sk.SuggestedFiles != "Songti.ttc / Kaiti.ttc / simkai.ttf" {
@@ -785,5 +788,109 @@ func TestInventoryCombinesCoverageForWeightsAndKeepsExactFileNames(t *testing.T)
 	}
 	if !slices.Contains(inv.AvailableFallbacks, family) || slices.Contains(inv.AvailableLatinFallbacks, family) {
 		t.Errorf("same family in conflicting lists: %q, %q", inv.AvailableFallbacks, inv.AvailableLatinFallbacks)
+	}
+}
+
+func buildSFNTWithOS2AndPost(magic uint32, records []syntheticNameRec, ur1, ur2, cp1 uint32, panoseProp byte, fixedPitch uint32) []byte {
+	nameTable := buildNameTableBytes(records)
+	var os2Table [86]byte
+	binary.BigEndian.PutUint16(os2Table[0:2], 4)
+	os2Table[35] = panoseProp
+	binary.BigEndian.PutUint32(os2Table[42:46], ur1)
+	binary.BigEndian.PutUint32(os2Table[46:50], ur2)
+	binary.BigEndian.PutUint32(os2Table[78:82], cp1)
+
+	var postTable [32]byte
+	binary.BigEndian.PutUint32(postTable[0:4], 0x00020000)
+	binary.BigEndian.PutUint32(postTable[12:16], fixedPitch)
+
+	const headerSize = 12 + 3*16
+	os2Offset := uint32(headerSize)
+	postOffset := os2Offset + uint32(len(os2Table))
+	nameOffset := postOffset + uint32(len(postTable))
+
+	var buf bytes.Buffer
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], magic)
+	binary.BigEndian.PutUint16(hdr[4:6], 3)
+	binary.BigEndian.PutUint16(hdr[6:8], 32)
+	buf.Write(hdr[:])
+
+	var dirOS2 [16]byte
+	copy(dirOS2[0:4], "OS/2")
+	binary.BigEndian.PutUint32(dirOS2[8:12], os2Offset)
+	binary.BigEndian.PutUint32(dirOS2[12:16], uint32(len(os2Table)))
+	buf.Write(dirOS2[:])
+
+	var dirPost [16]byte
+	copy(dirPost[0:4], "post")
+	binary.BigEndian.PutUint32(dirPost[8:12], postOffset)
+	binary.BigEndian.PutUint32(dirPost[12:16], uint32(len(postTable)))
+	buf.Write(dirPost[:])
+
+	var dirName [16]byte
+	copy(dirName[0:4], "name")
+	binary.BigEndian.PutUint32(dirName[8:12], nameOffset)
+	binary.BigEndian.PutUint32(dirName[12:16], uint32(len(nameTable)))
+	buf.Write(dirName[:])
+
+	buf.Write(os2Table[:])
+	buf.Write(postTable[:])
+	buf.Write(nameTable)
+	return buf.Bytes()
+}
+
+func TestParseFontMetaAndInventoryDetectsMonospaceFallbacks(t *testing.T) {
+	fontsDir := t.TempDir()
+
+	// Monospace detection via OS/2 panose[3]==9 (Geist Mono), post.isFixedPitch=1 (Fira Code), and known catalog (SF Mono)
+	geistMonoBytes := buildSFNTWithOS2AndPost(sfntMagicTrueType, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "Geist Mono"},
+	}, 1<<0, 0, 1<<0, 9, 0)
+	geistMeta, err := ParseFontMeta(bytes.NewReader(geistMonoBytes))
+	if err != nil || !geistMeta.IsMonospace {
+		t.Fatalf("ParseFontMeta(Geist Mono) = (%+v, %v), want IsMonospace=true", geistMeta, err)
+	}
+	if _, err := SaveCustomFont(fontsDir, "GeistMono.ttf", bytes.NewReader(geistMonoBytes), MaxFontFileBytes); err != nil {
+		t.Fatalf("SaveCustomFont(GeistMono.ttf): %v", err)
+	}
+
+	firaCodeBytes := buildSFNTWithOS2AndPost(sfntMagicTrueType, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "Fira Code"},
+	}, 1<<0, 0, 1<<0, 0, 1)
+	firaMeta, err := ParseFontMeta(bytes.NewReader(firaCodeBytes))
+	if err != nil || !firaMeta.IsMonospace {
+		t.Fatalf("ParseFontMeta(Fira Code) = (%+v, %v), want IsMonospace=true", firaMeta, err)
+	}
+	if _, err := SaveCustomFont(fontsDir, "FiraCode.ttf", bytes.NewReader(firaCodeBytes), MaxFontFileBytes); err != nil {
+		t.Fatalf("SaveCustomFont(FiraCode.ttf): %v", err)
+	}
+
+	sfMonoBytes := buildMinimalSFNT(sfntMagicOTTO, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "SF Mono"},
+	})
+	if _, err := SaveCustomFont(fontsDir, "SF-Mono.otf", bytes.NewReader(sfMonoBytes), MaxFontFileBytes); err != nil {
+		t.Fatalf("SaveCustomFont(SF-Mono.otf): %v", err)
+	}
+
+	invMono := ScanInventory(fontsDir)
+	for _, wantMono := range []string{"JetBrains Mono", "Liberation Mono", "Noto Sans Mono CJK SC", "Geist Mono", "Fira Code", "SF Mono"} {
+		if !slices.Contains(invMono.AvailableMonoFallbacks, wantMono) {
+			t.Fatalf("AvailableMonoFallbacks %v missing %q", invMono.AvailableMonoFallbacks, wantMono)
+		}
+	}
+	for _, f := range []string{"Geist Mono", "Fira Code", "SF Mono"} {
+		if slices.Contains(invMono.AvailableFallbacks, f) || slices.Contains(invMono.AvailableLatinFallbacks, f) {
+			t.Fatalf("monospace font %q polluted CJK/Latin lists: %v / %v", f, invMono.AvailableFallbacks, invMono.AvailableLatinFallbacks)
+		}
+	}
+	var sfMonoMatched bool
+	for _, pr := range invMono.ProprietaryRefs {
+		if pr.ID == "sf-mono" {
+			sfMonoMatched = pr.Uploaded && len(pr.MatchedFiles) == 1 && pr.MatchedFiles[0] == "SF-Mono.otf"
+		}
+	}
+	if !sfMonoMatched {
+		t.Fatalf("expected sf-mono ProprietaryRef matched by SF-Mono.otf: %+v", invMono.ProprietaryRefs)
 	}
 }

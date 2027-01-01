@@ -217,6 +217,20 @@ func TestPoolManagerScrollbarFlagsFontMountsAndIdleVsActiveReconcile(t *testing.
 	if !sliceContains(specLatin.Env, "ANGE_FONT_LATIN_FALLBACK=SF Pro") {
 		t.Fatalf("specLatin Env missing ANGE_FONT_LATIN_FALLBACK=SF Pro: %v", specLatin.Env)
 	}
+
+	// Verify updating FontMonoFallback updates LabelFontConfig and ANGE_FONT_MONO_FALLBACK env
+	rtMono := st.GetSettings()
+	rtMono.FontMonoFallback = "SF Mono"
+	if _, err := st.UpdateSettings(rtMono, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateSettings(FontMonoFallback=SF Mono): %v", err)
+	}
+	specMono := pool.BuildContainerSpec(idleID, store.UIModeStandard)
+	if specMono.Labels[dockerctl.LabelFontConfig] != "PingFang SC|SF Pro|SF Mono|3" {
+		t.Fatalf("specMono LabelFontConfig = %q, want PingFang SC|SF Pro|SF Mono|3", specMono.Labels[dockerctl.LabelFontConfig])
+	}
+	if !sliceContains(specMono.Env, "ANGE_FONT_MONO_FALLBACK=SF Mono") {
+		t.Fatalf("specMono Env missing ANGE_FONT_MONO_FALLBACK=SF Mono: %v", specMono.Env)
+	}
 }
 
 func TestKeepaliveFontconfigAndChromePrefsWithLatinFallback(t *testing.T) {
@@ -480,8 +494,8 @@ func TestKeepaliveFontconfigBlockGeneratesGenericOnlyValidXML(t *testing.T) {
 		for _, a := range parsed.Aliases {
 			aliasMap[a.Family] = a.Prefer
 		}
-		if len(aliasMap) != 4 {
-			t.Fatalf("[%s] expected strictly 4 generic family aliases, got %v", label, aliasMap)
+		if len(aliasMap) != 5 {
+			t.Fatalf("[%s] expected strictly 5 generic family aliases (sans-serif, system-ui, serif, monospace, ui-monospace), got %v", label, aliasMap)
 		}
 		for _, gen := range []string{"sans-serif", "system-ui"} {
 			chain := aliasMap[gen]
@@ -502,9 +516,11 @@ func TestKeepaliveFontconfigBlockGeneratesGenericOnlyValidXML(t *testing.T) {
 		if len(serif) < 6 || serif[0] != "Songti SC" || serif[1] != "SimSun" || serif[2] != "Noto Serif SC" || serif[3] != "Noto Serif CJK SC" {
 			t.Fatalf("[%s] serif alias chain = %v", label, serif)
 		}
-		mono := aliasMap["monospace"]
-		if len(mono) < 4 || mono[0] != "SF Mono" || mono[1] != "JetBrains Mono" || mono[2] != "Noto Sans Mono CJK SC" {
-			t.Fatalf("[%s] monospace alias chain = %v", label, mono)
+		for _, gen := range []string{"monospace", "ui-monospace"} {
+			mono := aliasMap[gen]
+			if len(mono) < 4 || mono[0] != "SF Mono" || mono[1] != "JetBrains Mono" || mono[2] != "Noto Sans Mono CJK SC" {
+				t.Fatalf("[%s] %s alias chain = %v", label, gen, mono)
+			}
 		}
 
 		// Verify <match target="pattern"> rules:
@@ -572,8 +588,10 @@ func TestKeepaliveFontconfigBlockGeneratesGenericOnlyValidXML(t *testing.T) {
 		if chain := genericPrependChains["serif"]; len(chain) < 6 || chain[0] != "Songti SC" || chain[2] != "Noto Serif SC" {
 			t.Fatalf("[%s] missing or invalid strong prepend <match> for serif: %v", label, chain)
 		}
-		if chain := genericPrependChains["monospace"]; len(chain) < 4 || chain[0] != "SF Mono" || chain[2] != "Noto Sans Mono CJK SC" {
-			t.Fatalf("[%s] missing or invalid strong prepend <match> for monospace: %v", label, chain)
+		for _, gen := range []string{"monospace", "ui-monospace"} {
+			if chain := genericPrependChains[gen]; len(chain) < 4 || chain[0] != "SF Mono" || chain[2] != "Noto Sans Mono CJK SC" {
+				t.Fatalf("[%s] missing or invalid strong prepend <match> for %s: %v", label, gen, chain)
+			}
 		}
 		for _, gen := range []string{"sans-serif", "serif", "monospace"} {
 			if !zhPreemptGenerics[gen] {
@@ -654,6 +672,7 @@ func TestDownloadFontsScriptLightRegularBoldWeightsAndStaleCleanup(t *testing.T)
 		`"MiSans-Light.ttf|MiSans-Regular.ttf|MiSans-Bold.ttf"`,
 		`"NotoSerifSC-Regular.otf|NotoSerifSC-Bold.otf"`,
 		`"InterVariable.ttf|InterVariable-Italic.ttf"`,
+		`"JetBrainsMono-Regular.ttf|JetBrainsMono-Bold.ttf"`,
 	} {
 		if !strings.Contains(src, wantExtract) {
 			t.Fatalf("download-fonts.sh missing expected extract pattern %s", wantExtract)
@@ -676,6 +695,8 @@ func TestDownloadFontsScriptLightRegularBoldWeightsAndStaleCleanup(t *testing.T)
 		"NotoSerifSC-Regular.otf",
 		"NotoSerifSC-Bold.otf",
 		"InterVariable.ttf",
+		"JetBrainsMono-Regular.ttf",
+		"JetBrainsMono-Bold.ttf",
 	}
 	retiredFiles := []string{
 		"HarmonyOS_Sans_SC_Medium.ttf",
@@ -772,7 +793,7 @@ func TestKeepaliveChromePrefsWebkitFontsAndTranslateLanguages(t *testing.T) {
 		"standard":  {"Zyyy": "HarmonyOS Sans SC", "Hans": "HarmonyOS Sans SC", "Hant": "HarmonyOS Sans SC"},
 		"sansserif": {"Zyyy": "HarmonyOS Sans SC", "Hans": "HarmonyOS Sans SC", "Hant": "HarmonyOS Sans SC"},
 		"serif":     {"Hans": "Noto Serif SC", "Hant": "Noto Serif SC"},
-		"fixed":     {"Hans": "Noto Sans Mono CJK SC"},
+		"fixed":     {"Zyyy": "Noto Sans Mono CJK SC", "Hans": "Noto Sans Mono CJK SC", "Hant": "Noto Sans Mono CJK SC"},
 	}
 	if !reflect.DeepEqual(docFresh.Webkit.Webprefs.Fonts, wantFreshFonts) {
 		t.Fatalf("fresh webkit.webprefs.fonts = %#v, want %#v", docFresh.Webkit.Webprefs.Fonts, wantFreshFonts)
@@ -838,7 +859,7 @@ func TestKeepaliveChromePrefsWebkitFontsAndTranslateLanguages(t *testing.T) {
 		"standard":  {"Jpan": "Noto Sans CJK JP", "Zyyy": "MiSans", "Hans": "MiSans", "Hant": "MiSans"},
 		"sansserif": {"Zyyy": "MiSans", "Hans": "MiSans", "Hant": "MiSans"},
 		"serif":     {"Zyyy": "Liberation Serif", "Hans": "Songti SC", "Hant": "Songti SC"},
-		"fixed":     {"Hans": "Noto Sans Mono CJK SC"},
+		"fixed":     {"Zyyy": "Noto Sans Mono CJK SC", "Hans": "Noto Sans Mono CJK SC", "Hant": "Noto Sans Mono CJK SC"},
 	}
 	if !reflect.DeepEqual(docExisting.Webkit.Webprefs.Fonts, wantExistingFonts) {
 		t.Fatalf("existing webkit.webprefs.fonts = %#v, want %#v", docExisting.Webkit.Webprefs.Fonts, wantExistingFonts)
@@ -861,6 +882,117 @@ func TestKeepaliveChromePrefsWebkitFontsAndTranslateLanguages(t *testing.T) {
 	}
 	if !stAfter.ModTime().Equal(stBefore.ModTime()) {
 		t.Fatalf("expected idempotent no-op when Preferences already aligned, mtime changed %v -> %v", stBefore.ModTime(), stAfter.ModTime())
+	}
+
+	// Subcase C: Monospace fontconfig (Python3 & POSIX) + Chrome Preferences fixed priority (Auto -> SF Mono > JetBrains Mono; Explicit overrides Auto)
+	fcStart := strings.Index(raw, "# BEGIN_ANGE_FONTCONFIG_SH")
+	fcEnd := strings.Index(raw, "# END_ANGE_FONTCONFIG_SH")
+	fcSnippet := "set -eu\n" + raw[fcStart:fcEnd+len("# END_ANGE_FONTCONFIG_SH")] + "\n"
+	type fcAlias struct {
+		Family string   `xml:"family"`
+		Prefer []string `xml:"prefer>family"`
+	}
+	type fcRoot struct {
+		XMLName xml.Name  `xml:"fontconfig"`
+		Aliases []fcAlias `xml:"alias"`
+	}
+	fontsMount := filepath.Join(tmpDir, "mono-fonts")
+	_ = os.MkdirAll(fontsMount, 0o755)
+	verifyMonoXML := func(label string, xmlBytes []byte, wantPrefix []string) {
+		t.Helper()
+		var parsed fcRoot
+		if err := xml.Unmarshal(xmlBytes, &parsed); err != nil {
+			t.Fatalf("[%s] invalid XML: %v", label, err)
+		}
+		am := make(map[string][]string, len(parsed.Aliases))
+		for _, a := range parsed.Aliases {
+			am[a.Family] = a.Prefer
+		}
+		for _, gen := range []string{"monospace", "ui-monospace"} {
+			chain := am[gen]
+			if len(chain) < len(wantPrefix) || !reflect.DeepEqual(chain[:len(wantPrefix)], wantPrefix) {
+				t.Fatalf("[%s] %s chain = %v, want prefix %v", label, gen, chain, wantPrefix)
+			}
+		}
+	}
+	outMonoPy := filepath.Join(tmpDir, "conf.d", "99-mono-py.conf")
+	cmdMonoPy := exec.Command("bash", "-c", fcSnippet)
+	cmdMonoPy.Env = append(os.Environ(),
+		"ANGE_FONTS_MOUNT_DIR="+fontsMount,
+		"ANGE_FONTCONFIG_OUT="+outMonoPy,
+		"ANGE_FONT_MONO_FALLBACK=Geist Mono",
+		"ANGE_SKIP_FC_CACHE=1",
+	)
+	if out, err := cmdMonoPy.CombinedOutput(); err != nil {
+		t.Fatalf("python3 mono fontconfig failed: %v\n%s", err, string(out))
+	}
+	xmlMonoPy, _ := os.ReadFile(outMonoPy)
+	verifyMonoXML("python3-mono", xmlMonoPy, []string{"Geist Mono", "SF Mono", "JetBrains Mono"})
+
+	noPyBin := filepath.Join(tmpDir, "mono-no-py")
+	_ = os.MkdirAll(noPyBin, 0o755)
+	for _, tool := range []string{"dirname", "mkdir", "printf", "tr", "awk", "cut", "sed", "chmod", "mv", "grep", "rm"} {
+		if p, lookErr := exec.LookPath(tool); lookErr == nil {
+			_ = os.Symlink(p, filepath.Join(noPyBin, tool))
+		}
+	}
+	outMonoSh := filepath.Join(tmpDir, "conf.d", "99-mono-sh.conf")
+	cmdMonoSh := exec.Command("bash", "-c", fcSnippet)
+	cmdMonoSh.Env = []string{
+		"PATH=" + noPyBin,
+		"ANGE_FONTS_MOUNT_DIR=" + fontsMount,
+		"ANGE_FONTCONFIG_OUT=" + outMonoSh,
+		"ANGE_FONT_MONO_FALLBACK=Geist Mono",
+		"ANGE_SKIP_FC_CACHE=1",
+	}
+	if out, err := cmdMonoSh.CombinedOutput(); err != nil {
+		t.Fatalf("posix mono fontconfig failed: %v\n%s", err, string(out))
+	}
+	xmlMonoSh, _ := os.ReadFile(outMonoSh)
+	verifyMonoXML("posix-mono", xmlMonoSh, []string{"Geist Mono", "SF Mono", "JetBrains Mono"})
+
+	monoFcBin := filepath.Join(tmpDir, "mono-fc-bin")
+	_ = os.MkdirAll(monoFcBin, 0o755)
+	monoPrefs := filepath.Join(tmpDir, "mono-profile", "Default", "Preferences")
+	// 1) Auto with JetBrains Mono installed -> fixed resolves to JetBrains Mono
+	_ = os.WriteFile(filepath.Join(monoFcBin, "fc-list"), []byte("#!/bin/sh\nprintf 'JetBrains Mono\\nNoto Sans Mono CJK SC\\n'\n"), 0o755)
+	cmdM1 := exec.Command("bash", "-c", snippet)
+	cmdM1.Env = []string{"PATH=" + monoFcBin + ":" + noFcBin, "ANGE_CHROME_PREFS_FILE=" + monoPrefs}
+	if out, err := cmdM1.CombinedOutput(); err != nil {
+		t.Fatalf("mono prefs auto JB failed: %v\n%s", err, string(out))
+	}
+	var docM1 prefsDoc
+	bM1, _ := os.ReadFile(monoPrefs)
+	_ = json.Unmarshal(bM1, &docM1)
+	wantJB := map[string]string{"Zyyy": "JetBrains Mono", "Hans": "JetBrains Mono", "Hant": "JetBrains Mono"}
+	if !reflect.DeepEqual(docM1.Webkit.Webprefs.Fonts["fixed"], wantJB) {
+		t.Fatalf("auto JB fixed = %#v, want %#v", docM1.Webkit.Webprefs.Fonts["fixed"], wantJB)
+	}
+	// 2) Auto with SF Mono + JetBrains Mono installed -> fixed prefers SF Mono
+	_ = os.WriteFile(filepath.Join(monoFcBin, "fc-list"), []byte("#!/bin/sh\nprintf 'SF Mono\\nJetBrains Mono\\nNoto Sans Mono CJK SC\\n'\n"), 0o755)
+	cmdM2 := exec.Command("bash", "-c", snippet)
+	cmdM2.Env = []string{"PATH=" + monoFcBin + ":" + noFcBin, "ANGE_CHROME_PREFS_FILE=" + monoPrefs}
+	if out, err := cmdM2.CombinedOutput(); err != nil {
+		t.Fatalf("mono prefs auto SF failed: %v\n%s", err, string(out))
+	}
+	var docM2 prefsDoc
+	bM2, _ := os.ReadFile(monoPrefs)
+	_ = json.Unmarshal(bM2, &docM2)
+	wantSF := map[string]string{"Zyyy": "SF Mono", "Hans": "SF Mono", "Hant": "SF Mono"}
+	if !reflect.DeepEqual(docM2.Webkit.Webprefs.Fonts["fixed"], wantSF) {
+		t.Fatalf("auto SF fixed = %#v, want %#v", docM2.Webkit.Webprefs.Fonts["fixed"], wantSF)
+	}
+	// 3) Explicit ANGE_FONT_MONO_FALLBACK=JetBrains Mono overrides SF Mono
+	cmdM3 := exec.Command("bash", "-c", snippet)
+	cmdM3.Env = []string{"PATH=" + monoFcBin + ":" + noFcBin, "ANGE_CHROME_PREFS_FILE=" + monoPrefs, "ANGE_FONT_MONO_FALLBACK=JetBrains Mono"}
+	if out, err := cmdM3.CombinedOutput(); err != nil {
+		t.Fatalf("mono prefs explicit JB failed: %v\n%s", err, string(out))
+	}
+	var docM3 prefsDoc
+	bM3, _ := os.ReadFile(monoPrefs)
+	_ = json.Unmarshal(bM3, &docM3)
+	if !reflect.DeepEqual(docM3.Webkit.Webprefs.Fonts["fixed"], wantJB) {
+		t.Fatalf("explicit JB fixed = %#v, want %#v", docM3.Webkit.Webprefs.Fonts["fixed"], wantJB)
 	}
 }
 

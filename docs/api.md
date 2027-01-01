@@ -85,7 +85,7 @@ JSON 请求体最多 64 KiB，须为单个完整对象。可省略请求体的�
   ```json
   {
     "ok": true,
-    "version": "0.4.6",
+    "version": "0.4.7",
     "driver": "selkies",
     "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",

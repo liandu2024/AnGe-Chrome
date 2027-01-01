@@ -100,6 +100,7 @@ func TestSyncBundledBuiltinFontsColdStartIdempotentRepairAndPruneWithoutTouching
 		"MiSans-Regular.ttf":            buildMockValidSFNTFont("\x00\x01\x00\x00", "MiSans", 12*1024),
 		"NotoSerifSC-Regular.otf":       buildMockValidSFNTFont("OTTO", "Noto Serif CJK SC", 8*1024),
 		"InterVariable.ttf":             buildMockValidSFNTFont("\x00\x01\x00\x00", "Inter", 6*1024),
+		"JetBrainsMono-Regular.ttf":     buildMockValidSFNTFont("\x00\x01\x00\x00", "JetBrains Mono", 6*1024),
 	}
 	for name, blob := range bundledFixtures {
 		if err := os.WriteFile(filepath.Join(bundledDir, name), blob, 0o644); err != nil {
@@ -118,8 +119,8 @@ func TestSyncBundledBuiltinFontsColdStartIdempotentRepairAndPruneWithoutTouching
 	if err != nil {
 		t.Fatalf("cold-start SyncBundledBuiltinFonts: %v", err)
 	}
-	if res1 != (SyncResult{Copied: 4, Skipped: 0, Pruned: 0}) {
-		t.Fatalf("cold-start result = %+v, want {Copied:4 Skipped:0 Pruned:0}", res1)
+	if res1 != (SyncResult{Copied: 5, Skipped: 0, Pruned: 0}) {
+		t.Fatalf("cold-start result = %+v, want {Copied:5 Skipped:0 Pruned:0}", res1)
 	}
 
 	destBuiltin := filepath.Join(fontsDir, BuiltinSubdir)
@@ -141,19 +142,19 @@ func TestSyncBundledBuiltinFontsColdStartIdempotentRepairAndPruneWithoutTouching
 		t.Fatalf("expected non-font .DS_Store to be ignored, stat err=%v", stErr)
 	}
 
-	// Verify ScanInventory sees all 5 built-in font groups ready (4 bundled + 1 preinstalled base)
+	// Verify ScanInventory sees all 6 built-in font groups ready (5 bundled + 1 preinstalled base)
 	inv := ScanInventory(fontsDir)
-	if inv.BuiltinReadyCount != 5 || inv.BuiltinTotalCount != 5 {
-		t.Fatalf("ScanInventory BuiltinReadyCount = %d/%d, want 5/5", inv.BuiltinReadyCount, inv.BuiltinTotalCount)
+	if inv.BuiltinReadyCount != 6 || inv.BuiltinTotalCount != 6 {
+		t.Fatalf("ScanInventory BuiltinReadyCount = %d/%d, want 6/6", inv.BuiltinReadyCount, inv.BuiltinTotalCount)
 	}
 
-	// 2. Second run is 100% idempotent (Copied==0, Skipped==4, Pruned==0)
+	// 2. Second run is 100% idempotent (Copied==0, Skipped==5, Pruned==0)
 	res2, err := SyncBundledBuiltinFonts(bundledDir, fontsDir)
 	if err != nil {
 		t.Fatalf("idempotent SyncBundledBuiltinFonts: %v", err)
 	}
-	if res2 != (SyncResult{Copied: 0, Skipped: 4, Pruned: 0}) {
-		t.Fatalf("idempotent result = %+v, want {Copied:0 Skipped:4 Pruned:0}", res2)
+	if res2 != (SyncResult{Copied: 0, Skipped: 5, Pruned: 0}) {
+		t.Fatalf("idempotent result = %+v, want {Copied:0 Skipped:5 Pruned:0}", res2)
 	}
 
 	// Even if destBuiltin is read-only (0555), already-synced files require zero writes and succeed cleanly
@@ -161,8 +162,8 @@ func TestSyncBundledBuiltinFontsColdStartIdempotentRepairAndPruneWithoutTouching
 		if chErr := os.Chmod(destBuiltin, 0o555); chErr == nil {
 			roRes, roErr := SyncBundledBuiltinFonts(bundledDir, fontsDir)
 			_ = os.Chmod(destBuiltin, 0o755)
-			if roErr != nil || roRes != (SyncResult{Copied: 0, Skipped: 4, Pruned: 0}) {
-				t.Fatalf("read-only already-synced dir returned (%+v, %v), want ({Copied:0 Skipped:4 Pruned:0}, nil)", roRes, roErr)
+			if roErr != nil || roRes != (SyncResult{Copied: 0, Skipped: 5, Pruned: 0}) {
+				t.Fatalf("read-only already-synced dir returned (%+v, %v), want ({Copied:0 Skipped:5 Pruned:0}, nil)", roRes, roErr)
 			}
 		}
 	}
@@ -201,8 +202,8 @@ func TestSyncBundledBuiltinFontsColdStartIdempotentRepairAndPruneWithoutTouching
 	if err != nil {
 		t.Fatalf("repair+prune SyncBundledBuiltinFonts: %v", err)
 	}
-	if res3 != (SyncResult{Copied: 2, Skipped: 2, Pruned: 2}) {
-		t.Fatalf("repair+prune result = %+v, want {Copied:2 Skipped:2 Pruned:2}", res3)
+	if res3 != (SyncResult{Copied: 2, Skipped: 3, Pruned: 2}) {
+		t.Fatalf("repair+prune result = %+v, want {Copied:2 Skipped:3 Pruned:2}", res3)
 	}
 
 	// Verify repaired files match exact bytes & 0644 permissions

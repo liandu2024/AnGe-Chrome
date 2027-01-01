@@ -205,8 +205,10 @@ const normalizeScrollbarStyle = (v) => (v === 'classic' ? 'classic' : 'overlay')
 
 const DEFAULT_FONT_FALLBACK = 'HarmonyOS Sans SC';
 const DEFAULT_FONT_LATIN_FALLBACK = '';
+const DEFAULT_FONT_MONO_FALLBACK = '';
 const BASELINE_FONT_FALLBACKS = ['HarmonyOS Sans SC', 'MiSans', 'Noto Sans CJK SC'];
 const BASELINE_FONT_LATIN_FALLBACKS = ['Inter', 'Liberation Sans'];
+const BASELINE_FONT_MONO_FALLBACKS = ['JetBrains Mono', 'Liberation Mono', 'Noto Sans Mono CJK SC'];
 const MAX_FONT_FILE_BYTES = 128 * 1024 * 1024;
 const ALLOWED_FONT_EXT_RE = /\.(ttf|otf|ttc|otc)$/i;
 
@@ -216,24 +218,31 @@ const normalizeFontFallback = (v) => {
 };
 
 const normalizeFontLatinFallback = (v) => String(v || '').trim();
+const normalizeFontMonoFallback = (v) => String(v || '').trim();
 
-const fontFamilyKey = (value, latin) => {
+const fontFamilyKey = (value, kind) => {
   const key = String(value || '').trim().toLowerCase();
-  return latin && key === 'inter variable' ? 'inter' : key;
+  if (kind === 'latin' && key === 'inter variable') return 'inter';
+  if (kind === 'mono' && key === 'jetbrainsmono') return 'jetbrains mono';
+  return key;
 };
 
 // Keep a local edit only while the selected family still exists after a file change.
 export function reconcileFontDraft(current, previous, saved, inventory) {
   const next = { ...current };
-  for (const latin of [false, true]) {
-    const key = latin ? 'fontLatinFallback' : 'fontFallback';
+  const specs = [
+    { kind: 'cjk', key: 'fontFallback', invKey: 'availableFallbacks', normalize: normalizeFontFallback },
+    { kind: 'latin', key: 'fontLatinFallback', invKey: 'availableLatinFallbacks', normalize: normalizeFontLatinFallback },
+    { kind: 'mono', key: 'fontMonoFallback', invKey: 'availableMonoFallbacks', normalize: normalizeFontMonoFallback },
+  ];
+  for (const { kind, key, invKey, normalize } of specs) {
     if (!Object.prototype.hasOwnProperty.call(saved, key)) continue;
-    const available = inventory?.[latin ? 'availableLatinFallbacks' : 'availableFallbacks'];
-    const family = fontFamilyKey(current[key], latin);
+    const available = inventory?.[invKey];
+    const family = fontFamilyKey(current[key], kind);
     const removed = family && Array.isArray(available) &&
-      !available.some((item) => fontFamilyKey(item, latin) === family);
+      !available.some((item) => fontFamilyKey(item, kind) === family);
     if (current[key] === previous[key] || removed) {
-      next[key] = latin ? normalizeFontLatinFallback(saved[key]) : normalizeFontFallback(saved[key]);
+      next[key] = normalize(saved[key]);
     }
   }
   return next;
@@ -248,16 +257,18 @@ const formatFontSizeMB = (bytes) => {
 
 const defaultFontInventory = () => ({
   builtinReadyCount: 1,
-  builtinTotalCount: 5,
+  builtinTotalCount: 6,
   customFileCount: 0,
   availableFallbacks: [...BASELINE_FONT_FALLBACKS],
   availableLatinFallbacks: [...BASELINE_FONT_LATIN_FALLBACKS],
+  availableMonoFallbacks: [...BASELINE_FONT_MONO_FALLBACKS],
   customFiles: [],
   builtin: [
     { id: 'harmonyos-sans-sc', name: 'HarmonyOS Sans SC', glyph: '字', role: 'cjk_sans', license: 'free_commercial', defaultFallback: true, installed: false },
     { id: 'misans', name: 'MiSans', glyph: '米', role: 'cjk_sans', license: 'free_commercial', installed: false },
     { id: 'noto-serif-cjk-sc', name: 'Noto Serif CJK SC', glyph: '宋', role: 'cjk_serif', license: 'sil_ofl', installed: false },
     { id: 'inter', name: 'Inter', glyph: 'Aa', role: 'latin_sans', license: 'sil_ofl', installed: false },
+    { id: 'jetbrains-mono', name: 'JetBrains Mono', glyph: '{}', role: 'latin_mono', license: 'sil_ofl', installed: false },
     { id: 'system-base', name: 'Noto Sans CJK SC / Liberation / Emoji', glyph: '基', role: 'image_base', license: 'preinstalled', alwaysInstalled: true, installed: true },
   ],
   proprietaryRefs: [
@@ -307,6 +318,21 @@ const defaultFontInventory = () => ({
       sourceHintEn: 'Apple Developer Fonts',
       sourceLinks: [
         { label: 'Apple Developer Fonts', kind: 'url', target: ['https:', '', 'developer.apple.com', 'fonts', ''].join('/') },
+      ],
+      uploaded: false,
+    },
+    {
+      id: 'sf-mono',
+      name: '苹果等宽 · SF Mono / Menlo',
+      nameZhTw: '蘋果等寬 · SF Mono / Menlo',
+      nameEn: 'Apple Monospace · SF Mono / Menlo',
+      suggestedFiles: 'SF-Mono-*.otf / SFNSMono.ttf / Menlo.ttc',
+      sourceHint: 'Apple Developer Fonts / macOS 系统字体',
+      sourceHintZhTw: 'Apple Developer Fonts / macOS 系統字體',
+      sourceHintEn: 'Apple Developer Fonts / macOS System Fonts',
+      sourceLinks: [
+        { label: 'Apple Developer Fonts', kind: 'url', target: ['https:', '', 'developer.apple.com', 'fonts', ''].join('/') },
+        { label: 'macOS /System/Library/Fonts/', kind: 'path', target: '/System/Library/Fonts/', os: 'macos' },
       ],
       uploaded: false,
     },
@@ -436,6 +462,7 @@ export function renderSettingsView(container, ctx) {
   let scrollbarStyle = 'overlay';
   let fontFallback = DEFAULT_FONT_FALLBACK;
   let fontLatinFallback = DEFAULT_FONT_LATIN_FALLBACK;
+  let fontMonoFallback = DEFAULT_FONT_MONO_FALLBACK;
   let fontInventory = defaultFontInventory();
   let fontUploading = false;
   let fontChecking = false;
@@ -784,6 +811,18 @@ export function renderSettingsView(container, ctx) {
             <div class="setting-ctrl">
               <div class="font-select-wrap">
                 <select class="select" id="st-font-latin-fallback" data-i18n-aria="st.fontLatinFallbackName"></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name" data-i18n="st.fontMonoFallbackName"></div>
+              <div class="setting-desc" data-i18n="st.fontMonoFallbackDesc"></div>
+            </div>
+            <div class="setting-ctrl">
+              <div class="font-select-wrap">
+                <select class="select" id="st-font-mono-fallback" data-i18n-aria="st.fontMonoFallbackName"></select>
               </div>
             </div>
           </div>
@@ -1179,6 +1218,7 @@ export function renderSettingsView(container, ctx) {
 
   const fontFallbackSelect = container.querySelector('#st-font-fallback');
   const fontLatinFallbackSelect = container.querySelector('#st-font-latin-fallback');
+  const fontMonoFallbackSelect = container.querySelector('#st-font-mono-fallback');
   const scrollbarBtns = Array.from(container.querySelectorAll('#st-scrollbar-style-seg .seg-btn'));
   const fontBuiltinBadge = container.querySelector('#st-font-builtin-badge');
   const fontCheckBtn = container.querySelector('#st-font-check-btn');
@@ -1238,6 +1278,7 @@ export function renderSettingsView(container, ctx) {
     scrollbarStyle,
     fontFallback,
     fontLatinFallback,
+    fontMonoFallback,
     allowPrivateUrls,
     allowNotifications,
     singleTabMode,
@@ -1690,6 +1731,7 @@ export function renderSettingsView(container, ctx) {
       cjk_sans: 'st.fontRoleCjkSans',
       cjk_serif: 'st.fontRoleCjkSerif',
       latin_sans: 'st.fontRoleLatinSans',
+      latin_mono: 'st.fontRoleLatinMono',
     };
     const licKeyMap = {
       free_commercial: 'st.fontLicFreeCommercial',
@@ -1719,25 +1761,33 @@ export function renderSettingsView(container, ctx) {
       });
     });
 
-    const paintOptions = (select, current, latin) => {
+    const paintOptions = (select, current, kind) => {
       if (!select) return;
-      const baseline = latin ? BASELINE_FONT_LATIN_FALLBACKS : BASELINE_FONT_FALLBACKS;
-      const available = latin ? fontInventory.availableLatinFallbacks : fontInventory.availableFallbacks;
-      const selected = fontFamilyKey(current, latin);
+      const baseline = kind === 'mono'
+        ? BASELINE_FONT_MONO_FALLBACKS
+        : (kind === 'latin' ? BASELINE_FONT_LATIN_FALLBACKS : BASELINE_FONT_FALLBACKS);
+      const available = kind === 'mono'
+        ? (Array.isArray(fontInventory.availableMonoFallbacks) ? fontInventory.availableMonoFallbacks : [])
+        : (kind === 'latin'
+          ? (Array.isArray(fontInventory.availableLatinFallbacks) ? fontInventory.availableLatinFallbacks : [])
+          : (Array.isArray(fontInventory.availableFallbacks) ? fontInventory.availableFallbacks : []));
+      const selected = fontFamilyKey(current, kind);
       const seen = new Set();
       select.innerHTML = '';
-      if (latin) {
+      if (kind === 'latin') {
         select.appendChild(new Option(t('st.fontLatinOptFollowCjk'), '', false, !selected));
+      } else if (kind === 'mono') {
+        select.appendChild(new Option(t('st.fontMonoOptAuto'), '', false, !selected));
       }
       for (const value of [...baseline, ...available, current]) {
         const family = String(value || '').trim();
-        const key = fontFamilyKey(family, latin);
+        const key = fontFamilyKey(family, kind);
         if (!family || family.startsWith('.') || seen.has(key)) continue;
         seen.add(key);
         let suffix = '';
-        if (!latin && key === DEFAULT_FONT_FALLBACK.toLowerCase()) {
+        if (kind === 'cjk' && key === DEFAULT_FONT_FALLBACK.toLowerCase()) {
           suffix = t('st.fontOptDefaultSuffix');
-        } else if (latin && key === 'inter') {
+        } else if ((kind === 'latin' && key === 'inter') || (kind === 'mono' && key === 'jetbrains mono')) {
           suffix = t('st.fontOptBuiltinSuffix');
         } else if (!baseline.includes(family) && customFamilySet.has(key)) {
           suffix = t('st.fontOptUploadedSuffix');
@@ -1746,8 +1796,9 @@ export function renderSettingsView(container, ctx) {
         select.appendChild(new Option(display + suffix, display, false, key === selected));
       }
     };
-    paintOptions(fontFallbackSelect, fontFallback, false);
-    paintOptions(fontLatinFallbackSelect, fontLatinFallback, true);
+    paintOptions(fontFallbackSelect, fontFallback, 'cjk');
+    paintOptions(fontLatinFallbackSelect, fontLatinFallback, 'latin');
+    paintOptions(fontMonoFallbackSelect, fontMonoFallback, 'mono');
   };
 
   const paintFontBuiltinList = () => {
@@ -2006,6 +2057,9 @@ export function renderSettingsView(container, ctx) {
       availableLatinFallbacks: Array.isArray(inv.availableLatinFallbacks) && inv.availableLatinFallbacks.length > 0
         ? inv.availableLatinFallbacks
         : [...BASELINE_FONT_LATIN_FALLBACKS],
+      availableMonoFallbacks: Array.isArray(inv.availableMonoFallbacks) && inv.availableMonoFallbacks.length > 0
+        ? inv.availableMonoFallbacks
+        : [...BASELINE_FONT_MONO_FALLBACKS],
     };
     paintFontsPanel();
   };
@@ -2024,7 +2078,7 @@ export function renderSettingsView(container, ctx) {
         showToast(
           t('st.fontBuiltinCheckedToast', {
             ready: fontInventory.builtinReadyCount ?? 1,
-            total: fontInventory.builtinTotalCount ?? 5,
+            total: fontInventory.builtinTotalCount ?? 6,
           }),
           'ok',
         );
@@ -2043,10 +2097,10 @@ export function renderSettingsView(container, ctx) {
   const applyFontMutation = (res) => {
     if (res.settings) {
       const clean = JSON.parse(cleanSerialized);
-      ({ fontFallback, fontLatinFallback } = reconcileFontDraft(
-        { fontFallback, fontLatinFallback }, clean, res.settings, res.inventory,
+      ({ fontFallback, fontLatinFallback, fontMonoFallback } = reconcileFontDraft(
+        { fontFallback, fontLatinFallback, fontMonoFallback }, clean, res.settings, res.inventory,
       ));
-      for (const key of ['fontFallback', 'fontLatinFallback']) {
+      for (const key of ['fontFallback', 'fontLatinFallback', 'fontMonoFallback']) {
         if (Object.prototype.hasOwnProperty.call(res.settings, key)) {
           loadedSnapshot.settings[key] = clean[key] = res.settings[key];
         }
@@ -2141,7 +2195,9 @@ export function renderSettingsView(container, ctx) {
       applyFontMutation(res);
       const deleteToastKey = res && res.fallbackReset
         ? 'st.fontDeleteResetToast'
-        : (res && res.latinFallbackReset ? 'st.fontDeleteResetLatinToast' : 'st.fontDeleteOkToast');
+        : (res && res.latinFallbackReset
+          ? 'st.fontDeleteResetLatinToast'
+          : (res && res.monoFallbackReset ? 'st.fontDeleteResetMonoToast' : 'st.fontDeleteOkToast'));
       showToast(
         t(deleteToastKey, {
           name: fileItem.filename,
@@ -2269,6 +2325,13 @@ export function renderSettingsView(container, ctx) {
   if (fontLatinFallbackSelect) {
     fontLatinFallbackSelect.addEventListener('change', () => {
       fontLatinFallback = normalizeFontLatinFallback(fontLatinFallbackSelect.value);
+      recomputeDirty();
+    });
+  }
+
+  if (fontMonoFallbackSelect) {
+    fontMonoFallbackSelect.addEventListener('change', () => {
+      fontMonoFallback = normalizeFontMonoFallback(fontMonoFallbackSelect.value);
       recomputeDirty();
     });
   }
@@ -2485,6 +2548,7 @@ export function renderSettingsView(container, ctx) {
     scrollbarStyle = normalizeScrollbarStyle(s.scrollbarStyle);
     fontFallback = normalizeFontFallback(s.fontFallback);
     fontLatinFallback = normalizeFontLatinFallback(s.fontLatinFallback);
+    fontMonoFallback = normalizeFontMonoFallback(s.fontMonoFallback);
 
     const rawIdle = typeof s.idleTimeoutMin === 'number' ? s.idleTimeoutMin : 15;
     const effectiveIdle = s.autoSleepDisabled ? 0 : rawIdle;
@@ -2663,6 +2727,7 @@ export function renderSettingsView(container, ctx) {
       scrollbarStyle: normalizeScrollbarStyle(scrollbarStyle),
       fontFallback: normalizeFontFallback(fontFallback),
       fontLatinFallback: normalizeFontLatinFallback(fontLatinFallback),
+      fontMonoFallback: normalizeFontMonoFallback(fontMonoFallback),
       idleTimeoutMin,
       autoSleepDisabled: idleTimeoutMin === 0,
       disconnectGraceSec: parsedGrace,

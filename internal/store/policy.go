@@ -140,6 +140,7 @@ type EffectiveAppPolicy struct {
 	ScrollbarStyle            string                   `json:"scrollbarStyle"`
 	FontFallback              string                   `json:"fontFallback"`
 	FontLatinFallback         string                   `json:"fontLatinFallback"`
+	FontMonoFallback          string                   `json:"fontMonoFallback"`
 	NewTabMediaPolicy         string                   `json:"newTabMediaPolicy"`
 	AllowClientUIModeOverride bool                     `json:"allowClientUiModeOverride"`
 	HideSelkiesSidebar        bool                     `json:"hideSelkiesSidebar"`
@@ -498,6 +499,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 	baseScrollbar := NormalizeScrollbarStyle(base.ScrollbarStyle)
 	baseFontFallback := NormalizeFontFallback(base.FontFallback)
 	baseFontLatinFallback := NormalizeFontLatinFallback(base.FontLatinFallback)
+	baseFontMonoFallback := NormalizeFontMonoFallback(base.FontMonoFallback)
 	baseMediaPol := NormalizeNewTabMediaPolicy(base.NewTabMediaPolicy)
 	proxies := make([]string, len(base.AllowedProbeProxies))
 	copy(proxies, base.AllowedProbeProxies)
@@ -539,6 +541,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 		ScrollbarStyle:            baseScrollbar,
 		FontFallback:              baseFontFallback,
 		FontLatinFallback:         baseFontLatinFallback,
+		FontMonoFallback:          baseFontMonoFallback,
 		NewTabMediaPolicy:         baseMediaPol,
 		AllowClientUIModeOverride: true,
 		HideSelkiesSidebar:        base.HideSelkiesSidebar,

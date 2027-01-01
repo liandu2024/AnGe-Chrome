@@ -40,17 +40,22 @@ type FontMeta struct {
 	HasOS2        bool
 	SupportsLatin bool
 	SupportsCJK   bool
+	IsMonospace   bool
 	// A TTC can contain unrelated families. Preserve coverage per family in
 	// addition to the public file-wide summary.
 	coverage map[string]scriptCoverage
 }
 
 type scriptCoverage struct {
-	latin, cjk bool
+	latin, cjk, mono bool
 }
 
 func (c scriptCoverage) union(other scriptCoverage) scriptCoverage {
-	return scriptCoverage{latin: c.latin || other.latin, cjk: c.cjk || other.cjk}
+	return scriptCoverage{
+		latin: c.latin || other.latin,
+		cjk:   c.cjk || other.cjk,
+		mono:  c.mono || other.mono,
+	}
 }
 
 // ParseFontFamilies parses an OpenType/TrueType (.ttf/.otf) or TrueType Collection (.ttc/.otc)
@@ -135,13 +140,20 @@ func ParseFontMeta(r io.ReadSeeker) (FontMeta, error) {
 		if subMeta.SupportsCJK {
 			result.SupportsCJK = true
 		}
+		if subMeta.IsMonospace {
+			result.IsMonospace = true
+		}
 		for _, fam := range subMeta.Families {
 			key := strings.ToLower(fam)
 			prev, seen := result.coverage[key]
 			if !seen {
 				result.Families = append(result.Families, fam)
 			}
-			result.coverage[key] = prev.union(scriptCoverage{latin: subMeta.SupportsLatin, cjk: subMeta.SupportsCJK})
+			result.coverage[key] = prev.union(scriptCoverage{
+				latin: subMeta.SupportsLatin,
+				cjk:   subMeta.SupportsCJK,
+				mono:  subMeta.IsMonospace,
+			})
 		}
 	}
 
@@ -180,9 +192,10 @@ func parseSingleSFNTMeta(r io.ReadSeeker, baseOffset int64) (FontMeta, error) {
 		return FontMeta{}, fmt.Errorf("%w: truncated SFNT table directory", ErrInvalidFontHeader)
 	}
 
-	var foundName, foundOS2 bool
+	var foundName, foundOS2, foundPost bool
 	var nameOffset, nameLength uint32
 	var os2Offset, os2Length uint32
+	var postOffset, postLength uint32
 	for i := 0; i < numTables; i++ {
 		rec := dirBytes[i*16 : (i+1)*16]
 		tag := string(rec[0:4])
@@ -195,6 +208,10 @@ func parseSingleSFNTMeta(r io.ReadSeeker, baseOffset int64) (FontMeta, error) {
 			os2Offset = binary.BigEndian.Uint32(rec[8:12])
 			os2Length = binary.BigEndian.Uint32(rec[12:16])
 			foundOS2 = true
+		case "post":
+			postOffset = binary.BigEndian.Uint32(rec[8:12])
+			postLength = binary.BigEndian.Uint32(rec[12:16])
+			foundPost = true
 		}
 	}
 	if !foundName || nameLength < 6 {
@@ -229,11 +246,25 @@ func parseSingleSFNTMeta(r io.ReadSeeker, baseOffset int64) (FontMeta, error) {
 				meta.HasOS2 = true
 				meta.SupportsLatin = (ulUnicodeRange1 & (1 << 0)) != 0
 				meta.SupportsCJK = (ulUnicodeRange2 & (1 << 27)) != 0 // bit 59: CJK Unified Ideographs
+				if os2Buf[35] == 9 {                                  // PANOSE bProportion == 9 (Monospaced)
+					meta.IsMonospace = true
+				}
 				if os2Ver >= 1 && readLen >= 82 {
 					ulCodePageRange1 := binary.BigEndian.Uint32(os2Buf[78:82])
 					if (ulCodePageRange1 & ((1 << 18) | (1 << 20))) != 0 { // CP936 Simplified / CP950 Traditional
 						meta.SupportsCJK = true
 					}
+				}
+			}
+		}
+	}
+
+	if foundPost && postLength >= 16 {
+		var postFixedBuf [4]byte
+		if _, seekErr := r.Seek(int64(postOffset)+12, io.SeekStart); seekErr == nil {
+			if _, readErr := io.ReadFull(r, postFixedBuf[:]); readErr == nil {
+				if binary.BigEndian.Uint32(postFixedBuf[:]) != 0 {
+					meta.IsMonospace = true
 				}
 			}
 		}

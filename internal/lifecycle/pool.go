@@ -1374,23 +1374,28 @@ func (p *PoolManager) ensureNamespacePolicyFileBestEffort(namespace string) {
 	_ = store.WriteChromeManagedPolicyFileWithProxy(filepath.Join(baseDir, dirName), store.ChromeManagedPolicyFileName, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy)
 }
 
-func formatFontConfigLabel(fontFallback, fontLatinFallback string, rev int64) string {
+func formatFontConfigLabel(fontFallback, fontLatinFallback, fontMonoFallback string, rev int64) string {
 	cleanCJK := store.NormalizeFontFallback(fontFallback)
 	cleanLatin := store.NormalizeFontLatinFallback(fontLatinFallback)
+	cleanMono := store.NormalizeFontMonoFallback(fontMonoFallback)
 	if rev < 0 {
 		rev = 0
 	}
-	if cleanLatin == "" {
+	switch {
+	case cleanLatin == "" && cleanMono == "":
 		return fmt.Sprintf("%s|%d", cleanCJK, rev)
+	case cleanMono == "":
+		return fmt.Sprintf("%s|%s|%d", cleanCJK, cleanLatin, rev)
+	default:
+		return fmt.Sprintf("%s|%s|%s|%d", cleanCJK, cleanLatin, cleanMono, rev)
 	}
-	return fmt.Sprintf("%s|%s|%d", cleanCJK, cleanLatin, rev)
 }
 
 func (p *PoolManager) expectedScrollbarAndFontLabels(namespace string) (string, string) {
 	rt := p.store.GetSettings()
 	eff := p.store.ResolveEffectivePolicy(namespace)
 	wantScrollbar := store.NormalizeScrollbarStyle(eff.ScrollbarStyle)
-	return wantScrollbar, formatFontConfigLabel(eff.FontFallback, eff.FontLatinFallback, rt.FontRevision)
+	return wantScrollbar, formatFontConfigLabel(eff.FontFallback, eff.FontLatinFallback, eff.FontMonoFallback, rt.FontRevision)
 }
 
 func (p *PoolManager) ensureContainerMatchesSpec(id store.WorkspaceIdentity, targetMode string, labels map[string]string, env []string, containerImageID string, upgradeMissingFontScrollbar bool) bool {
@@ -1622,11 +1627,12 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 	scrollbarStyle := store.NormalizeScrollbarStyle(eff.ScrollbarStyle)
 	fontFallback := store.NormalizeFontFallback(eff.FontFallback)
 	fontLatinFallback := store.NormalizeFontLatinFallback(eff.FontLatinFallback)
+	fontMonoFallback := store.NormalizeFontMonoFallback(eff.FontMonoFallback)
 	fontRev := rt.FontRevision
 	if fontRev < 0 {
 		fontRev = 0
 	}
-	fontConfigLabel := formatFontConfigLabel(fontFallback, fontLatinFallback, fontRev)
+	fontConfigLabel := formatFontConfigLabel(fontFallback, fontLatinFallback, fontMonoFallback, fontRev)
 
 	cdpPort := p.cfg.CDPProxyPort
 	if cdpPort <= 0 {
@@ -1659,6 +1665,7 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 		"BROWSER_KIOSK=" + kioskEnv,
 		"ANGE_FONT_FALLBACK=" + fontFallback,
 		"ANGE_FONT_LATIN_FALLBACK=" + fontLatinFallback,
+		"ANGE_FONT_MONO_FALLBACK=" + fontMonoFallback,
 		"ANGE_FONT_REV=" + strconv.FormatInt(fontRev, 10),
 		"CDP_PROXY_PORT=" + strconv.Itoa(cdpPort),
 		"APP_LAUNCHER_PORT=" + strconv.Itoa(launcherPort),

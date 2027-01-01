@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # AnGe-Chrome 内置免费商用开源字体一键下载脚本
-# 将 4 套免费商用开源字体（HarmonyOS Sans SC、MiSans、Noto Serif CJK SC、Inter）
+# 将 5 套免费商用开源字体（HarmonyOS Sans SC、MiSans、Noto Serif CJK SC、Inter、JetBrains Mono）
 # 从官方发布源下载并解压至 deploy/data/fonts/builtin/（支持已存在跳过或 --force 强制重下）。
 set -eu
 
@@ -28,11 +28,12 @@ while [ "$#" -gt 0 ]; do
 用法: ./deploy/scripts/download-fonts.sh [--force] [--dir <fonts_root>]
 
 说明:
-  下载 4 套免费商用开源字体到 <fonts_root>/builtin/（默认 deploy/data/fonts/builtin/）：
+  下载 5 套免费商用开源字体到 <fonts_root>/builtin/（默认 deploy/data/fonts/builtin/）：
   1. HarmonyOS Sans SC (华为鸿蒙黑体，免费商用)
   2. MiSans            (小米澎湃黑体，免费商用)
   3. Noto Serif CJK SC (思源宋体简体，SIL OFL 1.1)
   4. Inter             (现代西文 UI 无衬线，SIL OFL 1.1)
+  5. JetBrains Mono    (现代等宽字体，SIL OFL 1.1)
 EOF
       exit 0
       ;;
@@ -208,5 +209,12 @@ install_font_pack \
   "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip" \
   "Inter-4.1.zip" \
   "InterVariable.ttf|InterVariable-Italic.ttf"
+
+install_font_pack \
+  "JetBrains Mono" \
+  "JetBrainsMono-Regular.ttf" \
+  "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip" \
+  "JetBrainsMono-2.304.zip" \
+  "JetBrainsMono-Regular.ttf|JetBrainsMono-Bold.ttf"
 
 echo "完成: 开源内置字体已就绪 -> $BUILTIN_DIR"

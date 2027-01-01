@@ -89,6 +89,7 @@ const (
 
 	DefaultFontFallback      = "HarmonyOS Sans SC"
 	DefaultFontLatinFallback = ""
+	DefaultFontMonoFallback  = ""
 	MaxFontFallbackRunes     = 80
 )
 
@@ -96,6 +97,7 @@ var (
 	ErrInvalidScrollbarStyle    = errors.New("invalid scrollbarStyle: must be \"overlay\" or \"classic\"")
 	ErrInvalidFontFallback      = errors.New("invalid fontFallback: must be <= 80 chars and free of XML/control characters")
 	ErrInvalidFontLatinFallback = errors.New("invalid fontLatinFallback: must be <= 80 chars and free of XML/control characters")
+	ErrInvalidFontMonoFallback  = errors.New("invalid fontMonoFallback: must be <= 80 chars and free of XML/control characters")
 )
 
 // ValidateScrollbarStyle validates an explicitly supplied scrollbarStyle ("overlay" or "classic").
@@ -208,6 +210,18 @@ func ValidateFontLatinFallback(raw string) (string, error) {
 // falling back to DefaultFontLatinFallback ("").
 func NormalizeFontLatinFallback(raw string) string {
 	return normalizeFontFamilyName(raw, DefaultFontLatinFallback)
+}
+
+// ValidateFontMonoFallback validates and canonicalizes an optional monospace fallback family name.
+// Empty input resolves to DefaultFontMonoFallback ("", meaning automatic SF Mono -> JetBrains Mono priority).
+func ValidateFontMonoFallback(raw string) (string, error) {
+	return validateFontFamilyName(raw, DefaultFontMonoFallback, ErrInvalidFontMonoFallback)
+}
+
+// NormalizeFontMonoFallback sanitizes raw into a safe monospace fallback family name,
+// falling back to DefaultFontMonoFallback ("").
+func NormalizeFontMonoFallback(raw string) string {
+	return normalizeFontFamilyName(raw, DefaultFontMonoFallback)
 }
 
 // ValidateUILang validates and canonicalizes a configured UI language identifier.
@@ -503,6 +517,8 @@ type RuntimeSettings struct {
 	FontFallback           string `json:"fontFallback"`
 	FontLatinFallback      string `json:"fontLatinFallback"`
 	fontLatinFallbackSet   bool
+	FontMonoFallback       string `json:"fontMonoFallback"`
+	fontMonoFallbackSet    bool
 	FontRevision           int64 `json:"fontRevision,omitempty"`
 	MobileAutoAdapt        bool  `json:"mobileAutoAdapt"`
 	mobileAutoAdaptSet     bool
@@ -530,6 +546,8 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		FontFallback:          DefaultFontFallback,
 		FontLatinFallback:     DefaultFontLatinFallback,
 		fontLatinFallbackSet:  true,
+		FontMonoFallback:      DefaultFontMonoFallback,
+		fontMonoFallbackSet:   true,
 		MobileAutoAdapt:       true,
 		mobileAutoAdaptSet:    true,
 		UILang:                UILangAuto,
@@ -566,6 +584,13 @@ func (r RuntimeSettings) WithFontLatinFallback(v string) RuntimeSettings {
 	return r
 }
 
+// WithFontMonoFallback explicitly sets FontMonoFallback (including "" for automatic monospace priority) on a Go struct literal.
+func (r RuntimeSettings) WithFontMonoFallback(v string) RuntimeSettings {
+	r.FontMonoFallback = v
+	r.fontMonoFallbackSet = true
+	return r
+}
+
 // runtimeSettingsInput distinguishes omitted JSON fields from deliberate zero values.
 // Existing Go callers continue to use the RuntimeSettings value and With* helpers.
 type runtimeSettingsInput struct {
@@ -580,12 +605,13 @@ type runtimeSettingsInput struct {
 	SingleTabMode          *bool           `json:"singleTabMode"`
 	UIRadius               *int            `json:"uiRadius"`
 	FontLatinFallback      *string         `json:"fontLatinFallback"`
+	FontMonoFallback       *string         `json:"fontMonoFallback"`
 	Updates                json.RawMessage `json:"updates"`
 }
 
 // UnmarshalJSON defaults HideSelkiesSidebar to true, MobileAutoAdapt to true, and UIRadius to 16 when omitted in legacy state.json
 // or partial JSON payloads, while preserving explicit "hideSelkiesSidebar": false, "mobileAutoAdapt": false, "singleTabMode",
-// "fontLatinFallback": "", and "uiRadius": 0 values.
+// "fontLatinFallback": "", "fontMonoFallback": "", and "uiRadius": 0 values.
 func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	type rawRuntimeSettings RuntimeSettings
 	tmp := rawRuntimeSettings{
@@ -607,6 +633,7 @@ func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	r.singleTabModeSet = fields.SingleTabMode != nil
 	r.uiRadiusSet = fields.UIRadius != nil
 	r.fontLatinFallbackSet = fields.FontLatinFallback != nil
+	r.fontMonoFallbackSet = fields.FontMonoFallback != nil
 	return nil
 }
 
@@ -896,6 +923,8 @@ func normalizeDefaultSettings(in RuntimeSettings, envHasPwd bool) RuntimeSetting
 	in.FontFallback = NormalizeFontFallback(in.FontFallback)
 	in.FontLatinFallback = NormalizeFontLatinFallback(in.FontLatinFallback)
 	in.fontLatinFallbackSet = true
+	in.FontMonoFallback = NormalizeFontMonoFallback(in.FontMonoFallback)
+	in.fontMonoFallbackSet = true
 	if !in.mobileAutoAdaptSet && !in.MobileAutoAdapt {
 		in.MobileAutoAdapt = true
 	}
@@ -1052,6 +1081,8 @@ func (s *Store) loadOrInitStateFile() error {
 	loaded.Settings.FontFallback = NormalizeFontFallback(loaded.Settings.FontFallback)
 	loaded.Settings.FontLatinFallback = NormalizeFontLatinFallback(loaded.Settings.FontLatinFallback)
 	loaded.Settings.fontLatinFallbackSet = true
+	loaded.Settings.FontMonoFallback = NormalizeFontMonoFallback(loaded.Settings.FontMonoFallback)
+	loaded.Settings.fontMonoFallbackSet = true
 	if loaded.Settings.FontRevision < 0 {
 		loaded.Settings.FontRevision = 0
 	}
@@ -1998,6 +2029,12 @@ func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
 	}
 	in.FontLatinFallback = cleanLatinFallback
 	in.fontLatinFallbackSet = true
+	cleanMonoFallback, err := ValidateFontMonoFallback(in.FontMonoFallback)
+	if err != nil {
+		return in, err
+	}
+	in.FontMonoFallback = cleanMonoFallback
+	in.fontMonoFallbackSet = true
 	if !in.mobileAutoAdaptSet && !in.MobileAutoAdapt {
 		in.MobileAutoAdapt = true
 	}
@@ -2162,6 +2199,14 @@ func (s *Store) updateSettingsLocked(in RuntimeSettings, ip string) (RuntimeSett
 			in.fontLatinFallbackSet = true
 		}
 	}
+	if !in.fontMonoFallbackSet {
+		if strings.TrimSpace(in.FontMonoFallback) != "" {
+			in.fontMonoFallbackSet = true
+		} else {
+			in.FontMonoFallback = NormalizeFontMonoFallback(prev.FontMonoFallback)
+			in.fontMonoFallbackSet = true
+		}
+	}
 	if !in.mobileAutoAdaptSet {
 		if in.MobileAutoAdapt {
 			in.mobileAutoAdaptSet = true
@@ -2242,12 +2287,13 @@ func (s *Store) updateSettingsLocked(in RuntimeSettings, ip string) (RuntimeSett
 
 	prevFallback := NormalizeFontFallback(prev.FontFallback)
 	prevLatinFallback := NormalizeFontLatinFallback(prev.FontLatinFallback)
+	prevMonoFallback := NormalizeFontMonoFallback(prev.FontMonoFallback)
 	if prev.FontRevision < 0 {
 		clean.FontRevision = 0
 	} else {
 		clean.FontRevision = prev.FontRevision
 	}
-	if prevFallback != clean.FontFallback || prevLatinFallback != clean.FontLatinFallback {
+	if prevFallback != clean.FontFallback || prevLatinFallback != clean.FontLatinFallback || prevMonoFallback != clean.FontMonoFallback {
 		clean.FontRevision++
 	}
 
@@ -2306,6 +2352,10 @@ func (s *Store) updateSettingsLocked(in RuntimeSettings, ip string) (RuntimeSett
 	if latinFontLabel == "" {
 		latinFontLabel = "跟随中文"
 	}
+	monoFontLabel := clean.FontMonoFallback
+	if monoFontLabel == "" {
+		monoFontLabel = "自动"
+	}
 	extAuditSummary := formatChromeExtensionsAuditSummary(clean.ChromeExtensions)
 	if err := s.saveWithAuditLocked(
 		"SETTINGS_UPDATE",
@@ -2313,7 +2363,7 @@ func (s *Store) updateSettingsLocked(in RuntimeSettings, ip string) (RuntimeSett
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf(
-			"热更新运行配置: 语言=%s, 圆角=%dpx, 闲置休眠=%s, 断线宽限=%ds, 保活上限=%dm, 并发上限=%d, 默认界面=%s, 隐栏=%s, 新页签媒体=%s, 滚动条=%s, 中文兜底=%s, 西文兜底=%s, 移动适配=%v, 允许内网=%v, 通知=%s, 单页签=%s, 独立登录=%v, 纯净宿主壳=%v, 侧边栏=%s, 探针并发=%d, 代理白名单=%d项, 画质=%s(%dfps/CRF%d), %s%s",
+			"热更新运行配置: 语言=%s, 圆角=%dpx, 闲置休眠=%s, 断线宽限=%ds, 保活上限=%dm, 并发上限=%d, 默认界面=%s, 隐栏=%s, 新页签媒体=%s, 滚动条=%s, 中文兜底=%s, 西文兜底=%s, 等宽兜底=%s, 移动适配=%v, 允许内网=%v, 通知=%s, 单页签=%s, 独立登录=%v, 纯净宿主壳=%v, 侧边栏=%s, 探针并发=%d, 代理白名单=%d项, 画质=%s(%dfps/CRF%d), %s%s",
 			clean.UILang,
 			clean.UIRadius,
 			idleLabel,
@@ -2326,6 +2376,7 @@ func (s *Store) updateSettingsLocked(in RuntimeSettings, ip string) (RuntimeSett
 			clean.ScrollbarStyle,
 			clean.FontFallback,
 			latinFontLabel,
+			monoFontLabel,
 			clean.MobileAutoAdapt,
 			clean.AllowPrivateURLs,
 			notifLabel,
@@ -2388,13 +2439,19 @@ func (s *Store) UpdateUpdateSettings(in UpdateSettings, ip string) (UpdateSettin
 // if current FontFallback is not contained in allowedFallbacks when len(allowedFallbacks) > 0),
 // records an optional audit event, and persists state.json.
 func (s *Store) BumpFontRevision(fallbackReset string, allowedFallbacks []string, auditAction, ip, auditDetail string) (RuntimeSettings, error) {
-	return s.BumpFontRevisionWithFallbacks(fallbackReset, allowedFallbacks, nil, auditAction, ip, auditDetail)
+	return s.BumpFontRevisionWithAllFallbacks(fallbackReset, allowedFallbacks, nil, nil, auditAction, ip, auditDetail)
 }
 
 // BumpFontRevisionWithFallbacks atomically increments FontRevision, resets FontFallback to fallbackReset
 // if removed from allowedFallbacks, and resets FontLatinFallback to "" (follow CJK fallback) if removed
 // from allowedLatinFallbacks, then records an optional audit event and persists state.json.
 func (s *Store) BumpFontRevisionWithFallbacks(fallbackReset string, allowedFallbacks, allowedLatinFallbacks []string, auditAction, ip, auditDetail string) (RuntimeSettings, error) {
+	return s.BumpFontRevisionWithAllFallbacks(fallbackReset, allowedFallbacks, allowedLatinFallbacks, nil, auditAction, ip, auditDetail)
+}
+
+// BumpFontRevisionWithAllFallbacks atomically increments FontRevision and auto-resets FontFallback,
+// FontLatinFallback, and FontMonoFallback if their selected custom family was removed.
+func (s *Store) BumpFontRevisionWithAllFallbacks(fallbackReset string, allowedFallbacks, allowedLatinFallbacks, allowedMonoFallbacks []string, auditAction, ip, auditDetail string) (RuntimeSettings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -2409,6 +2466,8 @@ func (s *Store) BumpFontRevisionWithFallbacks(fallbackReset string, allowedFallb
 	s.state.Settings.FontFallback = NormalizeFontFallback(s.state.Settings.FontFallback)
 	s.state.Settings.FontLatinFallback = NormalizeFontLatinFallback(s.state.Settings.FontLatinFallback)
 	s.state.Settings.fontLatinFallbackSet = true
+	s.state.Settings.FontMonoFallback = NormalizeFontMonoFallback(s.state.Settings.FontMonoFallback)
+	s.state.Settings.fontMonoFallbackSet = true
 
 	if len(allowedFallbacks) > 0 {
 		curLower := strings.ToLower(s.state.Settings.FontFallback)
@@ -2436,6 +2495,21 @@ func (s *Store) BumpFontRevisionWithFallbacks(fallbackReset string, allowedFallb
 		}
 		if !found {
 			s.state.Settings.FontLatinFallback = DefaultFontLatinFallback
+		}
+	}
+
+	if len(allowedMonoFallbacks) > 0 && s.state.Settings.FontMonoFallback != "" {
+		curLower := strings.ToLower(s.state.Settings.FontMonoFallback)
+		found := false
+		for _, f := range allowedMonoFallbacks {
+			candLower := strings.ToLower(strings.TrimSpace(f))
+			if candLower == curLower || (candLower == "jetbrains mono" && curLower == "jetbrainsmono") || (candLower == "jetbrainsmono" && curLower == "jetbrains mono") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.state.Settings.FontMonoFallback = DefaultFontMonoFallback
 		}
 	}
 

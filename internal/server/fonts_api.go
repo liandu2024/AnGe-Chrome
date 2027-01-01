@@ -42,8 +42,10 @@ func (s *Server) handleAdminFonts(w http.ResponseWriter, r *http.Request) {
 		"customFiles":             inv.CustomFiles,
 		"availableFallbacks":      inv.AvailableFallbacks,
 		"availableLatinFallbacks": inv.AvailableLatinFallbacks,
+		"availableMonoFallbacks":  inv.AvailableMonoFallbacks,
 		"fontFallback":            store.NormalizeFontFallback(rt.FontFallback),
 		"fontLatinFallback":       store.NormalizeFontLatinFallback(rt.FontLatinFallback),
+		"fontMonoFallback":        store.NormalizeFontMonoFallback(rt.FontMonoFallback),
 		"scrollbarStyle":          store.NormalizeScrollbarStyle(rt.ScrollbarStyle),
 		"fontRevision":            rt.FontRevision,
 		"maxFileBytes":            fonts.MaxFontFileBytes,
@@ -54,18 +56,19 @@ func (s *Server) handleAdminFonts(w http.ResponseWriter, r *http.Request) {
 // Both deletion and replacing a file on upload can remove a selected family.
 // Compare against the settings before the revision was saved for either action.
 type fontChange struct {
-	inventory                         fonts.Inventory
-	settings                          store.RuntimeSettings
-	fallbackReset, latinFallbackReset bool
+	inventory                                           fonts.Inventory
+	settings                                            store.RuntimeSettings
+	fallbackReset, latinFallbackReset, monoFallbackReset bool
 }
 
 func (s *Server) saveFontChange(change *fontChange, dir, action, ip, detail string) error {
 	change.inventory = fonts.ScanInventory(dir)
 	prev := s.store.GetSettings()
-	saved, err := s.store.BumpFontRevisionWithFallbacks(
+	saved, err := s.store.BumpFontRevisionWithAllFallbacks(
 		store.DefaultFontFallback,
 		change.inventory.AvailableFallbacks,
 		change.inventory.AvailableLatinFallbacks,
+		change.inventory.AvailableMonoFallbacks,
 		action, ip, detail,
 	)
 	if err != nil {
@@ -74,6 +77,7 @@ func (s *Server) saveFontChange(change *fontChange, dir, action, ip, detail stri
 	change.settings = saved
 	change.fallbackReset = store.NormalizeFontFallback(prev.FontFallback) != saved.FontFallback
 	change.latinFallbackReset = store.NormalizeFontLatinFallback(prev.FontLatinFallback) != saved.FontLatinFallback
+	change.monoFallbackReset = store.NormalizeFontMonoFallback(prev.FontMonoFallback) != saved.FontMonoFallback
 	return nil
 }
 
@@ -253,6 +257,7 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		"uploaded":            uploaded,
 		"fallbackReset":       change.fallbackReset,
 		"latinFallbackReset":  change.latinFallbackReset,
+		"monoFallbackReset":   change.monoFallbackReset,
 		"inventory":           change.inventory,
 		"settings":            change.settings,
 		"reconciledIdleCount": reconciledIdle,
@@ -351,6 +356,7 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 		"deleted":             targetName,
 		"fallbackReset":       change.fallbackReset,
 		"latinFallbackReset":  change.latinFallbackReset,
+		"monoFallbackReset":   change.monoFallbackReset,
 		"inventory":           change.inventory,
 		"settings":            change.settings,
 		"reconciledIdleCount": reconciledIdle,

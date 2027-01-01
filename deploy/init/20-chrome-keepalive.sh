@@ -123,15 +123,16 @@ upsert_pulse_daemon_conf "/config/.config/pulse/daemon.conf"
 # BEGIN_ANGE_FONTCONFIG_SH
 # Configure generic font fallback chains (/etc/fonts/conf.d/99-ange-fonts.conf, priority 99 > 70-fonts-noto-cjk.conf),
 # normalize zh medium (500) weight to regular (400), and refresh /usr/local/share/fonts/ange cache. Strictly configures
-# generic families ONLY (sans-serif, system-ui, serif, monospace) — never hijacking named site fonts (e.g. PingFang SC /
+# generic families ONLY (sans-serif, system-ui, serif, monospace, ui-monospace) — never hijacking named site fonts (e.g. PingFang SC /
 # Microsoft YaHei) via family mode="assign" so website @font-face & explicit font-family declarations always take precedence.
 configure_ange_fontconfig() {
   local fonts_dir="${ANGE_FONTS_MOUNT_DIR:-/usr/local/share/fonts/ange}"
   local out_conf="${ANGE_FONTCONFIG_OUT:-/etc/fonts/conf.d/99-ange-fonts.conf}"
   local raw_fallback="${ANGE_FONT_FALLBACK:-}"
   local raw_latin_fallback="${ANGE_FONT_LATIN_FALLBACK:-}"
+  local raw_mono_fallback="${ANGE_FONT_MONO_FALLBACK:-}"
 
-  if [ ! -d "$fonts_dir" ] && [ -z "$raw_fallback" ] && [ -z "$raw_latin_fallback" ]; then
+  if [ ! -d "$fonts_dir" ] && [ -z "$raw_fallback" ] && [ -z "$raw_latin_fallback" ] && [ -z "$raw_mono_fallback" ]; then
     return 0
   fi
 
@@ -144,7 +145,7 @@ configure_ange_fontconfig() {
   mkdir -p "$conf_dir" 2>/dev/null || true
 
   if command -v python3 >/dev/null 2>&1; then
-    ANGE_FC_DIR="$fonts_dir" ANGE_FC_OUT="$out_conf" ANGE_FC_FALLBACK="$raw_fallback" ANGE_FC_LATIN_FALLBACK="$raw_latin_fallback" python3 - <<'PYFONTCONF' || true
+    ANGE_FC_DIR="$fonts_dir" ANGE_FC_OUT="$out_conf" ANGE_FC_FALLBACK="$raw_fallback" ANGE_FC_LATIN_FALLBACK="$raw_latin_fallback" ANGE_FC_MONO_FALLBACK="$raw_mono_fallback" python3 - <<'PYFONTCONF' || true
 from __future__ import annotations
 import os
 import xml.sax.saxutils as saxutils
@@ -161,6 +162,10 @@ fb = " ".join("".join(clean_chars).split())[:80] or "HarmonyOS Sans SC"
 raw_latin = os.environ.get("ANGE_FC_LATIN_FALLBACK", "")
 clean_latin_chars = [ch for ch in raw_latin if ord(ch) >= 32 and ord(ch) != 127]
 latin_fb = " ".join("".join(clean_latin_chars).split())[:80]
+
+raw_mono = os.environ.get("ANGE_FC_MONO_FALLBACK", "")
+clean_mono_chars = [ch for ch in raw_mono if ord(ch) >= 32 and ord(ch) != 127]
+mono_fb = " ".join("".join(clean_mono_chars).split())[:80]
 
 latin_prefix: list[str] = []
 if latin_fb:
@@ -199,13 +204,31 @@ serif_chain = [
     "Noto Color Emoji",
 ]
 
-mono_chain = [
+mono_prefix: list[str] = []
+if mono_fb:
+    mono_prefix.append(mono_fb)
+    if mono_fb.lower() == "jetbrains mono":
+        mono_prefix.append("JetBrainsMono")
+    elif mono_fb.lower() == "jetbrainsmono":
+        mono_prefix.append("JetBrains Mono")
+    elif mono_fb.lower() == "sf mono":
+        mono_prefix.append(".SF NS Mono")
+
+mono_candidates = [
+    *mono_prefix,
     "SF Mono",
     "JetBrains Mono",
     "Noto Sans Mono CJK SC",
     "Liberation Mono",
     "Noto Color Emoji",
 ]
+mono_chain: list[str] = []
+seen_mono: set[str] = set()
+for item in mono_candidates:
+    key = item.lower()
+    if key not in seen_mono:
+        seen_mono.add(key)
+        mono_chain.append(item)
 
 def render_alias(generic_name: str, chain: list[str]) -> str:
     lines = [
@@ -281,10 +304,12 @@ xml_doc = "\n".join([
     render_alias("system-ui", sans_chain),
     render_alias("serif", serif_chain),
     render_alias("monospace", mono_chain),
+    render_alias("ui-monospace", mono_chain),
     render_generic_match("sans-serif", sans_chain),
     render_generic_match("system-ui", sans_chain),
     render_generic_match("serif", serif_chain),
     render_generic_match("monospace", mono_chain),
+    render_generic_match("ui-monospace", mono_chain),
     render_zh_noto_preempt_match("sans-serif", "Noto Sans CJK SC", sans_chain),
     render_zh_noto_preempt_match("serif", "Noto Serif CJK SC", serif_chain),
     render_zh_noto_preempt_match("monospace", "Noto Sans Mono CJK SC", mono_chain),
@@ -320,6 +345,8 @@ PYFONTCONF
     fi
     local clean_latin_fb
     clean_latin_fb="$(clean_font_family "$raw_latin_fallback")"
+    local clean_mono_fb
+    clean_mono_fb="$(clean_font_family "$raw_mono_fallback")"
     local esc_dir
     esc_dir="$(printf '%s' "$fonts_dir" | sed "$xml_escape_sed")"
     local tmp_conf="${out_conf}.tmp.$$"
@@ -344,6 +371,30 @@ PYFONTCONF
         printf '      <%s>%s</%s>\n' "$tag" "$esc_fam" "$tag"
       done
     }
+    emit_mono_tags() {
+      local tag="$1"
+      {
+        if [ -n "$clean_mono_fb" ]; then
+          printf '%s\n' "$clean_mono_fb"
+          case "$(printf '%s' "$clean_mono_fb" | tr '[:upper:]' '[:lower:]')" in
+            "jetbrains mono")
+              printf 'JetBrainsMono\n'
+              ;;
+            jetbrainsmono)
+              printf 'JetBrains Mono\n'
+              ;;
+            "sf mono")
+              printf '.SF NS Mono\n'
+              ;;
+          esac
+        fi
+        printf 'SF Mono\nJetBrains Mono\nNoto Sans Mono CJK SC\nLiberation Mono\nNoto Color Emoji\n'
+      } | awk '!seen[tolower($0)]++' | while IFS= read -r fam; do
+        [ -n "$fam" ] || continue
+        esc_fam="$(printf '%s' "$fam" | sed "$xml_escape_sed")"
+        printf '      <%s>%s</%s>\n' "$tag" "$esc_fam" "$tag"
+      done
+    }
     {
       printf '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n'
       printf '  <dir>%s</dir>\n' "$esc_dir"
@@ -357,11 +408,11 @@ PYFONTCONF
         printf '      <family>%s</family>\n' "$fam"
       done
       printf '    </prefer>\n  </alias>\n'
-      printf '  <alias>\n    <family>monospace</family>\n    <prefer>\n'
-      for fam in "SF Mono" "JetBrains Mono" "Noto Sans Mono CJK SC" "Liberation Mono" "Noto Color Emoji"; do
-        printf '      <family>%s</family>\n' "$fam"
+      for gen in monospace ui-monospace; do
+        printf '  <alias>\n    <family>%s</family>\n    <prefer>\n' "$gen"
+        emit_mono_tags "family"
+        printf '    </prefer>\n  </alias>\n'
       done
-      printf '    </prefer>\n  </alias>\n'
       for gen in sans-serif system-ui; do
         printf '  <match target="pattern">\n    <test name="family" qual="any"><string>%s</string></test>\n    <edit name="family" mode="prepend" binding="strong">\n' "$gen"
         emit_sans_tags "string"
@@ -372,11 +423,11 @@ PYFONTCONF
         printf '      <string>%s</string>\n' "$fam"
       done
       printf '    </edit>\n  </match>\n'
-      printf '  <match target="pattern">\n    <test name="family" qual="any"><string>monospace</string></test>\n    <edit name="family" mode="prepend" binding="strong">\n'
-      for fam in "SF Mono" "JetBrains Mono" "Noto Sans Mono CJK SC" "Liberation Mono" "Noto Color Emoji"; do
-        printf '      <string>%s</string>\n' "$fam"
+      for gen in monospace ui-monospace; do
+        printf '  <match target="pattern">\n    <test name="family" qual="any"><string>%s</string></test>\n    <edit name="family" mode="prepend" binding="strong">\n' "$gen"
+        emit_mono_tags "string"
+        printf '    </edit>\n  </match>\n'
       done
-      printf '    </edit>\n  </match>\n'
       printf '  <match target="pattern">\n    <test name="lang" compare="contains"><string>zh</string></test>\n    <test name="family" qual="any"><string>Noto Sans CJK SC</string></test>\n    <test name="family" qual="first" compare="not_eq"><string>Noto Sans CJK SC</string></test>\n    <test name="family" qual="any"><string>sans-serif</string></test>\n    <edit name="family" mode="prepend" binding="strong">\n'
       emit_sans_tags "string"
       printf '    </edit>\n  </match>\n'
@@ -386,9 +437,7 @@ PYFONTCONF
       done
       printf '    </edit>\n  </match>\n'
       printf '  <match target="pattern">\n    <test name="lang" compare="contains"><string>zh</string></test>\n    <test name="family" qual="any"><string>Noto Sans Mono CJK SC</string></test>\n    <test name="family" qual="first" compare="not_eq"><string>Noto Sans Mono CJK SC</string></test>\n    <test name="family" qual="any"><string>monospace</string></test>\n    <edit name="family" mode="prepend" binding="strong">\n'
-      for fam in "SF Mono" "JetBrains Mono" "Noto Sans Mono CJK SC" "Liberation Mono" "Noto Color Emoji"; do
-        printf '      <string>%s</string>\n' "$fam"
-      done
+      emit_mono_tags "string"
       printf '    </edit>\n  </match>\n'
       printf '  <match target="pattern">\n    <test name="lang" compare="contains">\n      <string>zh</string>\n    </test>\n    <test name="weight" compare="more">\n      <const>regular</const>\n    </test>\n    <test name="weight" compare="less">\n      <const>demibold</const>\n    </test>\n    <edit name="weight" mode="assign">\n      <const>regular</const>\n    </edit>\n  </match>\n</fontconfig>\n'
     } > "$tmp_conf"
@@ -664,6 +713,10 @@ raw_latin = os.environ.get("ANGE_FONT_LATIN_FALLBACK", "")
 clean_latin_chars = [ch for ch in raw_latin if ord(ch) >= 32 and ord(ch) != 127]
 latin_fb = " ".join("".join(clean_latin_chars).split())[:80]
 
+raw_mono = os.environ.get("ANGE_FONT_MONO_FALLBACK", "")
+clean_mono_chars = [ch for ch in raw_mono if ord(ch) >= 32 and ord(ch) != 127]
+mono_fb = " ".join("".join(clean_mono_chars).split())[:80]
+
 serif_candidates = ["Songti SC", "SimSun", "Noto Serif SC", "Noto Serif CJK SC"]
 serif_hans = "Noto Serif SC"
 installed_map: dict[str, str] = {}
@@ -706,6 +759,26 @@ if latin_fb:
     else:
         primary_sans = latin_fb
 
+fixed_target = "Noto Sans Mono CJK SC"
+mono_candidates: list[str] = []
+if mono_fb:
+    mono_candidates.append(mono_fb)
+    if mono_fb.lower() == "jetbrains mono":
+        mono_candidates.append("JetBrainsMono")
+    elif mono_fb.lower() == "jetbrainsmono":
+        mono_candidates.append("JetBrains Mono")
+    elif mono_fb.lower() == "sf mono":
+        mono_candidates.append(".SF NS Mono")
+mono_candidates.extend(["SF Mono", ".SF NS Mono", "JetBrains Mono", "JetBrainsMono", "Liberation Mono", "Noto Sans Mono CJK SC"])
+if installed_map:
+    for cand in mono_candidates:
+        matched = installed_map.get(cand.lower())
+        if matched:
+            fixed_target = matched
+            break
+elif mono_fb:
+    fixed_target = mono_fb
+
 webkit = data.get("webkit")
 if not isinstance(webkit, dict):
     webkit = {}
@@ -726,7 +799,7 @@ desired_fonts = {
     "standard": {"Zyyy": primary_sans, "Hans": primary_sans, "Hant": primary_sans},
     "sansserif": {"Zyyy": primary_sans, "Hans": primary_sans, "Hant": primary_sans},
     "serif": {"Hans": serif_hans, "Hant": serif_hans},
-    "fixed": {"Hans": "Noto Sans Mono CJK SC"},
+    "fixed": {"Zyyy": fixed_target, "Hans": fixed_target, "Hant": fixed_target},
 }
 for group_key, script_map in desired_fonts.items():
     cur_group = fonts_pref.get(group_key)
