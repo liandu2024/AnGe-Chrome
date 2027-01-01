@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AnGe-Chrome v0.4.5 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
+# AnGe-Chrome v0.4.6 一键安装与升级部署脚本 (Linux / NAS / Docker Host)
 # 支持本地克隆仓库执行，或通过 curl -fsSL .../install.sh | sudo bash 单脚本在线部署
 # ==============================================================================
 set -euo pipefail
@@ -83,7 +83,7 @@ log_err() {
 
 validate_port() {
   local p="$1"
-  if [[ ! "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+  if [[ ! "$p" =~ ^[1-9][0-9]{0,4}$ ]] || (( p > 65535 )); then
     log_err "Invalid TCP port: ${p} (must be 1..65535)"
     exit 1
   fi
@@ -195,6 +195,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --image)
       [[ $# -ge 2 ]] || { log_err "--image requires an image reference"; exit 1; }
+      [[ -n "$2" ]] || { log_err "--image requires an image reference"; exit 1; }
+      validate_no_newlines_or_spaces "$2" "--image"
       GATEWAY_IMAGE="$2"
       IMAGE_EXPLICIT=1
       shift 2
@@ -336,8 +338,9 @@ upsert_env_kv() {
   local tmp
   if grep -Eq "^${key}=" "$file" 2>/dev/null; then
     tmp="$(mktemp "${file}.tmp.XXXXXXXX")"
-    awk -v k="${key}=" -v rep="${raw_line}" '
-      index($0, k) == 1 { print rep; next }
+    # awk -v expands backslash escapes; keep the supplied line literal.
+    ANGE_ENV_LINE="$raw_line" awk -v k="${key}=" '
+      index($0, k) == 1 { print ENVIRON["ANGE_ENV_LINE"]; next }
       { print }
     ' "$file" > "$tmp"
     mv "$tmp" "$file"
@@ -573,6 +576,7 @@ services:
       - CHROME_CLI=--user-data-dir=/config/chrome-profile --remote-debugging-port=9222 --lang=zh-CN --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required ${EXTRA_CHROME_FLAGS:-}
       - BROWSER_KIOSK=${BROWSER_KIOSK:-true}
       - ANGE_FONT_FALLBACK=${ANGE_FONT_FALLBACK:-HarmonyOS Sans SC}
+      - ANGE_FONT_LATIN_FALLBACK=${ANGE_FONT_LATIN_FALLBACK:-}
       - BROWSER_LANG=${BROWSER_LANG:-zh_CN:zh}
       - BROWSER_UI_FONT_SIZE=${BROWSER_UI_FONT_SIZE:-9}
       - DOCKER_MODS=${BROWSER_DOCKER_MODS:-}
@@ -784,7 +788,12 @@ else
     EFFECTIVE_HTTP_PORT="${HTTP_BIND##*:}"
   else
     if [[ -z "$HTTP_PORT" ]]; then
-      HTTP_PORT="$(find_free_port 8088 0)"
+      # An explicit HTTPS bind wins over an auto-selected HTTP port.
+      reserved_https_port="${HTTPS_PORT:-0}"
+      if (( HTTPS_BIND_EXPLICIT == 1 )); then
+        reserved_https_port="${HTTPS_BIND##*:}"
+      fi
+      HTTP_PORT="$(find_free_port 8088 "$reserved_https_port")"
     fi
     EFFECTIVE_HTTP_PORT="$HTTP_PORT"
     EFFECTIVE_HTTP_BIND="${HTTP_HOST}:${EFFECTIVE_HTTP_PORT}"
@@ -909,7 +918,7 @@ fi
 HTTP_SCHEME="http"
 HTTPS_SCHEME="https"
 
-log_info "AnGe-Chrome v0.4.5 deployment complete!"
+log_info "AnGe-Chrome v0.4.6 deployment complete!"
 printf '  - Deploy directory : %s\n' "${DEPLOY_DIR}"
 printf '  - Gateway Data Dir : %s/data/gateway\n' "${DEPLOY_DIR}"
 printf '  - Fonts Dir        : %s/data/fonts\n' "${DEPLOY_DIR}"

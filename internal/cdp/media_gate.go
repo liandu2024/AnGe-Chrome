@@ -148,6 +148,15 @@ func (gs *tabMediaGateSession) readLoop() {
 	}
 }
 
+func isMediaGateRelease(params json.RawMessage, token string) bool {
+	var event struct {
+		Name    string `json:"name"`
+		Payload string `json:"payload"`
+	}
+	return json.Unmarshal(params, &event) == nil && event.Name == MediaGateReleaseBindingName &&
+		token != "" && event.Payload == token
+}
+
 func (gs *tabMediaGateSession) eventLoop() {
 	for {
 		select {
@@ -156,10 +165,7 @@ func (gs *tabMediaGateSession) eventLoop() {
 		case ev := <-gs.events:
 			switch ev.method {
 			case "Runtime.bindingCalled":
-				var payload struct {
-					Name string `json:"name"`
-				}
-				if json.Unmarshal(ev.params, &payload) == nil && payload.Name == MediaGateReleaseBindingName {
+				if isMediaGateRelease(ev.params, gs.token) {
 					gs.handleTrustedRelease()
 					return
 				}
@@ -219,11 +225,13 @@ func (gs *tabMediaGateSession) callAsyncRPC(ctx context.Context, sessionID, meth
 		gs.pendingMu.Unlock()
 		return err
 	}
-	if err := gs.ws.writeFrame(0x1, raw); err != nil {
+	if err := gs.ws.writeFrameContext(ctx, 0x1, raw); err != nil {
 		gs.pendingMu.Lock()
 		delete(gs.pending, id)
 		gs.pendingMu.Unlock()
-		gs.closeSocket(err)
+		if ctx.Err() == nil {
+			gs.closeSocket(err)
+		}
 		return err
 	}
 
@@ -406,10 +414,7 @@ func (c *Client) ArmTabMediaGate(ctx context.Context, tabID string, onReleased f
 	observeSetupEvent := func(sessionID, method string, params json.RawMessage) {
 		switch method {
 		case "Runtime.bindingCalled":
-			var ev struct {
-				Name string `json:"name"`
-			}
-			if json.Unmarshal(params, &ev) == nil && ev.Name == MediaGateReleaseBindingName {
+			if isMediaGateRelease(params, token) {
 				releasedDuringSetup = true
 			}
 		case "Runtime.executionContextCreated":

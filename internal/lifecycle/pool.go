@@ -167,19 +167,19 @@ type PoolManager struct {
 
 	slotMu sync.Mutex
 
-	mu                 sync.RWMutex
-	instances          map[string]*WorkspaceInstance
-	idleTimeout        time.Duration
-	disconnectGrace    time.Duration
-	keepAliveMaxMin    int
-	allowPrivate       bool
-	maxActive          int
-	defaultUIMode      string
-	hostDataDir        string
-	hostGatewayDataDir string
-	hostFontsDir       string
-	hostInitDir        string
-	hostInitExplicit   bool
+	mu                  sync.RWMutex
+	instances           map[string]*WorkspaceInstance
+	idleTimeout         time.Duration
+	disconnectGrace     time.Duration
+	keepAliveMaxMin     int
+	allowPrivate        bool
+	maxActive           int
+	defaultUIMode       string
+	hostDataDir         string
+	hostGatewayDataDir  string
+	hostFontsDir        string
+	hostInitDir         string
+	hostInitExplicit    bool
 	hostPolicyDir       string
 	targetImageID       string
 	gatewayPoolAddrs    []netip.Addr
@@ -697,6 +697,7 @@ func (p *PoolManager) Reconcile(ctx context.Context) error {
 		return err
 	}
 
+	var failures []error
 	for _, mc := range managed {
 		ns := strings.TrimSpace(mc.Labels[dockerctl.LabelNamespace])
 		uid := strings.TrimSpace(mc.Labels[dockerctl.LabelUserID])
@@ -727,51 +728,47 @@ func (p *PoolManager) Reconcile(ctx context.Context) error {
 			continue
 		}
 
-		launcherPort := p.configuredAppLauncherPort()
-		launcherToken := ""
-		var stEnv []string
-		stImageID := mc.ImageID
-		if st, inspErr := p.docker.InspectContainer(ctx, id.ContainerName); inspErr == nil {
-			stEnv = st.Env
-			if st.ImageID != "" {
-				stImageID = st.ImageID
-			}
-			launcherPort, launcherToken = extractAppLauncherEnv(st.Env, launcherPort)
+		if err := p.reconcileContainer(ctx, inst, cleanMode); err != nil {
+			inst.Manager.recordSyncError(err)
+			failures = append(failures, fmt.Errorf("reconcile %s: %w", id.ContainerName, err))
+			continue
 		}
-		wasRunning := strings.EqualFold(mc.State, "running")
-		checkImageID := stImageID
-		if wasRunning {
-			checkImageID = ""
+		if err := inst.Manager.SyncState(ctx); err != nil {
+			failures = append(failures, err)
 		}
-		if !p.ensureContainerMatchesSpec(id, cleanMode, mc.Labels, stEnv, checkImageID, false) {
-			p.ensureNamespacePolicyFileBestEffort(id.Namespace)
-			if wasRunning {
-				_ = inst.CDP.CloseBrowser(ctx)
-				stopSec := int(p.cfg.StopTimeout.Seconds())
-				if stopSec <= 0 {
-					stopSec = 20
-				}
-				_ = p.docker.StopContainer(ctx, id.ContainerName, stopSec)
-			}
-			if rmErr := p.docker.RemoveContainer(ctx, id.ContainerName, true); rmErr == nil {
-				spec := p.buildContainerSpec(id, cleanMode)
-				if _, createErr := p.docker.CreateContainer(ctx, spec); createErr == nil {
-					newPort, newTok := extractAppLauncherEnv(spec.Env, p.configuredAppLauncherPort())
-					inst.setAppLauncher(newPort, newTok)
-					inst.setContainerMeta(true, cleanMode)
-					if wasRunning {
-						_ = p.docker.StartContainer(ctx, id.ContainerName)
-					}
-				} else {
-					inst.setAppLauncher(0, "")
-					inst.setContainerMeta(false, "")
-				}
-			}
-		} else {
-			inst.setAppLauncher(launcherPort, launcherToken)
-			inst.setContainerMeta(true, cleanMode)
-		}
-		_ = inst.Manager.SyncState(ctx)
+	}
+	return errors.Join(failures...)
+}
+
+// Only a fresh inspection can confirm a legacy spec and whether a graceful stop is needed.
+func (p *PoolManager) reconcileContainer(ctx context.Context, inst *WorkspaceInstance, mode string) error {
+	id := inst.Identity
+	st, err := p.docker.InspectContainer(ctx, id.ContainerName)
+	if errors.Is(err, dockerctl.ErrContainerNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Labels[dockerctl.LabelManaged] != "true" {
+		return errors.New("container no longer managed")
+	}
+	port, token := extractAppLauncherEnv(st.Env, p.configuredAppLauncherPort())
+	inst.setAppLauncher(port, token)
+	inst.setContainerMeta(true, mode)
+	checkImageID := st.ImageID
+	if st.Running {
+		checkImageID = ""
+	}
+	if p.ensureContainerMatchesSpec(id, mode, st.Labels, st.Env, checkImageID, false) {
+		return nil
+	}
+	p.ensureNamespacePolicyFileBestEffort(id.Namespace)
+	if err := p.recreateContainer(ctx, inst, mode, st.Running); err != nil {
+		return err
+	}
+	if st.Running {
+		return p.docker.StartContainer(ctx, id.ContainerName)
 	}
 	return nil
 }
@@ -1005,6 +1002,8 @@ func (p *PoolManager) EnsureAwake(ctx context.Context, id store.WorkspaceIdentit
 	if reqID == "" {
 		reqID = NewReqID()
 	}
+	release := inst.Manager.beginWakeRequest()
+	defer release()
 	var fl *wakeFlight
 	if inst.Manager.State() != StateReady {
 		fl = inst.Manager.reserveWake(reqID)
@@ -1018,6 +1017,9 @@ func (p *PoolManager) EnsureAwake(ctx context.Context, id store.WorkspaceIdentit
 }
 
 func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceIdentity, requestedUIMode string) (*WorkspaceInstance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	eff := p.store.ResolveEffectivePolicy(id.Namespace)
 	cleanMode, err := store.NormalizeUIMode(requestedUIMode, eff.DefaultUIMode)
 	if err != nil {
@@ -1093,13 +1095,14 @@ func (p *PoolManager) prepareSlotLocked(ctx context.Context, id store.WorkspaceI
 		var idleCandidates []*WorkspaceInstance
 
 		for _, other := range others {
-			st := other.Manager.State()
+			st := other.Manager.slotState()
 			if st == StateSleeping {
 				continue
 			}
 			if st == StateError {
 				// Reconcile dead error containers so a previous failed start does not leak an active seat.
-				if cSt, iErr := p.docker.InspectContainer(ctx, other.Identity.ContainerName); iErr != nil || !cSt.Running {
+				cSt, iErr := p.docker.InspectContainer(ctx, other.Identity.ContainerName)
+				if errors.Is(iErr, dockerctl.ErrContainerNotFound) || (iErr == nil && !cSt.Running) {
 					other.Manager.ResetSleeping()
 					continue
 				}
@@ -1371,16 +1374,23 @@ func (p *PoolManager) ensureNamespacePolicyFileBestEffort(namespace string) {
 	_ = store.WriteChromeManagedPolicyFileWithProxy(filepath.Join(baseDir, dirName), store.ChromeManagedPolicyFileName, eff.ChromeSync, eff.ChromeExtensions, eff.AllowNotifications, localProxy)
 }
 
+func formatFontConfigLabel(fontFallback, fontLatinFallback string, rev int64) string {
+	cleanCJK := store.NormalizeFontFallback(fontFallback)
+	cleanLatin := store.NormalizeFontLatinFallback(fontLatinFallback)
+	if rev < 0 {
+		rev = 0
+	}
+	if cleanLatin == "" {
+		return fmt.Sprintf("%s|%d", cleanCJK, rev)
+	}
+	return fmt.Sprintf("%s|%s|%d", cleanCJK, cleanLatin, rev)
+}
+
 func (p *PoolManager) expectedScrollbarAndFontLabels(namespace string) (string, string) {
 	rt := p.store.GetSettings()
 	eff := p.store.ResolveEffectivePolicy(namespace)
 	wantScrollbar := store.NormalizeScrollbarStyle(eff.ScrollbarStyle)
-	wantFallback := store.NormalizeFontFallback(eff.FontFallback)
-	rev := rt.FontRevision
-	if rev < 0 {
-		rev = 0
-	}
-	return wantScrollbar, fmt.Sprintf("%s|%d", wantFallback, rev)
+	return wantScrollbar, formatFontConfigLabel(eff.FontFallback, eff.FontLatinFallback, rt.FontRevision)
 }
 
 func (p *PoolManager) ensureContainerMatchesSpec(id store.WorkspaceIdentity, targetMode string, labels map[string]string, env []string, containerImageID string, upgradeMissingFontScrollbar bool) bool {
@@ -1453,28 +1463,31 @@ func (p *PoolManager) ReconcileRuntimeContainersForNamespaces(ctx context.Contex
 	p.mu.RUnlock()
 
 	for _, inst := range candidates {
-		st, err := p.docker.InspectContainer(ctx, inst.Identity.ContainerName)
-		if err != nil {
-			continue
-		}
-		if p.ensureContainerMatchesSpec(inst.Identity, inst.UIMode(), st.Labels, st.Env, st.ImageID, true) {
-			continue
-		}
-		isRunning := st.Running || inst.Manager.State() != StateSleeping
-		if !isRunning {
-			continue
-		}
-		if inst.Manager.inUse() {
-			activeAffected++
-			continue
-		}
-		if err := p.cleanupWorkspaceContainer(ctx, inst.Identity, true); err == nil {
+		if removed, err := p.reconcileRuntimeContainer(ctx, inst); removed {
 			reconciledIdle++
 		} else if errors.Is(err, errWorkspaceBusy) {
 			activeAffected++
 		}
 	}
 	return reconciledIdle, activeAffected
+}
+
+func (p *PoolManager) reconcileRuntimeContainer(ctx context.Context, inst *WorkspaceInstance) (bool, error) {
+	p.slotMu.Lock()
+	defer p.slotMu.Unlock()
+	if current, ok := p.Get(inst.Identity.WorkspaceKey); !ok || current != inst {
+		return false, nil
+	}
+	st, err := p.docker.InspectContainer(ctx, inst.Identity.ContainerName)
+	if err != nil {
+		return false, err
+	}
+	if (!st.Running && inst.Manager.State() == StateSleeping) ||
+		p.ensureContainerMatchesSpec(inst.Identity, inst.UIMode(), st.Labels, st.Env, st.ImageID, true) {
+		return false, nil
+	}
+	err = p.cleanupWorkspaceContainerLocked(ctx, inst.Identity, true)
+	return err == nil, err
 }
 
 func (p *PoolManager) ensureWorkspaceContainerProvisioned(ctx context.Context, inst *WorkspaceInstance) error {
@@ -1484,61 +1497,89 @@ func (p *PoolManager) ensureWorkspaceContainerProvisioned(ctx context.Context, i
 	p.ensureNamespacePolicyFileBestEffort(inst.Identity.Namespace)
 
 	targetMode := inst.UIMode()
-	wantPolicyDir := p.expectedPolicyDirLabel(inst.Identity)
-	wantKioskLabel := p.expectedKioskLabel(inst.Identity.Namespace, targetMode)
 	cname := inst.Identity.ContainerName
-
 	st, err := p.docker.InspectContainer(ctx, cname)
+	if errors.Is(err, dockerctl.ErrContainerNotFound) {
+		return p.createContainer(ctx, inst, targetMode)
+	}
 	if err != nil {
-		if !errors.Is(err, dockerctl.ErrContainerNotFound) {
-			return err
-		}
-		spec := p.buildContainerSpec(inst.Identity, targetMode)
-		if _, createErr := p.docker.CreateContainer(ctx, spec); createErr != nil {
-			return createErr
-		}
-		newPort, newTok := extractAppLauncherEnv(spec.Env, p.configuredAppLauncherPort())
-		inst.setAppLauncher(newPort, newTok)
-		inst.setContainerMeta(true, targetMode)
-		return nil
+		return err
 	}
-
-	lPort, lTok := extractAppLauncherEnv(st.Env, p.configuredAppLauncherPort())
 	if !p.ensureContainerMatchesSpec(inst.Identity, targetMode, st.Labels, st.Env, st.ImageID, true) {
-		// Smooth container recreate when policy_dir, kiosk_mode, legacy missing APP_LAUNCHER_TOKEN,
-		// or standalone missing LabelExtTemplates=source changes:
-		// flush cookies via CDP.CloseBrowser -> StopContainer -> RemoveContainer -> CreateContainer preserving /config.
-		if st.Running {
-			_ = inst.CDP.CloseBrowser(ctx)
-			stopSec := int(p.cfg.StopTimeout.Seconds())
-			if stopSec <= 0 {
-				stopSec = 20
-			}
-			if stopErr := p.docker.StopContainer(ctx, cname, stopSec); stopErr != nil && !errors.Is(stopErr, dockerctl.ErrContainerNotFound) {
-				return fmt.Errorf("stop container %q for recreate failed: %w", cname, stopErr)
-			}
-		}
-		if rmErr := p.docker.RemoveContainer(ctx, cname, true); rmErr != nil {
-			return fmt.Errorf("remove container %q for recreate failed: %w", cname, rmErr)
-		}
-		spec := p.buildContainerSpec(inst.Identity, targetMode)
-		if _, createErr := p.docker.CreateContainer(ctx, spec); createErr != nil {
-			return fmt.Errorf("recreate container %q (policy_dir=%s, kiosk_mode=%s) failed: %w", cname, wantPolicyDir, wantKioskLabel, createErr)
-		}
-		newPort, newTok := extractAppLauncherEnv(spec.Env, p.configuredAppLauncherPort())
-		inst.setAppLauncher(newPort, newTok)
-		inst.setContainerMeta(true, targetMode)
-		return nil
+		return p.recreateContainer(ctx, inst, targetMode, st.Running)
 	}
-
+	lPort, lTok := extractAppLauncherEnv(st.Env, p.configuredAppLauncherPort())
 	inst.setAppLauncher(lPort, lTok)
 	inst.setContainerMeta(true, targetMode)
+	return nil
+}
+
+// Smooth container recreate when policy_dir, kiosk_mode, legacy missing APP_LAUNCHER_TOKEN,
+// or standalone missing LabelExtTemplates=source changes:
+// flush cookies via CDP.CloseBrowser -> StopContainer -> RemoveContainer -> CreateContainer preserving /config.
+func (p *PoolManager) recreateContainer(ctx context.Context, inst *WorkspaceInstance, mode string, running bool) error {
+	cname := inst.Identity.ContainerName
+	if running {
+		_ = inst.CDP.CloseBrowser(ctx)
+		if err := p.stopContainer(ctx, cname); err != nil {
+			return fmt.Errorf("stop container %q for recreate failed: %w", cname, err)
+		}
+	}
+	if err := p.removeStoppedContainer(ctx, cname, inst); err != nil {
+		return fmt.Errorf("remove container %q for recreate failed: %w", cname, err)
+	}
+	if err := p.createContainer(ctx, inst, mode); err != nil {
+		return fmt.Errorf("recreate container %q (policy_dir=%s, kiosk_mode=%s) failed: %w", cname, p.expectedPolicyDirLabel(inst.Identity), p.expectedKioskLabel(inst.Identity.Namespace, mode), err)
+	}
+	return nil
+}
+
+func (p *PoolManager) createContainer(ctx context.Context, inst *WorkspaceInstance, mode string) error {
+	spec := p.buildContainerSpec(inst.Identity, mode)
+	if _, err := p.docker.CreateContainer(ctx, spec); err != nil {
+		return err
+	}
+	port, token := extractAppLauncherEnv(spec.Env, p.configuredAppLauncherPort())
+	inst.setAppLauncher(port, token)
+	inst.setContainerMeta(true, mode)
 	return nil
 }
 
 // BuildContainerSpec exposes deterministic container creation parameters (also used by unit tests).
 func (p *PoolManager) BuildContainerSpec(id store.WorkspaceIdentity, uiMode string) dockerctl.CreateContainerSpec {
 	return p.buildContainerSpec(id, uiMode)
+}
+
+// Merge with the existing feature list; a second --enable-features switch
+// can shadow unrelated browser features. Respect explicit feature overrides.
+func withOverlayScrollbar(extra string) string {
+	args := strings.Fields(extra)
+	enabled := -1
+	for i, arg := range args {
+		key, list, ok := strings.Cut(arg, "=")
+		if !ok || (key != "--enable-features" && key != "--disable-features") {
+			continue
+		}
+		for _, feature := range strings.Split(list, ",") {
+			if j := strings.IndexAny(feature, "<:"); j >= 0 {
+				feature = feature[:j]
+			}
+			if feature == "OverlayScrollbar" {
+				return extra
+			}
+		}
+		if key == "--enable-features" {
+			enabled = i
+		}
+	}
+	if enabled < 0 {
+		return strings.TrimSpace(extra + " --enable-features=OverlayScrollbar")
+	}
+	if !strings.HasSuffix(args[enabled], "=") && !strings.HasSuffix(args[enabled], ",") {
+		args[enabled] += ","
+	}
+	args[enabled] += "OverlayScrollbar"
+	return strings.Join(args, " ")
 }
 
 func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode string) dockerctl.CreateContainerSpec {
@@ -1580,11 +1621,12 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 
 	scrollbarStyle := store.NormalizeScrollbarStyle(eff.ScrollbarStyle)
 	fontFallback := store.NormalizeFontFallback(eff.FontFallback)
+	fontLatinFallback := store.NormalizeFontLatinFallback(eff.FontLatinFallback)
 	fontRev := rt.FontRevision
 	if fontRev < 0 {
 		fontRev = 0
 	}
-	fontConfigLabel := fmt.Sprintf("%s|%d", fontFallback, fontRev)
+	fontConfigLabel := formatFontConfigLabel(fontFallback, fontLatinFallback, fontRev)
 
 	cdpPort := p.cfg.CDPProxyPort
 	if cdpPort <= 0 {
@@ -1594,11 +1636,12 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 	launcherToken := generateAppLauncherToken()
 
 	chromeCLI := "--user-data-dir=/config/chrome-profile --remote-debugging-port=9222 --lang=zh-CN --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required"
-	if extra := strings.TrimSpace(tpl.ExtraChromeFlags); extra != "" {
-		chromeCLI += " " + extra
+	extra := strings.TrimSpace(tpl.ExtraChromeFlags)
+	if scrollbarStyle == store.ScrollbarStyleOverlay {
+		extra = withOverlayScrollbar(extra)
 	}
-	if scrollbarStyle == store.ScrollbarStyleOverlay && !strings.Contains(tpl.ExtraChromeFlags, "OverlayScrollbar") {
-		chromeCLI += " --enable-features=OverlayScrollbar"
+	if extra != "" {
+		chromeCLI += " " + extra
 	}
 
 	upstreamUser := strings.TrimSpace(p.cfg.UpstreamUser)
@@ -1615,6 +1658,7 @@ func (p *PoolManager) buildContainerSpec(id store.WorkspaceIdentity, uiMode stri
 		"CHROME_CLI=" + chromeCLI,
 		"BROWSER_KIOSK=" + kioskEnv,
 		"ANGE_FONT_FALLBACK=" + fontFallback,
+		"ANGE_FONT_LATIN_FALLBACK=" + fontLatinFallback,
 		"ANGE_FONT_REV=" + strconv.FormatInt(fontRev, 10),
 		"CDP_PROXY_PORT=" + strconv.Itoa(cdpPort),
 		"APP_LAUNCHER_PORT=" + strconv.Itoa(launcherPort),
@@ -1731,6 +1775,10 @@ func (p *PoolManager) DeleteWorkspace(ctx context.Context, id store.WorkspaceIde
 	return p.deleteWorkspaceLocked(ctx, id)
 }
 
+// ErrWorkspaceRecordDeleteFailed indicates Docker cleanup succeeded but the
+// metadata commit failed. A retry can finish the deletion without a container.
+var ErrWorkspaceRecordDeleteFailed = errors.New("容器已回收，工作区记录删除失败，请重试")
+
 // DeleteWorkspaceAndRecord keeps a concurrent wake from provisioning a new
 // container between Docker removal and the metadata commit.
 func (p *PoolManager) DeleteWorkspaceAndRecord(ctx context.Context, id store.WorkspaceIdentity, ip, reason string) error {
@@ -1742,8 +1790,10 @@ func (p *PoolManager) DeleteWorkspaceAndRecord(ctx context.Context, id store.Wor
 	if err := p.deleteWorkspaceLocked(ctx, id); err != nil {
 		return err
 	}
-	_, err := p.store.DeleteWorkspace(id.WorkspaceKey, ip, reason)
-	return err
+	if _, err := p.store.DeleteWorkspace(id.WorkspaceKey, ip, reason); err != nil {
+		return fmt.Errorf("%w: %w", ErrWorkspaceRecordDeleteFailed, err)
+	}
+	return nil
 }
 
 func (p *PoolManager) deleteWorkspaceLocked(ctx context.Context, id store.WorkspaceIdentity) error {
@@ -1801,21 +1851,43 @@ func (p *PoolManager) WorkspacesByNamespace(namespace string) []store.WorkspaceI
 func (p *PoolManager) cleanupWorkspaceContainer(ctx context.Context, id store.WorkspaceIdentity, onlyIdle bool) error {
 	p.slotMu.Lock()
 	defer p.slotMu.Unlock()
-	if inst, ok := p.Get(id.WorkspaceKey); ok {
+	return p.cleanupWorkspaceContainerLocked(ctx, id, onlyIdle)
+}
+
+func (p *PoolManager) cleanupWorkspaceContainerLocked(ctx context.Context, id store.WorkspaceIdentity, onlyIdle bool) error {
+	inst, ok := p.Get(id.WorkspaceKey)
+	if ok {
 		if _, err := inst.Manager.sleep(ctx, onlyIdle); err != nil {
 			return err
 		}
-		inst.Manager.ResetSleeping()
+	} else if err := p.stopContainer(ctx, id.ContainerName); err != nil {
+		return err
+	}
+	return p.removeStoppedContainer(ctx, id.ContainerName, inst)
+}
+
+func (p *PoolManager) stopContainer(ctx context.Context, name string) error {
+	stopSec := int(p.cfg.StopTimeout.Seconds())
+	if stopSec <= 0 {
+		stopSec = 20
+	}
+	err := p.docker.StopContainer(ctx, name, stopSec)
+	if errors.Is(err, dockerctl.ErrContainerNotFound) {
+		return nil
+	}
+	return err
+}
+
+// Do not force-remove a container restarted since inspection or clear its metadata on failure.
+func (p *PoolManager) removeStoppedContainer(ctx context.Context, name string, inst *WorkspaceInstance) error {
+	if err := p.docker.RemoveContainer(ctx, name, false); err != nil && !errors.Is(err, dockerctl.ErrContainerNotFound) {
+		return err
+	}
+	if inst != nil {
 		inst.setAppLauncher(0, "")
 		inst.setContainerMeta(false, "")
-	} else {
-		stopSec := int(p.cfg.StopTimeout.Seconds())
-		if stopSec <= 0 {
-			stopSec = 20
-		}
-		_ = p.docker.StopContainer(ctx, id.ContainerName, stopSec)
 	}
-	return p.docker.RemoveContainer(ctx, id.ContainerName, true)
+	return nil
 }
 
 // CloseWorkspaceWS severs all open proxied WebSocket streams belonging to workspaceKey.

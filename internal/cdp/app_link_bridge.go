@@ -441,11 +441,13 @@ func (ac *appLinkConn) callRPC(ctx context.Context, sessionID, method string, pa
 		return err
 	}
 
-	if err := ac.ws.writeFrame(0x1, raw); err != nil {
+	if err := ac.ws.writeFrameContext(ctx, 0x1, raw); err != nil {
 		ac.pendingMu.Lock()
 		delete(ac.pending, id)
 		ac.pendingMu.Unlock()
-		ac.closeWithError(err, true)
+		if ctx.Err() == nil {
+			ac.closeWithError(err, true)
+		}
 		return err
 	}
 

@@ -863,3 +863,64 @@ func TestManager_RemoteGatewayHostGuardClientPrefixesAndCloseReturnsNamespaces(t
 		t.Fatalf("expected no active local proxies after Close()")
 	}
 }
+
+func TestVerifyUpstreamRejectsInvalidHTTPResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, response string
+		valid          bool
+	}{
+		{"truncated", "HTTP/1.1 200", false},
+		{"missing status", "HTTP/1.1\r\n\r\n", false},
+		{"malformed status", "HTTP/1.1 abc invalid\r\n\r\n", false},
+		{"partial headers", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", false},
+		{"auth failed", "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", false},
+		{"options unsupported", "HTTP/1.1 405 Method Not Allowed\r\n\r\n", true},
+		{"valid", "HTTP/1.0 200 OK\r\n\r\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(Options{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				c, other := net.Pipe()
+				go func() {
+					defer other.Close()
+					if _, err := http.ReadRequest(bufio.NewReader(other)); err == nil {
+						_, _ = io.WriteString(other, tc.response)
+					}
+				}()
+				return c, nil
+			}})
+			defer m.Close()
+			err := m.VerifyUpstream(context.Background(), mustParseProxyURL(t, "http://proxy.test:8888"))
+			if (err == nil) != tc.valid {
+				t.Errorf("valid=%v, err=%v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestDisallowPrivateKeepsListenerAndLease(t *testing.T) {
+	pn := newPipeNetwork()
+	m := NewManager(Options{ListenFunc: pn.listen, DialContext: pn.dialContext, SweepInterval: time.Hour})
+	defer m.Close()
+	u := mustParseProxyURL(t, "socks5://proxy.test:1080")
+	local, _, err := m.Bind("demo", u, time.Minute, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := m.bridges["demo"]
+	gen, expires := b.gen, b.expiresAt
+	c, peer := net.Pipe()
+	defer peer.Close()
+	defer c.Close()
+	if !b.trackConn(c, gen) {
+		t.Fatal("cannot track test stream")
+	}
+	m.DisallowPrivate("demo")
+	m.DisallowPrivate("demo")
+	if m.ActiveLocalProxy("demo") != local || b.gen != gen+1 || b.upstream.Load().allowPrivate || !b.expiresAt.Equal(expires) || b.trackConn(c, gen) {
+		t.Fatal("unexpected bridge state after policy change")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("existing stream not closed: %v", err)
+	}
+}

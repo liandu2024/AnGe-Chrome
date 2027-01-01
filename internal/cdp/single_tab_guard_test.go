@@ -1082,3 +1082,23 @@ func waitSingleTabCond(t *testing.T, timeout time.Duration, fn func() bool, msg 
 		t.Fatal(msg)
 	}
 }
+
+func TestSingleTabGuardRelearnsContextAfterSleep(t *testing.T) {
+	srv := newFakeEmulCDPServer(t)
+	cli := srv.newClient()
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for _, id := range []string{"first", "after-wake"} {
+		srv.mu.Lock()
+		srv.targets = []map[string]string{{"targetId": id, "type": "page", "url": "https://app.example/", "browserContextId": "ctx-" + id}}
+		srv.mu.Unlock()
+		if err := cli.EnableSingleTabGuard(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := cli.SingleTabPrimaryTarget(); got != id {
+			t.Fatalf("primary after bootstrap is %q, want %q", got, id)
+		}
+		cli.SingleTabGuard().Suspend()
+	}
+}

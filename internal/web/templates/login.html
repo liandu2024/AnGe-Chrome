@@ -324,7 +324,21 @@
         urlInput.value = params.get("url");
       }
 
+      function syncPasswordActions() {
+        const hasPassword = Boolean(pwdInput.value);
+        toggleBtn.parentElement.style.display = hasPassword ? "" : "none";
+        if (!hasPassword) {
+          pwdInput.type = "password";
+          eyeOpen.style.display = "block";
+          eyeOff.style.display = "none";
+        }
+      }
+      pwdInput.addEventListener("input", syncPasswordActions);
+      window.addEventListener("pageshow", syncPasswordActions);
+      syncPasswordActions();
+
       toggleBtn.addEventListener("click", function () {
+        if (!pwdInput.value) return;
         const showPlain = pwdInput.type === "password";
         pwdInput.type = showPlain ? "text" : "password";
         eyeOpen.style.display = showPlain ? "none" : "block";
@@ -349,6 +363,7 @@
       });
 
       function fallbackCopy(val) {
+        if (pwdInput.value !== val) return;
         const prevType = pwdInput.type;
         pwdInput.type = "text";
         pwdInput.select();
@@ -392,12 +407,14 @@
               return;
             }
             submitBtn.disabled = false;
-            if (res.status === 429) {
+            if (res.status === 429 && res.body.error === "rate_limited") {
               showToast("失败次数过多，当前 IP 已临时锁定 10 分钟", true);
             } else if (res.status === 400) {
               showToast(res.body.message || "直达网址格式不受支持", true);
-            } else {
+            } else if (res.status === 401 && res.body.error === "invalid_credentials") {
               showToast("访问口令不正确", true);
+            } else {
+              showToast(res.body.message || res.body.error || "网络请求异常，请检查反代连接", true);
             }
           })
           .catch(function () {

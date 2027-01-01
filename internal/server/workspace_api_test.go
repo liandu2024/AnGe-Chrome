@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +43,13 @@ func (c *handoffTestCDP) Probe(ctx context.Context, opts cdp.ProbeOptions) (*cdp
 
 func newWorkspaceAPITestServer(t *testing.T, mode string) (*Server, *handoffTestCDP) {
 	t.Helper()
+	ctrl := &handoffTestCDP{}
+	s, _ := newWorkspaceServerWithInspector(t, mode, ctrl)
+	return s, ctrl
+}
+
+func newWorkspaceServerWithInspector(t *testing.T, mode string, ctrl cdp.Inspector) (*Server, *memPoolDocker) {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		DataDir: dir, HostDataDir: dir, Driver: config.DriverSelkies, GatewayContainer: "ange-chrome-gateway",
@@ -52,7 +62,6 @@ func newWorkspaceAPITestServer(t *testing.T, mode string) (*Server, *handoffTest
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	dk := newMemPoolDocker(dir)
-	ctrl := &handoffTestCDP{}
 	pool, err := lifecycle.NewPoolManager(lifecycle.PoolOptions{
 		Config: cfg, Store: st, Docker: dk, IdleCheckTick: time.Hour,
 		NewDriver: func(name, addr, cdpAddr string) (driver.BrowserDriver, error) {
@@ -68,7 +77,8 @@ func newWorkspaceAPITestServer(t *testing.T, mode string) (*Server, *handoffTest
 	if err != nil {
 		t.Fatal(err)
 	}
-	return srv, ctrl
+	t.Cleanup(srv.Close)
+	return srv, dk
 }
 
 func TestStatusPreservesLiveUIMode(t *testing.T) {
@@ -221,5 +231,170 @@ func TestInFlightProbePreventsEviction(t *testing.T) {
 	}
 	if _, err := s.ensureWorkspaceAwake(context.Background(), b, store.UIModeStandard, "", ""); err != nil {
 		t.Fatalf("probe did not release its slot: %v", err)
+	}
+}
+
+func TestJSONBodyRequiresOneBoundedObject(t *testing.T) {
+	for _, raw := range []string{"null", "[]", "{}{}", "{} trailing", "{}" + strings.Repeat(" ", 65535), "{\"userId\":null}", "{\"operatorId\":null}"} {
+		var body struct{ UserID string }
+		if err := decodeJSONBody(httptest.NewRequest("POST", "/", strings.NewReader(raw)), &body); err == nil || errors.Is(err, io.EOF) {
+			t.Errorf("accepted malformed body: %.24q (%d bytes)", raw, len(raw))
+		}
+	}
+	var body struct{ UserID string }
+	for _, raw := range []string{"", "  \n\t"} {
+		if err := decodeJSONBody(httptest.NewRequest("POST", "/", strings.NewReader(raw)), &body); !errors.Is(err, io.EOF) {
+			t.Fatalf("optional body: %v", err)
+		}
+	}
+	raw := "{\"userId\":\"u\"}"
+	if err := decodeJSONBody(httptest.NewRequest("POST", "/", strings.NewReader(raw+strings.Repeat(" ", 65536-len(raw)))), &body); err != nil || body.UserID != "u" {
+		t.Fatalf("boundary: %v", err)
+	}
+}
+
+func TestTelemetryFallbackSanitizesURLsAndTitles(t *testing.T) {
+	for _, raw := range []string{"data:text/plain,private-value", "https://user:private-value@example.org/?token=private-value#private-value"} {
+		ctrl := &fakeTabController{}
+		ctrl.injectPopup("test", raw, raw)
+		out, _, _ := (&Server{}).buildWorkspaceTelemetryPayload(context.Background(), &workspaceRuntime{cdp: ctrl}, lifecycle.StatusSnapshot{State: lifecycle.StateReady}, 0, true)
+		if strings.Contains(out.ActiveURL+out.ActiveTitle, "private-value") {
+			t.Errorf("private field in fallback: %+v", out)
+		}
+	}
+}
+
+type failingWorkspaceCDP struct {
+	fakeTabController
+	tc *cdp.TelemetryCollector
+}
+
+func (f *failingWorkspaceCDP) Telemetry() *cdp.TelemetryCollector         { return f.tc }
+func (f *failingWorkspaceCDP) ExistingTelemetry() *cdp.TelemetryCollector { return f.tc }
+func (f *failingWorkspaceCDP) ResetWorkspaceSession(context.Context) error {
+	return errors.New("reset failure")
+}
+func (f *failingWorkspaceCDP) ReloadWorkspace(context.Context, cdp.ReloadOptions) error {
+	return errors.New("reload failure")
+}
+
+func TestWorkspaceCleanupFailuresRemainVisible(t *testing.T) {
+	ctrl := &failingWorkspaceCDP{tc: cdp.NewTelemetryCollector(nil)}
+	s, _ := newWorkspaceServerWithInspector(t, store.UIModeStandard, ctrl)
+	caller := &store.VerifiedKey{Namespace: "demo"}
+	ctx := context.WithValue(context.Background(), ctxKeyVerifiedCaller{}, caller)
+	id, _ := store.DeriveWorkspaceIdentity("demo", "reader")
+	rt, err := s.ensureWorkspaceAwake(ctx, id, store.UIModeStandard, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.handleAPIWorkspacesTelemetryClear(rec, httptest.NewRequestWithContext(ctx, "POST", "/api/v1/workspaces/telemetry/clear", strings.NewReader(`{"userId":"reader","reload":true}`)))
+	if rec.Code != 502 || !strings.Contains(rec.Body.String(), "cdp_reload_failed") || ctrl.tc.ClearGen() != 1 {
+		t.Errorf("reload failure: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.handleAPIWorkspacesReset(rec, httptest.NewRequestWithContext(ctx, "POST", "/api/v1/workspaces/reset", strings.NewReader(`{"userId":"reader"}`)))
+	if rec.Code != 502 || !strings.Contains(rec.Body.String(), "cdp_reset_failed") || rt.mgr.State() != lifecycle.StateSleeping {
+		t.Errorf("reset failure: %d %s, %v", rec.Code, rec.Body.String(), rt.mgr.State())
+	}
+}
+
+func TestFallbackReloadRejectsMissingControllerOrTab(t *testing.T) {
+	for _, inspector := range []cdp.Inspector{&fakeCDPInspector{}, &fakeTabController{}} {
+		if err := reloadWorkspaceCDP(context.Background(), inspector, cdp.ReloadOptions{}); err == nil {
+			t.Errorf("reported success without a tab: %T", inspector)
+		}
+	}
+}
+
+func TestPolicyReportsImplicitAndExplicitNamespaceSharing(t *testing.T) {
+	s, _ := newWorkspaceAPITestServer(t, store.UIModeStandard)
+	a, _, err := s.store.CreateAPIKey(store.CreateKeyInput{Name: "first"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := s.store.CreateAPIKey(store.CreateKeyInput{Name: "second", Namespace: a.EffectiveNamespace}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{a.ID, b.ID} {
+		rec := httptest.NewRecorder()
+		s.handleAdminKeyPolicy(rec, httptest.NewRequest("GET", "/admin/api/keys/"+id+"/policy", nil), id)
+		var out struct {
+			SharedKeys  []string
+			IsKeyScoped bool
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.SharedKeys) != 2 || out.IsKeyScoped {
+			t.Errorf("shared policy metadata: %+v, err=%v", out, err)
+		}
+	}
+}
+
+func TestRevealDistinguishesFailedAuditPersistence(t *testing.T) {
+	s, _ := newWorkspaceAPITestServer(t, store.UIModeStandard)
+	key, plain, err := s.store.CreateAPIKey(store.CreateKeyInput{Name: "sample"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(s.cfg.DataDir, "state.json")
+	if err := os.Rename(statePath, statePath+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.handleAdminKeySubroute(rec, httptest.NewRequest("POST", "/admin/api/keys/"+key.ID+"/reveal", nil))
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "audit_save_failed") || strings.Contains(rec.Body.String(), plain) {
+		t.Errorf("unexpected audit response status %d", rec.Code)
+	}
+}
+
+func TestWorkspaceDeleteReportsPartialFailureAndRetries(t *testing.T) {
+	s, dk := newWorkspaceServerWithInspector(t, store.UIModeStandard, &fakeTabController{})
+	id, err := store.DeriveWorkspaceIdentity("demo", "reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ensureWorkspaceAwake(context.Background(), id, store.UIModeStandard, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(s.cfg.DataDir, "state.json")
+	dk.afterRemove = func() {
+		if err := os.Rename(statePath, statePath+".bak"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(statePath, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.handleAdminWorkspaceSubroute(rec, httptest.NewRequest("DELETE", "/admin/api/workspaces/"+id.Slug+"/delete", nil))
+		return rec
+	}
+	rec := remove()
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), `"containerRemoved":true`) || !strings.Contains(rec.Body.String(), "workspace_record_delete_failed") {
+		t.Errorf("partial failure response: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := s.store.GetWorkspace(id.WorkspaceKey); !ok {
+		t.Fatal("missing record for retry")
+	}
+	if _, ok := s.wsTabs[id.WorkspaceKey]; ok {
+		t.Error("removed runtime still has a tab registry")
+	}
+	dk.afterRemove = nil
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(statePath+".bak", statePath); err != nil {
+		t.Fatal(err)
+	}
+	if rec := remove(); rec.Code != 200 {
+		t.Errorf("retry failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := s.store.GetWorkspace(id.WorkspaceKey); ok {
+		t.Error("record still present after retry")
 	}
 }

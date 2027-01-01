@@ -316,11 +316,13 @@ func (tc *telemetryConn) callRPC(ctx context.Context, sessionID, method string, 
 		return err
 	}
 
-	if err := tc.ws.writeFrame(0x1, raw); err != nil {
+	if err := tc.ws.writeFrameContext(ctx, 0x1, raw); err != nil {
 		tc.pendingMu.Lock()
 		delete(tc.pending, id)
 		tc.pendingMu.Unlock()
-		tc.closeWithError(err, true)
+		if ctx.Err() == nil {
+			tc.closeWithError(err, true)
+		}
 		return err
 	}
 
@@ -849,8 +851,8 @@ func (c *TelemetryCollector) upsertPageTarget(targetID, rawURL, rawTitle string)
 	if strings.TrimSpace(targetID) == "" {
 		return
 	}
-	cleanURL := sanitizeActivePageURL(rawURL)
-	cleanTitle := StripInternalFocusTitleTag(strings.TrimSpace(rawTitle))
+	cleanURL := SanitizeActivePageURL(rawURL)
+	cleanTitle := SanitizeActivePageTitle(rawURL, rawTitle)
 
 	c.mu.Lock()
 	existing, ok := c.pageTargets[targetID]
@@ -907,28 +909,52 @@ func (c *TelemetryCollector) dropSessionInFlight(sessionID string) {
 	c.mu.Unlock()
 }
 
-func sanitizeActivePageURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+// SanitizeActivePageURL strips credentials, query and fragment from structured
+// page URLs. Opaque URLs can contain entire documents, credentials or local paths.
+func SanitizeActivePageURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
 		return ""
 	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "about:") {
-		idx := strings.IndexAny(trimmed, "?#")
-		if idx >= 0 {
-			return trimmed[:idx]
+	switch u.Scheme {
+	case "about":
+		switch strings.ToLower(u.Opaque) {
+		case "blank", "srcdoc":
+			return "about:" + u.Opaque
 		}
-		return trimmed
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
+		return ""
+	case "http", "https", "ws", "wss", "chrome", "chrome-extension":
+		if u.Hostname() == "" || u.Opaque != "" {
+			return ""
+		}
+	default:
 		return ""
 	}
 	u.User = nil
 	u.RawQuery = ""
+	u.ForceQuery = false
 	u.Fragment = ""
 	u.RawFragment = ""
 	return u.String()
+}
+
+// SanitizeActivePageTitle also handles untitled pages where Chrome uses a URL
+// as the display title. Do not expose titles from discarded document URLs.
+func SanitizeActivePageTitle(rawURL, rawTitle string) string {
+	title := strings.TrimSpace(StripInternalFocusTitleTag(strings.TrimSpace(rawTitle)))
+	if title == "" || SanitizeActivePageURL(rawURL) == "" {
+		return ""
+	}
+	if title == strings.TrimSpace(rawURL) {
+		return SanitizeActivePageURL(rawURL)
+	}
+	if u, err := url.Parse(title); err == nil && (u.Host != "" || u.Opaque != "") {
+		switch u.Scheme {
+		case "http", "https", "ws", "wss", "chrome", "chrome-extension", "about", "data", "blob", "javascript", "file":
+			return SanitizeActivePageURL(title)
+		}
+	}
+	return title
 }
 
 func parseSanitizedTelemetryURL(raw string) (domain string, scheme string, port int, samplePath string, ok bool) {
@@ -1577,7 +1603,17 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 	if err != nil {
 		return err
 	}
-	chosen := selectReloadPageTarget(pages, opts.TargetID)
+	opts.TargetID = strings.TrimSpace(opts.TargetID)
+	// An explicit target is a constraint. The MRU fallback is only safe
+	// for callers that requested the current page.
+	choose := func(pages []cdpTarget) *cdpTarget {
+		target := selectReloadPageTarget(pages, opts.TargetID)
+		if target != nil && opts.TargetID != "" && target.ID != opts.TargetID {
+			return nil
+		}
+		return target
+	}
+	chosen := choose(pages)
 	if chosen == nil {
 		return errors.New("no active browser page target")
 	}
@@ -1601,8 +1637,10 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 	retryPages, listErr := c.listPages(ctx)
 	retryChosen := chosen
 	if listErr == nil {
-		if latest := selectReloadPageTarget(retryPages, opts.TargetID); latest != nil {
+		if latest := choose(retryPages); latest != nil {
 			retryChosen = latest
+		} else if opts.TargetID != "" {
+			return err
 		}
 	}
 	retryOpts := opts
@@ -1615,6 +1653,9 @@ func (c *Client) ReloadWorkspace(ctx context.Context, opts ReloadOptions) error 
 		err = retryErr
 	}
 
+	if opts.TargetID != "" {
+		return err
+	}
 	fallbackURL := ""
 	if isWebPageURL(retryChosen.URL) {
 		fallbackURL = strings.TrimSpace(retryChosen.URL)
@@ -1670,22 +1711,16 @@ func (c *Client) ResetWorkspaceSession(ctx context.Context) error {
 		tc.StopAndRelease()
 	}
 
-	pages, err := c.listPages(ctx)
-	if err != nil {
-		// Fallback to browser-level cookie/cache clear if /json/list is unavailable.
-		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCookies", nil, nil)
-		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCache", nil, nil)
-		return nil
-	}
-
+	pages, listErr := c.listPages(ctx)
+	// Fallback to browser-level cookie/cache clear if /json/list is unavailable.
+	// Keep the list error because we cannot verify storage or close the extra tabs.
+	resetErr := listErr
 	origins := make([]string, 0, len(pages))
 	seenOrigins := make(map[string]bool, len(pages))
-	var primaryWS string
+	primary := 0
 	for i, p := range pages {
-		if i == 0 && p.WebSocketDebuggerURL != "" {
-			primaryWS = p.WebSocketDebuggerURL
-		} else if primaryWS == "" && p.WebSocketDebuggerURL != "" {
-			primaryWS = p.WebSocketDebuggerURL
+		if pages[primary].WebSocketDebuggerURL == "" && p.WebSocketDebuggerURL != "" {
+			primary = i
 		}
 		if u, uErr := url.Parse(strings.TrimSpace(p.URL)); uErr == nil {
 			sch := strings.ToLower(u.Scheme)
@@ -1696,52 +1731,63 @@ func (c *Client) ResetWorkspaceSession(ctx context.Context) error {
 					origins = append(origins, orig)
 				}
 			}
+		} else if isWebPageURL(p.URL) {
+			resetErr = errors.Join(resetErr, errors.New("cdp reset: invalid page origin"))
 		}
 	}
 
-	clearedViaPage := false
-	if primaryWS != "" {
-		if ws, dialErr := c.dialCDPWS(ctx, primaryWS); dialErr == nil {
-			if dl, ok := ctx.Deadline(); ok {
-				_ = ws.setDeadline(dl)
-			} else {
+	var ws *wsConn
+	if len(pages) > 0 {
+		if raw := pages[primary].WebSocketDebuggerURL; raw != "" {
+			var err error
+			ws, err = c.dialCDPWS(ctx, raw)
+			if err != nil {
+				resetErr = errors.Join(resetErr, err)
+			} else if _, ok := ctx.Deadline(); !ok {
 				_ = ws.setDeadline(time.Now().Add(4 * time.Second))
 			}
-			rpcID := 1
-			if err := ws.callRPC(rpcID, "Network.clearBrowserCookies", nil); err == nil {
-				clearedViaPage = true
-			}
-			rpcID++
-			_ = ws.callRPC(rpcID, "Network.clearBrowserCache", nil)
-			rpcID++
-			for _, orig := range origins {
-				_ = ws.callRPC(rpcID, "Storage.clearDataForOrigin", map[string]string{
-					"origin":       orig,
-					"storageTypes": "all",
-				})
-				rpcID++
-			}
-			_ = ws.callRPC(rpcID, "Page.navigate", map[string]string{"url": "about:blank"})
-			_ = ws.writeFrame(0x8, nil)
-			_ = ws.Close()
+		} else {
+			resetErr = errors.Join(resetErr, errors.New("cdp reset: missing page websocket"))
 		}
 	}
 
-	if !clearedViaPage {
-		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCookies", nil, nil)
-		_ = c.callBrowserRPC(ctx, "Network.clearBrowserCache", nil, nil)
-		for _, orig := range origins {
-			_ = c.callBrowserRPC(ctx, "Storage.clearDataForOrigin", map[string]string{
-				"origin":       orig,
-				"storageTypes": "all",
-			}, nil)
+	// Retry each failed operation independently. A successful cookie clear does
+	// not imply the cache and every open origin were cleared successfully.
+	rpcID := 0
+	clearData := func(method string, params any) {
+		if ws != nil {
+			rpcID++
+			if err := ws.callRPC(rpcID, method, params); err == nil {
+				return
+			}
+		}
+		if err := c.callBrowserRPC(ctx, method, params, nil); err != nil {
+			resetErr = errors.Join(resetErr, fmt.Errorf("cdp reset %s: %w", method, err))
 		}
 	}
-
-	for i := 1; i < len(pages); i++ {
-		if isValidTabID(pages[i].ID) {
-			_ = c.CloseTab(ctx, pages[i].ID)
+	clearData("Network.clearBrowserCookies", nil)
+	clearData("Network.clearBrowserCache", nil)
+	for _, orig := range origins {
+		clearData("Storage.clearDataForOrigin", map[string]string{"origin": orig, "storageTypes": "all"})
+	}
+	if ws != nil {
+		var nav struct {
+			ErrorText string `json:"errorText"`
+		}
+		if err := ws.callRPCWithEvents(rpcID+1, "Page.navigate", map[string]string{"url": "about:blank"}, &nav, nil); err != nil {
+			resetErr = errors.Join(resetErr, err)
+		} else if nav.ErrorText != "" {
+			resetErr = errors.Join(resetErr, errors.New("cdp reset: blank navigation failed"))
+		}
+		_ = ws.writeFrame(0x8, nil)
+		_ = ws.Close()
+	}
+	for i, p := range pages {
+		if i != primary {
+			if err := c.CloseTab(ctx, p.ID); err != nil {
+				resetErr = errors.Join(resetErr, err)
+			}
 		}
 	}
-	return nil
+	return resetErr
 }

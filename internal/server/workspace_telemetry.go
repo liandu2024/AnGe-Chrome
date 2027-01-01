@@ -3,10 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -30,29 +30,6 @@ type workspaceTelemetryResponse struct {
 	ActiveURL   string                `json:"activeUrl"`
 	ActiveTitle string                `json:"activeTitle"`
 	Domains     []cdp.DomainTelemetry `json:"domains"`
-}
-
-func sanitizeFallbackTabURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "about:") {
-		if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
-			return trimmed[:idx]
-		}
-		return trimmed
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return ""
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	u.RawFragment = ""
-	return u.String()
 }
 
 func (s *Server) buildWorkspaceTelemetryPayload(
@@ -90,7 +67,15 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 		startCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		_ = tc.EnsureStarted(startCtx)
 		cancel()
+		// A reset frame replaces the client list, so it must contain a full snapshot.
+		if forceReset {
+			sinceSeq = 0
+		}
 		tel, clearGen, evictGen = tc.SnapshotWithMeta(sinceSeq)
+		if sinceSeq > tel.Seq {
+			forceReset = true
+			tel, clearGen, evictGen = tc.SnapshotWithMeta(0)
+		}
 	}
 
 	if tel.ActiveURL == "" {
@@ -105,8 +90,8 @@ func (s *Server) buildWorkspaceTelemetryPayload(
 					break
 				}
 			}
-			tel.ActiveURL = sanitizeFallbackTabURL(chosen.URL)
-			tel.ActiveTitle = strings.TrimSpace(chosen.Title)
+			tel.ActiveURL = cdp.SanitizeActivePageURL(chosen.URL)
+			tel.ActiveTitle = cdp.SanitizeActivePageTitle(chosen.URL, chosen.Title)
 		}
 	}
 	if tel.Domains == nil {
@@ -329,11 +314,18 @@ func (s *Server) handleAPIWorkspacesTelemetryClear(w http.ResponseWriter, r *htt
 
 	if body.Reload && snap.State == lifecycle.StateReady && rt != nil && rt.cdp != nil {
 		opCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-		_ = reloadWorkspaceCDP(opCtx, rt.cdp, cdp.ReloadOptions{
+		err := reloadWorkspaceCDP(opCtx, rt.cdp, cdp.ReloadOptions{
 			IgnoreCache: true,
 			Action:      "reload",
 		})
 		cancel()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"ok": false, "seq": newSeq, "error": "cdp_reload_failed",
+				"message": "telemetry cleared, but page reload failed",
+			})
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -429,13 +421,16 @@ func reloadWorkspaceCDP(ctx context.Context, insp cdp.Inspector, opts cdp.Reload
 	}
 	tc, ok := insp.(cdp.TabController)
 	if !ok {
-		return nil
+		return errors.New("tab controller unavailable")
 	}
 	tabID := opts.TargetID
 	if tabID == "" {
 		tabs, err := insp.ListTabs(ctx)
-		if err != nil || len(tabs) == 0 {
+		if err != nil {
 			return err
+		}
+		if len(tabs) == 0 || tabs[0].ID == "" {
+			return errors.New("no active tab")
 		}
 		tabID = tabs[0].ID
 	}
@@ -463,84 +458,65 @@ func (s *Server) handleAPIWorkspacesReset(w http.ResponseWriter, r *http.Request
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
 	rawUserID := firstNonEmptyString(body.UserID, body.OperatorID)
 
-	if s.pool == nil && rawUserID == "" {
-		if s.mgr.State() == lifecycle.StateReady && s.cdp != nil {
-			resetCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			resetWorkspaceCDP(resetCtx, s.cdp)
-			cancel()
-		} else if s.cdp != nil {
-			stopTelemetryIfPresent(s.cdp)
-		}
-		st, err := s.mgr.SleepNow(r.Context())
-		if err != nil {
-			s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 清痕并休眠失败: "+err.Error(), false)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "state": st, "error": err.Error()})
-			return
-		}
-		s.cleanupNamespaceProxyIfIdle(vk.EffectiveNamespace())
-		s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 清空排错痕迹并休眠工作区", false)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": st})
-		return
-	}
-
-	wsID, err := s.resolveCallerWorkspace(vk, body.UserID, body.OperatorID, true)
+	// Look up the live manager without creating a dormant pool entry or
+	// changing an existing workspace's UI mode during cleanup.
+	rt, snap, err := s.primaryStatusForCaller(vk, rawUserID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_user_id", "message": err.Error()})
 		return
 	}
-
-	// If in dynamic pool mode the workspace has not been instantiated yet, skip creating a manager/container.
-	if s.pool != nil {
-		if _, exists := s.pool.Get(wsID.WorkspaceKey); !exists {
-			s.cleanupNamespaceProxyIfIdle(wsID.Namespace)
-			s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 重置未唤醒工作区 "+wsID.WorkspaceKey, false)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":           true,
-				"state":        lifecycle.StateSleeping,
-				"workspaceKey": wsID.WorkspaceKey,
-			})
-			return
-		}
+	ns := vk.EffectiveNamespace()
+	actor := callerActorName(vk, "")
+	result := map[string]any{"ok": true, "state": snap.State}
+	if rt.id.WorkspaceKey != "" {
+		result["workspaceKey"] = rt.id.WorkspaceKey
 	}
-
-	rt, err := s.resolveWorkspaceRuntime(wsID, "")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "workspace_init_failed", "message": err.Error()})
+	if rt.mgr == nil {
+		s.cleanupNamespaceProxyIfIdle(ns)
+		s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, actor, ip, "调用 API 重置未唤醒工作区 "+rt.id.WorkspaceKey, false)
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 
-	if rt.mgr.State() == lifecycle.StateReady && rt.cdp != nil {
+	var resetErr error
+	if snap.State == lifecycle.StateReady {
 		resetCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		resetWorkspaceCDP(resetCtx, rt.cdp)
+		resetErr = resetWorkspaceCDP(resetCtx, rt.cdp)
 		cancel()
-	} else if rt.cdp != nil {
+	} else {
 		stopTelemetryIfPresent(rt.cdp)
 	}
 
-	st, err := rt.mgr.SleepNow(r.Context())
-	if err != nil {
-		s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 清痕并休眠失败: "+err.Error(), false)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "state": st, "error": err.Error()})
+	// Even a partial cleanup must still stop the browser and release its proxy.
+	st, sleepErr := rt.mgr.SleepNow(r.Context())
+	result["state"] = st
+	if sleepErr != nil {
+		s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, actor, ip, "调用 API 清痕并休眠失败: "+sleepErr.Error(), false)
+		result["ok"], result["error"] = false, sleepErr.Error()
+		writeJSON(w, http.StatusInternalServerError, result)
 		return
 	}
 
-	s.cleanupNamespaceProxyIfIdle(wsID.Namespace)
-	s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, callerActorName(vk, ""), ip, "调用 API 清空排错痕迹并休眠工作区 "+wsID.WorkspaceKey, false)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"state":        st,
-		"workspaceKey": wsID.WorkspaceKey,
-	})
+	s.cleanupNamespaceProxyIfIdle(ns)
+	if resetErr != nil {
+		s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, actor, ip, "工作区已休眠，未能完成清痕 "+rt.id.WorkspaceKey, false)
+		result["ok"], result["error"] = false, "cdp_reset_failed"
+		result["message"] = "workspace stopped, but browser data cleanup was incomplete"
+		writeJSON(w, http.StatusBadGateway, result)
+		return
+	}
+	s.store.RecordAudit("WORKSPACE_RESET", store.AuditCategoryControl, actor, ip, "调用 API 清空排错痕迹并休眠工作区 "+rt.id.WorkspaceKey, false)
+	writeJSON(w, http.StatusOK, result)
 }
 
-func resetWorkspaceCDP(ctx context.Context, insp cdp.Inspector) {
+func resetWorkspaceCDP(ctx context.Context, insp cdp.Inspector) error {
 	if ts, ok := insp.(cdp.WorkspaceTroubleshooter); ok {
-		_ = ts.ResetWorkspaceSession(ctx)
-		return
+		return ts.ResetWorkspaceSession(ctx)
 	}
 	if flusher, ok := insp.(cdpNetworkCacheFlusher); ok {
 		_ = flusher.FlushNetworkCacheBestEffort(ctx)
 	}
+	return errors.New("browser data cleanup unavailable")
 }
 
 func stopTelemetryIfPresent(insp cdp.Inspector) {

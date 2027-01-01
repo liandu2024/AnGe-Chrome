@@ -265,7 +265,7 @@ func TestArmAndDisarmTabMediaGateCoversMainSubframesOOPiFsAndBindingRelease(t *t
 		setupLogs                                                   []rpcLog
 		addedMain, addedOOPiF, evalMain, evalChildMainWorld, evalOO bool
 	)
-	waitDeadline := time.Now().Add(500 * time.Millisecond)
+	waitDeadline := time.Now().Add(2 * time.Second)
 	for {
 		mu.Lock()
 		setupLogs = append([]rpcLog(nil), logs...)

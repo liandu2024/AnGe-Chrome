@@ -48,12 +48,17 @@ func (s *Server) activeNamespaceLocalProxy(namespace string) string {
 }
 
 func (s *Server) syncNamespaceChromePolicy(namespace string) error {
+	s.policySyncMu.Lock()
+	defer s.policySyncMu.Unlock()
+	return s.syncNamespaceChromePolicyLocked(namespace)
+}
+
+// The caller holds policySyncMu until any associated retry state is recorded.
+func (s *Server) syncNamespaceChromePolicyLocked(namespace string) error {
 	baseDir := strings.TrimSpace(s.cfg.ChromePolicyDir)
 	if baseDir == "" {
 		return nil
 	}
-	s.policySyncMu.Lock()
-	defer s.policySyncMu.Unlock()
 
 	eff := s.store.ResolveEffectivePolicy(namespace)
 	localProxy := s.activeNamespaceLocalProxy(namespace)

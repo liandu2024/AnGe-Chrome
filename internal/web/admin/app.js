@@ -1,4 +1,4 @@
-import { api, onUnauthorized } from './api.js';
+import { api, onUnauthorized, validNewPasswordLength } from './api.js';
 import { icons } from './icons.js';
 import {
   t,
@@ -396,8 +396,8 @@ export async function copyToClipboard(text, successMsg) {
     }
   } catch (_) {}
 
+  const ta = document.createElement('textarea');
   try {
-    const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', 'readonly');
     ta.style.position = 'fixed';
@@ -407,27 +407,36 @@ export async function copyToClipboard(text, successMsg) {
     ta.focus();
     ta.select();
     const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
     if (ok) {
       showToast(okMsg, 'ok');
       return true;
     }
-  } catch (_) {}
+  } catch (_) {
+    // The same manual-copy fallback applies when execCommand throws.
+  } finally {
+    ta.value = '';
+    ta.remove();
+  }
   showToast(t('common.copyFallback'), 'warn');
   return false;
 }
 
 // Custom Modal & Confirm Dialog (Zero native alert/confirm/prompt)
+let modalDismiss = null;
 export function closeModal() {
   const modalRoot = document.getElementById('modal-root');
   if (!modalRoot) return;
   modalRoot.hidden = true;
   modalRoot.innerHTML = '';
+  const dismiss = modalDismiss;
+  modalDismiss = null;
+  if (dismiss) dismiss();
 }
 
-export function openModal(buildFn, { wide = false } = {}) {
+export function openModal(buildFn, { wide = false, onDismiss = null } = {}) {
+  closeModal();
+  modalDismiss = onDismiss;
   const modalRoot = document.getElementById('modal-root');
-  modalRoot.innerHTML = '';
   const dialog = document.createElement('div');
   dialog.className = wide ? 'modal-dialog wide' : 'modal-dialog';
   dialog.addEventListener('click', (e) => e.stopPropagation());
@@ -448,12 +457,9 @@ export function confirmModal({
   const resolvedConfirm = confirmText || t('common.confirm');
   const resolvedCancel = cancelText || t('common.cancel');
   return new Promise((resolve) => {
-    let settled = false;
     const finish = (val) => {
-      if (settled) return;
-      settled = true;
-      closeModal();
       resolve(val);
+      closeModal();
     };
 
     openModal((dialog) => {
@@ -481,7 +487,7 @@ export function confirmModal({
       closeBtn.onclick = () => finish(false);
       dialog.querySelector('[data-cancel]').onclick = () => finish(false);
       dialog.querySelector('[data-ok]').onclick = () => finish(true);
-    });
+    }, { onDismiss: () => resolve(false) });
   });
 }
 
@@ -533,9 +539,12 @@ export function createPasswordInput({ id = '', placeholder = '', autocomplete = 
     input.focus();
   });
 
-  copyBtn.addEventListener('click', () => {
-    if (!input.value) return;
-    copyToClipboard(input.value, t('pwd.copied'));
+  copyBtn.addEventListener('click', async () => {
+    const value = input.value;
+    if (!value || await copyToClipboard(value, t('pwd.copied'))) return;
+    if (!input.isConnected || input.value !== value) return;
+    if (input.type === 'password') toggleBtn.click();
+    input.select();
   });
 
   return { wrap, input, syncLabels: syncActions, reset: () => { input.value = ''; syncActions(); } };
@@ -578,10 +587,7 @@ export function formatBytes(bytes) {
 
 let launchingBrowser = false;
 
-export async function launchCloudBrowser(targetUrl = '', workspaceKey = '', uiMode = '') {
-  if (launchingBrowser) return;
-  launchingBrowser = true;
-
+function reserveBrowserPopup() {
   const popup = window.open('about:blank', '_blank');
   if (popup) {
     try {
@@ -597,55 +603,67 @@ export async function launchCloudBrowser(targetUrl = '', workspaceKey = '', uiMo
       popup.document.body.appendChild(statusDiv);
     } catch (_) {}
   }
+  return popup;
+}
 
+function openBrowserTicket(popup, url, successMessage) {
+  if (!url) {
+    if (popup && !popup.closed) popup.close();
+    showToast(t('launch.missingUrl'), 'err');
+    return;
+  }
+
+  if (popup && !popup.closed) {
+    try {
+      popup.opener = null;
+    } catch (_) {}
+    popup.location.replace(url);
+    popup.focus();
+    showToast(successMessage, 'ok');
+  } else {
+    openModal((dialog) => {
+      dialog.innerHTML = `
+        <div class="modal-head">
+          <h3 class="modal-title" data-title></h3>
+          <button type="button" class="icon-btn" data-close>${icons.close}</button>
+        </div>
+        <div class="modal-body">
+          <p style="margin:0;color:var(--ink-secondary);font-size:13px;line-height:1.6;" data-hint></p>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close data-cancel-txt></button>
+          <a class="btn btn-primary" target="_blank" rel="noopener noreferrer" data-open-link>
+            <span data-open-txt></span>
+            ${icons.external}
+          </a>
+        </div>
+      `;
+      dialog.querySelector('[data-title]').textContent = t('launch.modalTitle');
+      dialog.querySelector('button[data-close]').setAttribute('aria-label', t('common.close'));
+      dialog.querySelector('[data-hint]').textContent = t('launch.popupBlockedHint');
+      dialog.querySelector('[data-cancel-txt]').textContent = t('common.cancel');
+      dialog.querySelector('[data-open-txt]').textContent = t('launch.openBtn');
+      const link = dialog.querySelector('[data-open-link]');
+      link.href = url;
+      link.onclick = () => closeModal();
+      dialog.querySelectorAll('[data-close]').forEach((el) => {
+        el.onclick = () => closeModal();
+      });
+    });
+  }
+}
+
+export async function launchCloudBrowser(targetUrl = '', workspaceKey = '', uiMode = '') {
+  if (launchingBrowser) return;
+  launchingBrowser = true;
+
+  let popup;
   try {
+    popup = reserveBrowserPopup();
     const currentTheme = state.theme || document.documentElement.getAttribute('data-theme') || 'light';
     const res = await api.launchBrowser(targetUrl, currentTheme, workspaceKey, uiMode);
     const url = res.launchUrl || res.launchPath;
-    if (!url) {
-      if (popup && !popup.closed) popup.close();
-      showToast(t('launch.missingUrl'), 'err');
-      return;
-    }
-
-    if (popup && !popup.closed) {
-      try {
-        popup.opener = null;
-      } catch (_) {}
-      popup.location.replace(url);
-      popup.focus();
-      showToast(t('launch.openedToast'), 'ok');
-    } else {
-      openModal((dialog) => {
-        dialog.innerHTML = `
-          <div class="modal-head">
-            <h3 class="modal-title" data-title></h3>
-            <button type="button" class="icon-btn" data-close>${icons.close}</button>
-          </div>
-          <div class="modal-body">
-            <p style="margin:0;color:var(--ink-secondary);font-size:13px;line-height:1.6;" data-hint></p>
-          </div>
-          <div class="modal-foot">
-            <button type="button" class="btn" data-close data-cancel-txt></button>
-            <a class="btn btn-primary" target="_blank" rel="noopener noreferrer" data-open-link>
-              <span data-open-txt></span>
-              ${icons.external}
-            </a>
-          </div>
-        `;
-        dialog.querySelector('[data-title]').textContent = t('launch.modalTitle');
-        dialog.querySelector('button[data-close]').setAttribute('aria-label', t('common.close'));
-        dialog.querySelector('[data-hint]').textContent = t('launch.popupBlockedHint');
-        dialog.querySelector('[data-cancel-txt]').textContent = t('common.cancel');
-        dialog.querySelector('[data-open-txt]').textContent = t('launch.openBtn');
-        const link = dialog.querySelector('[data-open-link]');
-        link.href = url;
-        link.onclick = () => closeModal();
-        dialog.querySelectorAll('[data-close]').forEach((el) => {
-          el.onclick = () => closeModal();
-        });
-      });
-    }
+    openBrowserTicket(popup, url, t('launch.openedToast'));
   } catch (err) {
     if (popup && !popup.closed) popup.close();
     showToast(err.message || t('launch.failed'), 'err');
@@ -816,7 +834,7 @@ export function navigateTo(route, param = '') {
 
 function renderSetupView(root, preserved = null) {
   stopTimersAndCleanup();
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.5';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.6';
   root.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -824,7 +842,7 @@ function renderSetupView(root, preserved = null) {
           <div class="brand-row">
             <span class="brand-mark"><img class="brand-logo-img" data-brand-logo alt="" width="24" height="24" /></span>
             <span class="brand-name" data-brand-name>AnGe-Chrome</span>
-            <span class="ver-pill mono">v${ver}</span>
+            <span class="ver-pill mono" data-version></span>
           </div>
           ${buildThemeDropdownHTML({ direction: 'down', align: 'right' })}
         </div>
@@ -850,6 +868,7 @@ function renderSetupView(root, preserved = null) {
   root.querySelector('[data-setup-pwd-lbl]').textContent = t('auth.adminPwd');
   root.querySelector('[data-setup-confirm-lbl]').textContent = t('auth.confirmPwd');
   root.querySelector('[data-setup-submit]').textContent = t('auth.setupSubmit');
+  root.querySelector('[data-version]').textContent = `v${ver}`;
   hydrateBrandElements(root);
   bindThemeControls(root);
 
@@ -882,7 +901,7 @@ function renderSetupView(root, preserved = null) {
     e.preventDefault();
     const v1 = pwd1.input.value;
     const v2 = pwd2.input.value;
-    if (v1.length < 8) {
+    if (!validNewPasswordLength(v1)) {
       showToast(t('auth.pwdMinWarn'), 'warn');
       pwd1.input.focus();
       return;
@@ -907,7 +926,7 @@ function renderSetupView(root, preserved = null) {
 
 function renderLoginView(root, preservedPwd = '') {
   stopTimersAndCleanup();
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.5';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.6';
   root.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -915,7 +934,7 @@ function renderLoginView(root, preservedPwd = '') {
           <div class="brand-row">
             <span class="brand-mark"><img class="brand-logo-img" data-brand-logo alt="" width="24" height="24" /></span>
             <span class="brand-name" data-brand-name>AnGe-Chrome</span>
-            <span class="ver-pill mono">v${ver}</span>
+            <span class="ver-pill mono" data-version></span>
           </div>
           ${buildThemeDropdownHTML({ direction: 'down', align: 'right' })}
         </div>
@@ -937,6 +956,7 @@ function renderLoginView(root, preservedPwd = '') {
   root.querySelector('[data-login-sub]').textContent = t('auth.loginSub');
   root.querySelector('[data-login-pwd-lbl]').textContent = t('auth.adminPwd');
   root.querySelector('[data-login-submit]').textContent = t('auth.loginSubmit');
+  root.querySelector('[data-version]').textContent = `v${ver}`;
   hydrateBrandElements(root);
   bindThemeControls(root);
 
@@ -1007,7 +1027,7 @@ function syncShellChromeLabels() {
 }
 
 function renderConsoleShell(root) {
-  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.5';
+  const ver = (state.bootstrap && state.bootstrap.version) || '0.4.6';
   const initPoolStatus = t('side.poolStatus', {
     active: 0,
     max: (state.bootstrap && state.bootstrap.maxActiveBrowsers) || 2,
@@ -1026,7 +1046,7 @@ function renderConsoleShell(root) {
             </div>
             <button type="button" class="ver-pill ver-pill-btn mono" id="side-ver-pill">
               <span class="ver-update-dot" id="side-ver-dot" hidden></span>
-              <span>v${ver}</span>
+              <span data-version></span>
             </button>
           </div>
           <nav class="nav-list" aria-label="${t('nav.mainAria')}">
@@ -1042,7 +1062,7 @@ function renderConsoleShell(root) {
         <div class="sidebar-foot">
           <div class="side-pool-line">
             <span class="dot" id="side-status-dot"></span>
-            <span class="mono tabular-nums" id="side-status-text">${initPoolStatus}</span>
+            <span class="mono tabular-nums" id="side-status-text"></span>
           </div>
           <button type="button" class="side-browser-btn" id="side-launch-btn">
             <span>${t('side.adminBrowser')}</span>
@@ -1074,9 +1094,11 @@ function renderConsoleShell(root) {
     </div>
   `;
 
+  root.querySelector('[data-version]').textContent = `v${ver}`;
   hydrateBrandElements(root);
   bindThemeControls(root);
 
+  root.querySelector('#side-status-text').textContent = initPoolStatus;
   const sidebar = root.querySelector('#sidebar');
   const overlay = root.querySelector('#sidebar-overlay');
   const closeDrawer = () => {
@@ -1107,10 +1129,20 @@ function renderConsoleShell(root) {
 
   root.querySelector('#side-launch-btn').onclick = () => launchCloudBrowser('', 'standalone/admin');
 
-  root.querySelector('#side-logout-btn').onclick = async () => {
+  const logoutBtn = root.querySelector('#side-logout-btn');
+  logoutBtn.onclick = async () => {
+    logoutBtn.disabled = true;
     try {
       await api.logout();
-    } catch (_) {}
+    } catch (err) {
+      logoutBtn.disabled = false;
+      showToast(err.message || t('api.networkError'), 'err');
+      return;
+    }
+    closeModal();
+    stopTimersAndCleanup();
+    state.bootstrap = null;
+    root.replaceChildren();
     showToast(t('auth.loggedOut'), 'ok');
     await reloadBootstrap();
   };
@@ -1193,6 +1225,7 @@ function startSidebarTicker() {
 }
 
 function renderActiveWorkspaceView({ preserveScroll = false } = {}) {
+  closeModal();
   state.activeLangHandler = null;
   if (typeof state.activeCleanup === 'function') {
     state.activeCleanup();
@@ -1237,6 +1270,8 @@ function renderActiveWorkspaceView({ preserveScroll = false } = {}) {
     formatDateTime,
     formatBytes,
     launchCloudBrowser,
+    reserveBrowserPopup,
+    openBrowserTicket,
     navigateTo,
     syncRouteParam,
     updateSidebarStatus,
@@ -1299,10 +1334,16 @@ onLangChange(() => {
   }
 });
 
+let bootstrapAttempt = 0;
 async function reloadBootstrap() {
+  const attempt = ++bootstrapAttempt;
   const root = document.getElementById('app-root');
   try {
     const boot = await api.bootstrap();
+    if (attempt !== bootstrapAttempt) return;
+    if (typeof boot.initialized !== 'boolean' || typeof boot.authenticated !== 'boolean') {
+      throw new Error(t('boot.unreachableSub'));
+    }
     state.bootstrap = boot;
     state.hasUpdate = Boolean(boot && boot.hasUpdate);
     const { name: brandName, logoSrc } = resolveBrand();
@@ -1332,6 +1373,10 @@ async function reloadBootstrap() {
       renderConsoleShell(root);
     }
   } catch (err) {
+    if (attempt !== bootstrapAttempt) return;
+    closeModal();
+    stopTimersAndCleanup();
+    state.bootstrap = null;
     root.innerHTML = `
       <div class="auth-shell">
         <div class="auth-card">
@@ -1348,8 +1393,13 @@ async function reloadBootstrap() {
   }
 }
 
-onUnauthorized(() => {
+onUnauthorized((message) => {
+  if (!state.bootstrap?.authenticated) return;
+  showToast(message, 'err');
   closeModal();
+  stopTimersAndCleanup();
+  state.bootstrap = null;
+  document.getElementById('app-root').replaceChildren();
   reloadBootstrap();
 });
 

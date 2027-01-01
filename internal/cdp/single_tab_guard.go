@@ -644,11 +644,13 @@ func (sc *singleTabConn) callRPC(ctx context.Context, sessionID, method string, 
 		return err
 	}
 
-	if err := sc.ws.writeFrame(0x1, raw); err != nil {
+	if err := sc.ws.writeFrameContext(ctx, 0x1, raw); err != nil {
 		sc.pendingMu.Lock()
 		delete(sc.pending, id)
 		sc.pendingMu.Unlock()
-		sc.closeWithError(err, true)
+		if ctx.Err() == nil {
+			sc.closeWithError(err, true)
+		}
 		return err
 	}
 
@@ -1248,6 +1250,9 @@ func (g *SingleTabGuard) Suspend() {
 
 	g.targetMu.Lock()
 	g.clearAllObservationTimersLocked()
+	g.primaryTargetID = ""
+	clear(g.transitions)
+	clear(g.tempExemptUntil)
 	g.targetMu.Unlock()
 
 	if conn != nil {
@@ -1296,6 +1301,15 @@ func (g *SingleTabGuard) connectAndBootstrapLocked(ctx context.Context, preferre
 		return nil, err
 	}
 	_ = ws.setDeadline(time.Time{})
+
+	// Browser context IDs belong to one Chrome process. Rediscover them on
+	// every connection, including wakeups and unexpected container restarts.
+	g.targetMu.Lock()
+	g.clearAllObservationTimersLocked()
+	g.hasDefaultContextID = false
+	g.defaultBrowserContextID = ""
+	clear(g.nonDefaultContexts)
+	g.targetMu.Unlock()
 
 	sc := newSingleTabConn(g, ws)
 

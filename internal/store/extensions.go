@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -351,7 +352,13 @@ func WriteChromeManagedPolicyMapAtomic(targetDir, filename string, policy map[st
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir chrome policy dir: %w", err)
 	}
-	_ = os.Chmod(dir, 0o755)
+	if info, err := os.Stat(dir); err != nil {
+		return fmt.Errorf("stat chrome policy dir: %w", err)
+	} else if info.Mode().Perm() != 0o755 {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			return fmt.Errorf("chmod chrome policy dir: %w", err)
+		}
+	}
 
 	payload, err := json.MarshalIndent(policy, "", "  ")
 	if err != nil {
@@ -360,8 +367,12 @@ func WriteChromeManagedPolicyMapAtomic(targetDir, filename string, policy map[st
 	payload = append(payload, '\n')
 
 	finalPath := filepath.Join(dir, filename)
-	if existing, err := os.ReadFile(finalPath); err == nil && len(existing) == len(payload) && string(existing) == string(payload) {
-		return nil
+	// The Chrome container may use a different UID. Repair stale permissions
+	// even if no policy values changed, and never follow a stale symlink.
+	if info, err := os.Lstat(finalPath); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o644 {
+		if existing, err := os.ReadFile(finalPath); err == nil && bytes.Equal(existing, payload) {
+			return nil
+		}
 	}
 
 	var rnd [8]byte

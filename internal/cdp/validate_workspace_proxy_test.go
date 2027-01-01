@@ -102,3 +102,24 @@ func TestValidateWorkspaceUpstreamProxy(t *testing.T) {
 		}
 	})
 }
+
+func TestMalformedURLErrorsDoNotEchoCredentials(t *testing.T) {
+	malformed := "http://example-user:example-secret@proxy.example:bad-port/path?token=example-token"
+	_, _, workspaceErr := ValidateWorkspaceUpstreamProxy(malformed, nil)
+	_, proxyErr := ValidateProbeProxyServer(malformed, nil)
+	_, targetErr := ValidateTargetURL(malformed, true)
+	for name, err := range map[string]error{"workspace": workspaceErr, "probe": proxyErr, "target": targetErr} {
+		if err == nil {
+			t.Fatalf("%s: missing validation error", name)
+		}
+		if name != "target" && !errors.Is(err, ErrInvalidProbeProxy) {
+			t.Errorf("%s: wrong error category", name)
+		}
+		for _, value := range []string{"example-user", "example-secret", "example-token"} {
+			if strings.Contains(err.Error(), value) {
+				t.Errorf("%s: malformed URL returned sensitive input", name)
+				break
+			}
+		}
+	}
+}

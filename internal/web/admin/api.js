@@ -1,6 +1,12 @@
 // Unified Admin API client with mandatory X-AnGe-Admin: 1 CSRF header & same-origin cookie credentials.
 import { t } from './i18n.js';
 
+// New passwords use Unicode code points, matching the store. Existing passwords remain valid for login.
+export function validNewPasswordLength(password) {
+  const length = Array.from(password).length;
+  return length >= 8 && length <= 128;
+}
+
 let unauthorizedHandler = null;
 
 export function onUnauthorized(fn) {
@@ -41,27 +47,31 @@ export async function apiFetch(path, options = {}) {
   }
 
   let resp;
+  let text;
   try {
     resp = await fetch(path, fetchOpts);
-  } catch (netErr) {
+    text = await resp.text();
+  } catch (_) {
     throw new ApiError(0, 'network_error', t('api.networkError'));
   }
 
-  let data = {};
-  const text = await resp.text();
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch (_) {
-      data = { message: text };
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {}
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    if (resp.ok) {
+      throw new ApiError(resp.status, 'invalid_response', t('api.requestFailed', { status: resp.status }));
     }
+    data = {};
   }
 
   if (!resp.ok) {
-    if (resp.status === 401 && !options.ignore401 && unauthorizedHandler) {
-      unauthorizedHandler();
-    }
     const msg = data.message || data.error || t('api.requestFailed', { status: resp.status });
+    // A password mismatch is a form validation error. The admin session remains valid.
+    if (resp.status === 401 && data.error !== 'invalid_current_password' && !options.ignore401 && unauthorizedHandler) {
+      unauthorizedHandler(msg);
+    }
     throw new ApiError(resp.status, data.error || 'http_error', msg, data);
   }
   return data;

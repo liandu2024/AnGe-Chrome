@@ -558,17 +558,18 @@ func (m *Manager) VerifyUpstream(ctx context.Context, upstream *url.URL) error {
 			return fmt.Errorf("write HTTP proxy probe: %w", err)
 		}
 		br := bufio.NewReader(io.LimitReader(conn, 16*1024))
-		statusLine, err := br.ReadString('\n')
-		if err != nil && len(statusLine) == 0 {
-			return fmt.Errorf("read HTTP proxy probe response: %w", err)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodOptions})
+		if err != nil {
+			return errors.New("invalid or incomplete HTTP proxy response")
 		}
-		statusLine = strings.TrimSpace(statusLine)
-		if !strings.HasPrefix(statusLine, "HTTP/1.") {
-			return fmt.Errorf("upstream %s did not return valid HTTP/1.x proxy response", upstream.Host)
+		// Only the response headers are needed. Do not wait for a probe body.
+		_ = conn.Close()
+		_ = resp.Body.Close()
+		if resp.ProtoMajor != 1 || resp.StatusCode < 200 || resp.StatusCode > 599 {
+			return errors.New("invalid HTTP/1.x proxy response")
 		}
-		fields := strings.Fields(statusLine)
-		if len(fields) >= 2 && fields[1] == "407" {
-			return errors.New("upstream HTTP proxy rejected credentials (407 Proxy Authentication Required)")
+		if resp.StatusCode == http.StatusProxyAuthRequired || resp.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("upstream HTTP proxy rejected credentials (%d %s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		return nil
 	default:
@@ -662,21 +663,45 @@ func (b *namespaceBridge) hotSwapOrRenewLocked(nextURL *url.URL, ttl time.Durati
 		b.expiresAt = expiresAt
 		return true, false, nil
 	}
-	b.gen++
-	nextGen := b.gen
 	b.ttl = ttl
 	b.expiresAt = expiresAt
+	return true, true, b.replaceUpstreamLocked(nextURL, allowPrivate)
+}
+
+// DisallowPrivate tightens an existing binding without renewing it. A later
+// policy relaxation must not enable private access without an explicit bind.
+func (m *Manager) DisallowPrivate(namespace string) {
+	m.mu.RLock()
+	br := m.bridges[normalizeNamespaceKey(namespace)]
+	if br == nil {
+		m.mu.RUnlock()
+		return
+	}
+	br.mu.Lock()
+	var stale []net.Conn
+	if cfg := br.upstream.Load(); !br.closed && cfg != nil && cfg.allowPrivate {
+		stale = br.replaceUpstreamLocked(cfg.url, false)
+	}
+	br.mu.Unlock()
+	m.mu.RUnlock()
+	for _, c := range stale {
+		_ = c.Close()
+	}
+}
+
+func (b *namespaceBridge) replaceUpstreamLocked(nextURL *url.URL, allowPrivate bool) []net.Conn {
+	b.gen++
 	b.upstream.Store(&upstreamConfig{
 		url:          nextURL,
 		allowPrivate: allowPrivate,
-		gen:          nextGen,
+		gen:          b.gen,
 	})
 	conns := make([]net.Conn, 0, len(b.activeConns))
 	for c := range b.activeConns {
 		conns = append(conns, c)
 	}
 	b.activeConns = make(map[net.Conn]struct{})
-	return true, true, conns
+	return conns
 }
 
 func (b *namespaceBridge) shutdown() {

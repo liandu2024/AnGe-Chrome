@@ -1,14 +1,10 @@
 package store
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -143,6 +139,7 @@ type EffectiveAppPolicy struct {
 	ImmersiveMethod           string                   `json:"immersiveMethod"`
 	ScrollbarStyle            string                   `json:"scrollbarStyle"`
 	FontFallback              string                   `json:"fontFallback"`
+	FontLatinFallback         string                   `json:"fontLatinFallback"`
 	NewTabMediaPolicy         string                   `json:"newTabMediaPolicy"`
 	AllowClientUIModeOverride bool                     `json:"allowClientUiModeOverride"`
 	HideSelkiesSidebar        bool                     `json:"hideSelkiesSidebar"`
@@ -468,62 +465,7 @@ func SummarizeAppPolicy(p AppPolicy) []string {
 // WriteChromeManagedPolicyFile atomically writes Chrome's official Linux managed policy JSON (mode 0644, dir 0755)
 // into targetDir/<filename> so Chrome's inotify watcher hot-reloads BrowserSignin / SyncDisabled / SyncTypesListDisabled within 1-2s.
 func WriteChromeManagedPolicyFile(targetDir, filename string, cfg ChromeSyncSettings) error {
-	dir := strings.TrimSpace(targetDir)
-	if dir == "" {
-		return nil
-	}
-	if strings.TrimSpace(filename) == "" {
-		filename = ChromeManagedPolicyFileName
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir chrome policy dir: %w", err)
-	}
-	_ = os.Chmod(dir, 0o755)
-
-	policy := BuildChromeManagedPolicy(cfg)
-	payload, err := json.MarshalIndent(policy, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal chrome managed policy: %w", err)
-	}
-	payload = append(payload, '\n')
-
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	tmpPath := filepath.Join(dir, "."+filename+".tmp."+hex.EncodeToString(rnd[:]))
-	finalPath := filepath.Join(dir, filename)
-
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return fmt.Errorf("create temp chrome policy file: %w", err)
-	}
-	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("write temp chrome policy file: %w", err)
-	}
-	if err := f.Chmod(0o644); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("chmod temp chrome policy file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("fsync temp chrome policy file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp chrome policy file: %w", err)
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("atomic rename chrome policy file: %w", err)
-	}
-	if df, err := os.Open(dir); err == nil {
-		_ = df.Sync()
-		_ = df.Close()
-	}
-	return nil
+	return WriteChromeManagedPolicyMapAtomic(targetDir, filename, BuildChromeManagedPolicy(cfg))
 }
 
 // GetAppPolicy returns the custom AppPolicy override for namespace if one exists.
@@ -555,6 +497,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 	baseMethod := NormalizeImmersiveMethod(base.ImmersiveMethod)
 	baseScrollbar := NormalizeScrollbarStyle(base.ScrollbarStyle)
 	baseFontFallback := NormalizeFontFallback(base.FontFallback)
+	baseFontLatinFallback := NormalizeFontLatinFallback(base.FontLatinFallback)
 	baseMediaPol := NormalizeNewTabMediaPolicy(base.NewTabMediaPolicy)
 	proxies := make([]string, len(base.AllowedProbeProxies))
 	copy(proxies, base.AllowedProbeProxies)
@@ -570,6 +513,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 			ImmersiveMethod:           baseMethod,
 			ScrollbarStyle:            baseScrollbar,
 			FontFallback:              baseFontFallback,
+			FontLatinFallback:         baseFontLatinFallback,
 			NewTabMediaPolicy:         baseMediaPol,
 			AllowClientUIModeOverride: true,
 			HideSelkiesSidebar:        base.HideSelkiesSidebar,
@@ -594,6 +538,7 @@ func (s *Store) resolveEffectivePolicyLocked(namespace string) EffectiveAppPolic
 		ImmersiveMethod:           baseMethod,
 		ScrollbarStyle:            baseScrollbar,
 		FontFallback:              baseFontFallback,
+		FontLatinFallback:         baseFontLatinFallback,
 		NewTabMediaPolicy:         baseMediaPol,
 		AllowClientUIModeOverride: true,
 		HideSelkiesSidebar:        base.HideSelkiesSidebar,
@@ -767,9 +712,7 @@ func (s *Store) UpdateAppPolicy(namespace string, policy AppPolicy, actor, ip st
 	} else {
 		detail = fmt.Sprintf("更新应用独立策略 [%s]: %s", ns, strings.Join(SummarizeAppPolicy(clean), ", "))
 	}
-	s.appendAuditLocked("APP_POLICY_UPDATE", AuditCategoryControl, act, ip, detail)
-
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveWithAuditLocked("APP_POLICY_UPDATE", AuditCategoryControl, act, ip, detail); err != nil {
 		if hadPrev {
 			s.state.AppPolicies[ns] = prevPol
 		} else {

@@ -865,3 +865,118 @@ func TestThreeGlobalDefaultsAndZeroBounceBackPersistence(t *testing.T) {
 		t.Fatalf("EnsureWorkspace(standalone).UIMode = %q, want %q", ws.UIMode, UIModeStandard)
 	}
 }
+
+func TestKeyViewExpiryCannotMutateStore(t *testing.T) {
+	s := openPersistenceStore(t, t.TempDir())
+	key, _, err := s.CreateAPIKey(CreateKeyInput{Name: "test", ExpiresInDays: 1}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	*key.ExpiresAt = 1
+	if !s.ActiveIssuer(key.ID, key.EffectiveNamespace) {
+		t.Error("changing a returned view revoked a key")
+	}
+	got, _ := s.GetAPIKeyByID(key.ID)
+	if got.Expired {
+		t.Error("key expiry mutated through shared pointer")
+	}
+}
+
+func TestKeyLifetimeBounds(t *testing.T) {
+	s := openPersistenceStore(t, t.TempDir())
+	key, _, err := s.CreateAPIKey(CreateKeyInput{Name: "test", ExpiresInDays: 30}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	days := int((1<<63-1)/(24*time.Hour)) + 1
+	if _, _, err := s.CreateAPIKey(CreateKeyInput{Name: "invalid", ExpiresInDays: days}, ""); !errors.Is(err, ErrInvalidKeyInput) {
+		t.Errorf("create accepted duration overflow: %v", err)
+	}
+	if _, err := s.UpdateAPIKey(key.ID, UpdateKeyInput{ExpiresInDays: &days}, ""); !errors.Is(err, ErrInvalidKeyInput) {
+		t.Errorf("update accepted duration overflow: %v", err)
+	}
+	if !s.ActiveIssuer(key.ID, key.EffectiveNamespace) {
+		t.Error("invalid duration disabled an existing key")
+	}
+}
+
+func TestMovingKeyKeepsSharedSourcePolicy(t *testing.T) {
+	dir := t.TempDir()
+	s := openPersistenceStore(t, dir)
+	first, _, err := s.CreateAPIKey(CreateKeyInput{Name: "first"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := first.EffectiveNamespace
+	if _, _, err := s.CreateAPIKey(CreateKeyInput{Name: "second", Namespace: ns}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.UpdateAppPolicy(ns, AppPolicy{IdleTimeoutMin: intPtr(42)}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateAPIKey(first.ID, UpdateKeyInput{Namespace: strPtr("new-app")}, ""); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := openPersistenceStore(t, dir)
+	if got := reloaded.ResolveEffectivePolicy(ns); !got.HasCustomPolicy || got.IdleTimeoutMin != 42 {
+		t.Error("moving a key stripped policy from remaining key")
+	}
+	if got := reloaded.ResolveEffectivePolicy("new-app"); !got.HasCustomPolicy || got.IdleTimeoutMin != 42 {
+		t.Error("destination did not inherit moving key's policy")
+	}
+}
+
+func TestPasswordStrengthCountsUnicodeCharacters(t *testing.T) {
+	for _, tc := range []struct {
+		password string
+		valid    bool
+	}{
+		{strings.Repeat("字", 3), false},
+		{strings.Repeat("🔒", MinPasswordLen-1), false},
+		{strings.Repeat("字", MinPasswordLen), true},
+		{strings.Repeat("🔒", MaxPasswordLen), true},
+		{strings.Repeat("字", MaxPasswordLen+1), false},
+		{strings.Repeat("a", MaxPasswordLen+1), false},
+	} {
+		if valid := validatePasswordStrength(tc.password) == nil; valid != tc.valid {
+			t.Errorf("%d characters (%d bytes) accepted=%v, want %v", len([]rune(tc.password)), len(tc.password), valid, tc.valid)
+		}
+	}
+}
+
+func TestConcurrentPasswordRotationCommitsOnce(t *testing.T) {
+	st, err := Open(Options{DataDir: t.TempDir(), FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const initial = "initial-password"
+	if _, err := st.SetupAdminPassword(initial, ""); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, next := range []string{"next-password-one", "next-password-two"} {
+		go func() {
+			<-start
+			_, err := st.ChangeAdminPassword(initial, next, "")
+			results <- err
+		}()
+	}
+	close(start)
+	var success, stale int
+	for range 2 {
+		err := <-results
+		switch {
+		case err == nil:
+			success++
+		case errors.Is(err, ErrInvalidPassword):
+			stale++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if success != 1 || stale != 1 || st.PwdVer() != 2 {
+		t.Fatalf("commits=%d stale=%d version=%d", success, stale, st.PwdVer())
+	}
+}

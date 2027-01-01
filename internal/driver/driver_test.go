@@ -90,3 +90,21 @@ func TestSelkiesAndKasmDrivers(t *testing.T) {
 		t.Fatalf("Kasm HealthCheck (self-signed TLS): %v", err)
 	}
 }
+
+func TestCDPReadyRejectsRedirect(t *testing.T) {
+	srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/version" {
+			http.Redirect(w, r, "/fallback", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"webSocketDebuggerUrl":"ws://localhost:9222/devtools/browser/1"}`))
+	}))
+	defer srv.Close()
+	drv, err := NewForEndpoint(config.DriverSelkies, srv.HostPort, srv.HostPort, "", "", srv.Listener.DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.CDPReady(context.Background()); err == nil {
+		t.Fatal("a redirected version endpoint reported readiness")
+	}
+}

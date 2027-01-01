@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -247,6 +248,7 @@ func TestSanitizeFontFilenameSecurityBoundaries(t *testing.T) {
 		".ttf",
 		"bad\x00name.ttf",
 		"bad<tag>.otf",
+		"bad\xffname.otf",
 	}
 	for _, bad := range invalid {
 		if got, err := SanitizeFontFilename(bad); err == nil {
@@ -429,9 +431,7 @@ func (r *virtualZeroTailReader) Read(p []byte) (int, error) {
 	if r.offset < int64(len(r.prefix)) {
 		n = copy(p, r.prefix[r.offset:])
 	}
-	for i := n; i < len(p); i++ {
-		p[i] = 0
-	}
+	clear(p[n:])
 	r.offset += int64(len(p))
 	return len(p), nil
 }
@@ -550,5 +550,240 @@ func TestUploadBatchRollsBackReplacementsAndInserts(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, CustomSubdir, "b.ttf")); !os.IsNotExist(err) {
 		t.Fatalf("new file was not rolled back: %v", err)
+	}
+}
+
+func buildSFNTWithOS2(magic uint32, records []syntheticNameRec, ur1, ur2, cp1 uint32) []byte {
+	nameTable := buildNameTableBytes(records)
+	var os2Table [86]byte
+	binary.BigEndian.PutUint16(os2Table[0:2], 4) // OS/2 version 4
+	binary.BigEndian.PutUint32(os2Table[42:46], ur1)
+	binary.BigEndian.PutUint32(os2Table[46:50], ur2)
+	binary.BigEndian.PutUint32(os2Table[78:82], cp1)
+
+	const headerSize = 12 + 2*16
+	os2Offset := uint32(headerSize)
+	nameOffset := os2Offset + uint32(len(os2Table))
+
+	var buf bytes.Buffer
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], magic)
+	binary.BigEndian.PutUint16(hdr[4:6], 2) // numTables = 2
+	binary.BigEndian.PutUint16(hdr[6:8], 32)
+	buf.Write(hdr[:])
+
+	var dirOS2 [16]byte
+	copy(dirOS2[0:4], "OS/2")
+	binary.BigEndian.PutUint32(dirOS2[8:12], os2Offset)
+	binary.BigEndian.PutUint32(dirOS2[12:16], uint32(len(os2Table)))
+	buf.Write(dirOS2[:])
+
+	var dirName [16]byte
+	copy(dirName[0:4], "name")
+	binary.BigEndian.PutUint32(dirName[8:12], nameOffset)
+	binary.BigEndian.PutUint32(dirName[12:16], uint32(len(nameTable)))
+	buf.Write(dirName[:])
+
+	buf.Write(os2Table[:])
+	buf.Write(nameTable)
+	return buf.Bytes()
+}
+
+func TestParseFontMetaAndInventorySeparatesCJKAndLatinFallbacks(t *testing.T) {
+	fontsDir := t.TempDir()
+	builtinDir := filepath.Join(fontsDir, BuiltinSubdir)
+	if err := os.MkdirAll(builtinDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(builtin): %v", err)
+	}
+
+	// Built-in InterVariable.ttf declares "Inter Variable" with Latin-only OS/2 flags
+	interVar := buildSFNTWithOS2(sfntMagicTrueType, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "Inter Variable"},
+	}, 1<<0, 0, 1<<0)
+	if err := os.WriteFile(filepath.Join(builtinDir, "InterVariable.ttf"), interVar, 0o644); err != nil {
+		t.Fatalf("write InterVariable.ttf: %v", err)
+	}
+
+	// Custom Latin-only font detected via OS/2 (Roboto)
+	robotoBytes := buildSFNTWithOS2(sfntMagicTrueType, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "Roboto"},
+	}, 1<<0, 0, 1<<0)
+	robotoMeta, err := ParseFontMeta(bytes.NewReader(robotoBytes))
+	if err != nil {
+		t.Fatalf("ParseFontMeta(Roboto): %v", err)
+	}
+	if !robotoMeta.HasOS2 || !robotoMeta.SupportsLatin || robotoMeta.SupportsCJK {
+		t.Fatalf("unexpected Roboto meta: %+v", robotoMeta)
+	}
+	if _, err := SaveCustomFont(fontsDir, "Roboto.ttf", bytes.NewReader(robotoBytes), MaxFontFileBytes); err != nil {
+		t.Fatalf("SaveCustomFont(Roboto.ttf): %v", err)
+	}
+
+	// Custom CJK font detected via OS/2 CJK Unified Ideographs bit (LXGW WenKai)
+	lxgwBytes := buildSFNTWithOS2(sfntMagicTrueType, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "LXGW WenKai"},
+	}, 1<<0, 1<<27, (1<<0)|(1<<18))
+	lxgwMeta, err := ParseFontMeta(bytes.NewReader(lxgwBytes))
+	if err != nil {
+		t.Fatalf("ParseFontMeta(LXGW WenKai): %v", err)
+	}
+	if !lxgwMeta.HasOS2 || !lxgwMeta.SupportsLatin || !lxgwMeta.SupportsCJK {
+		t.Fatalf("unexpected LXGW WenKai meta: %+v", lxgwMeta)
+	}
+	if _, err := SaveCustomFont(fontsDir, "LXGWWenKai.ttf", bytes.NewReader(lxgwBytes), MaxFontFileBytes); err != nil {
+		t.Fatalf("SaveCustomFont(LXGWWenKai.ttf): %v", err)
+	}
+
+	// Custom known proprietary Latin font without OS/2 table (SF Pro)
+	sfProBytes := buildMinimalSFNT(sfntMagicTrueType, []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: "SF Pro"},
+	})
+	if _, err := SaveCustomFont(fontsDir, "SF-Pro.ttf", bytes.NewReader(sfProBytes), MaxFontFileBytes); err != nil {
+		t.Fatalf("SaveCustomFont(SF-Pro.ttf): %v", err)
+	}
+
+	inv := ScanInventory(fontsDir)
+
+	cjkSet := make(map[string]bool, len(inv.AvailableFallbacks))
+	for _, f := range inv.AvailableFallbacks {
+		cjkSet[f] = true
+	}
+	latinSet := make(map[string]bool, len(inv.AvailableLatinFallbacks))
+	for _, f := range inv.AvailableLatinFallbacks {
+		latinSet[f] = true
+	}
+
+	// CJK fallback list must contain baseline + LXGW WenKai, and exclude pure-Latin fonts
+	for _, wantCJK := range []string{"HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "LXGW WenKai"} {
+		if !cjkSet[wantCJK] {
+			t.Fatalf("AvailableFallbacks %v missing %q", inv.AvailableFallbacks, wantCJK)
+		}
+	}
+	for _, forbidCJK := range []string{"Inter", "Inter Variable", "Liberation Sans", "Roboto", "SF Pro"} {
+		if cjkSet[forbidCJK] {
+			t.Fatalf("pure-Latin font %q must not pollute AvailableFallbacks: %v", forbidCJK, inv.AvailableFallbacks)
+		}
+	}
+
+	// Latin fallback list must contain Inter (deduped vs Inter Variable), Liberation Sans, Roboto, SF Pro, and exclude CJK fonts
+	for _, wantLatin := range []string{"Inter", "Liberation Sans", "Roboto", "SF Pro"} {
+		if !latinSet[wantLatin] {
+			t.Fatalf("AvailableLatinFallbacks %v missing %q", inv.AvailableLatinFallbacks, wantLatin)
+		}
+	}
+	if latinSet["Inter Variable"] {
+		t.Fatalf("Inter Variable must be deduplicated under Inter in AvailableLatinFallbacks: %v", inv.AvailableLatinFallbacks)
+	}
+	for _, forbidLatin := range []string{"HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "LXGW WenKai"} {
+		if latinSet[forbidLatin] {
+			t.Fatalf("CJK font %q must not pollute AvailableLatinFallbacks: %v", forbidLatin, inv.AvailableLatinFallbacks)
+		}
+	}
+}
+
+func TestInventoryClassifiesMixedCollectionByFamily(t *testing.T) {
+	// A collection can package unrelated Latin and CJK faces. All table offsets
+	// in the individual SFNT directories are relative to the start of the TTC.
+	collection := make([]byte, 20)
+	copy(collection, "ttcf")
+	binary.BigEndian.PutUint16(collection[4:], 1)
+	binary.BigEndian.PutUint32(collection[8:], 2)
+	for i, face := range []struct {
+		name string
+		ur2  uint32
+	}{{"Book Latin", 0}, {"Book Han", 1 << 27}} {
+		font := buildSFNTWithOS2(sfntMagicTrueType, []syntheticNameRec{
+			{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: face.name},
+		}, 1, face.ur2, 0)
+		base := uint32(len(collection))
+		binary.BigEndian.PutUint32(collection[12+4*i:], base)
+		for _, at := range []int{20, 36} {
+			binary.BigEndian.PutUint32(font[at:], base+binary.BigEndian.Uint32(font[at:]))
+		}
+		collection = append(collection, font...)
+	}
+	dir := t.TempDir()
+	if _, err := SaveCustomFont(dir, "mixed.ttc", bytes.NewReader(collection), MaxFontFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	inv := ScanInventory(dir)
+	if !slices.Contains(inv.AvailableLatinFallbacks, "Book Latin") || slices.Contains(inv.AvailableFallbacks, "Book Latin") ||
+		!slices.Contains(inv.AvailableFallbacks, "Book Han") || slices.Contains(inv.AvailableLatinFallbacks, "Book Han") {
+		t.Fatalf("mixed TTC: Latin %q, CJK %q", inv.AvailableLatinFallbacks, inv.AvailableFallbacks)
+	}
+}
+
+func TestInventoryOmitsUnselectableFontFamilies(t *testing.T) {
+	dir := t.TempDir()
+	longCJK := strings.Repeat("字", 81)
+	longLatin := strings.Repeat("A", 81)
+	for name, family := range map[string]string{"latin.ttf": longLatin, "han.ttf": longCJK} {
+		data := buildSFNTWithOS2(sfntMagicTrueType, []syntheticNameRec{
+			{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: family},
+		}, 1, 0, 0)
+		if _, err := SaveCustomFont(dir, name, bytes.NewReader(data), MaxFontFileBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inv := ScanInventory(dir)
+	if inv.CustomFileCount != 2 || slices.Contains(inv.AvailableFallbacks, longCJK) || slices.Contains(inv.AvailableLatinFallbacks, longLatin) {
+		t.Fatalf("unselectable family in fallback options: %q / %q", inv.AvailableFallbacks, inv.AvailableLatinFallbacks)
+	}
+}
+
+func TestCustomFontDirectoryCannotAliasBuiltin(t *testing.T) {
+	dir := t.TempDir()
+	builtin := filepath.Join(dir, BuiltinSubdir)
+	if err := os.Mkdir(builtin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(builtin, filepath.Join(dir, CustomSubdir)); err != nil {
+		t.Fatal(err)
+	}
+	font := buildMockValidSFNTFont("OTTO", "Existing", 16)
+	path := filepath.Join(builtin, "original.otf")
+	if err := os.WriteFile(path, font, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if inv := ScanInventory(dir); inv.Writable || len(inv.CustomFiles) != 0 {
+		t.Errorf("builtin directory treated as writable custom directory: %v", inv.CustomFiles)
+	}
+	if b, err := NewUploadBatch(dir); err == nil {
+		_ = b.Close()
+		t.Error("batch upload allowed through custom directory symlink")
+	}
+	if _, err := SaveCustomFont(dir, "new.otf", bytes.NewReader(font), MaxFontFileBytes); err == nil {
+		t.Error("direct upload allowed through custom directory symlink")
+	}
+	if err := DeleteCustomFont(dir, "original.otf"); err == nil {
+		t.Error("deletion allowed through custom directory symlink")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, font) {
+		t.Errorf("builtin font changed: %v", err)
+	}
+}
+
+func TestInventoryCombinesCoverageForWeightsAndKeepsExactFileNames(t *testing.T) {
+	dir := t.TempDir()
+	const family = "Mixed Coverage"
+	for name, coverage := range map[string]uint32{"Regular.otf": 0, "Bold.otf": 1 << 27} {
+		data := buildSFNTWithOS2(sfntMagicOTTO, []syntheticNameRec{
+			{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, value: family},
+		}, 1, coverage, 0)
+		if _, err := SaveCustomFont(dir, name, bytes.NewReader(data), MaxFontFileBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Deletion normalizes surrounding spaces. Never offer a different file
+	// under a name that would delete the real Regular.otf instead.
+	if err := os.WriteFile(filepath.Join(dir, CustomSubdir, " Regular.otf"), buildMockValidSFNTFont("OTTO", "Space", 16), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inv := ScanInventory(dir)
+	if inv.CustomFileCount != 2 {
+		t.Errorf("inventory included ambiguous filename: %v", inv.CustomFiles)
+	}
+	if !slices.Contains(inv.AvailableFallbacks, family) || slices.Contains(inv.AvailableLatinFallbacks, family) {
+		t.Errorf("same family in conflicting lists: %q, %q", inv.AvailableFallbacks, inv.AvailableLatinFallbacks)
 	}
 }

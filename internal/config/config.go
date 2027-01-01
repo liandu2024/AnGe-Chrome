@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -428,8 +429,8 @@ func (c *Config) Validate() error {
 	if c.WakingTimeout <= 0 {
 		return errors.New("ANGE_CHROME_WAKING_TIMEOUT must be > 0")
 	}
-	if c.SessionTTL <= 0 {
-		return errors.New("ANGE_CHROME_SESSION_TTL must be > 0")
+	if c.SessionTTL < time.Second {
+		return errors.New("ANGE_CHROME_SESSION_TTL must be at least 1s")
 	}
 	if c.KeepAliveMaxMin <= 0 {
 		return errors.New("ANGE_CHROME_KEEPALIVE_MAX_MIN must be > 0")
@@ -454,34 +455,33 @@ func ParseByteSize(raw string) (int64, error) {
 	if s == "" {
 		return 0, errors.New("empty size")
 	}
-	var mult float64 = 1
-	switch {
-	case strings.HasSuffix(s, "gib"), strings.HasSuffix(s, "gb"):
-		mult = 1024 * 1024 * 1024
-		s = strings.TrimRight(s, "gib")
-	case strings.HasSuffix(s, "g"):
-		mult = 1024 * 1024 * 1024
-		s = strings.TrimSuffix(s, "g")
-	case strings.HasSuffix(s, "mib"), strings.HasSuffix(s, "mb"):
-		mult = 1024 * 1024
-		s = strings.TrimRight(s, "mib")
-	case strings.HasSuffix(s, "m"):
-		mult = 1024 * 1024
-		s = strings.TrimSuffix(s, "m")
-	case strings.HasSuffix(s, "kib"), strings.HasSuffix(s, "kb"):
-		mult = 1024
-		s = strings.TrimRight(s, "kib")
-	case strings.HasSuffix(s, "k"):
-		mult = 1024
-		s = strings.TrimSuffix(s, "k")
-	case strings.HasSuffix(s, "b"):
-		s = strings.TrimSuffix(s, "b")
+	var mult int64 = 1
+	for _, unit := range []struct {
+		suffix string
+		scale  int64
+	}{
+		{"gib", 1 << 30}, {"gb", 1 << 30}, {"g", 1 << 30},
+		{"mib", 1 << 20}, {"mb", 1 << 20}, {"m", 1 << 20},
+		{"kib", 1 << 10}, {"kb", 1 << 10}, {"k", 1 << 10}, {"b", 1},
+	} {
+		if n, ok := strings.CutSuffix(s, unit.suffix); ok {
+			s, mult = strings.TrimSpace(n), unit.scale
+			break
+		}
 	}
-	val, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil || val <= 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+	// Preserve exact integer limits, including values larger than 2^53.
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n <= 0 || n > math.MaxInt64/mult {
+			return 0, fmt.Errorf("invalid byte size %q", raw)
+		}
+		return n * mult, nil
+	}
+	val, err := strconv.ParseFloat(s, 64)
+	size := math.Round(val * float64(mult))
+	if err != nil || math.IsNaN(size) || size < 1 || size >= 1<<63 {
 		return 0, fmt.Errorf("invalid byte size %q", raw)
 	}
-	return int64(math.Round(val * mult)), nil
+	return int64(size), nil
 }
 
 // ParseOptionalByteSize parses a Docker byte size like ParseByteSize while also allowing explicit zero
@@ -510,7 +510,11 @@ func ParseNanoCPUs(raw string) (int64, error) {
 	if val == 0 {
 		return 0, nil
 	}
-	return int64(math.Round(val * 1e9)), nil
+	nano := int64(math.Round(val * 1e9))
+	if nano == 0 {
+		return 0, fmt.Errorf("CPU limit %q rounds to zero", raw)
+	}
+	return nano, nil
 }
 
 // ValidatePBKDF2HashFormat verifies pbkdf2_sha256$<iter>$<salt_b64>$<hash_b64>.
@@ -596,4 +600,25 @@ func parseCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+// EffectiveFontsDir returns the same mount or fallback directory for both
+// startup synchronization and admin font operations.
+func (cfg *Config) EffectiveFontsDir() string {
+	if cfg == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(cfg.FontsDir)
+	if raw != "" && raw != DefaultFontsDir {
+		return raw
+	}
+	if raw == DefaultFontsDir {
+		if fi, err := os.Stat(raw); err == nil && fi.IsDir() {
+			return raw
+		}
+	}
+	if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+		return filepath.Join(dataDir, "fonts")
+	}
+	return raw
 }

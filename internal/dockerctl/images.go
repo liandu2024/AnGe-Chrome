@@ -293,7 +293,7 @@ func (c *Client) PullImage(ctx context.Context, imageRef string, onProgress func
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 32*1024), 512*1024)
-	lastStatus := "Pulling image"
+	completionStatus := ""
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -313,7 +313,7 @@ func (c *Client) PullImage(ctx context.Context, imageRef string, onProgress func
 			} `json:"progressDetail"`
 		}
 		if jErr := json.Unmarshal([]byte(line), &evt); jErr != nil {
-			continue
+			return fmt.Errorf("docker pull %q decode stream: %w", imageRef, jErr)
 		}
 		errMsg := strings.TrimSpace(evt.ErrorDetail.Message)
 		if errMsg == "" {
@@ -324,9 +324,6 @@ func (c *Client) PullImage(ctx context.Context, imageRef string, onProgress func
 		}
 
 		status := strings.TrimSpace(evt.Status)
-		if status != "" {
-			lastStatus = status
-		}
 		layerID := strings.TrimSpace(evt.ID)
 		if layerID != "" {
 			ls, ok := layers[layerID]
@@ -365,8 +362,9 @@ func (c *Client) PullImage(ctx context.Context, imageRef string, onProgress func
 		pct := calcPercent()
 		lowAll := strings.ToLower(status)
 		if strings.HasPrefix(lowAll, "status: downloaded newer image") || strings.HasPrefix(lowAll, "status: image is up to date") {
-			pct = 100
-			maxPct = 100
+			// Report completion only after EOF, in case a later event fails.
+			completionStatus = status
+			continue
 		}
 
 		if onProgress != nil {
@@ -383,9 +381,12 @@ func (c *Client) PullImage(ctx context.Context, imageRef string, onProgress func
 	if sErr := scanner.Err(); sErr != nil {
 		return fmt.Errorf("docker pull %q read stream: %w", imageRef, sErr)
 	}
-	if onProgress != nil && maxPct < 100 {
+	if completionStatus == "" {
+		return fmt.Errorf("docker pull %q ended without a completion status: %w", imageRef, io.ErrUnexpectedEOF)
+	}
+	if onProgress != nil {
 		onProgress(PullProgress{
-			Status:  lastStatus,
+			Status:  completionStatus,
 			Percent: 100,
 		})
 	}

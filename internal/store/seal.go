@@ -121,32 +121,22 @@ func LoadOrCreateSealer(dataDir string) (*Sealer, error) {
 	encoded := sealFilePrefix + base64.RawURLEncoding.EncodeToString(mk[:]) + "\n"
 
 	// Create exclusively so concurrent startups or existing files can never be overwritten.
-	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err := writeStoreFile(keyPath, []byte(encoded), true); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return loadExistingSealer(keyPath)
 		}
 		return nil, wrapDataDirErr(dataDir, err)
 	}
-	if _, wErr := f.WriteString(encoded); wErr != nil {
-		_ = f.Close()
-		_ = os.Remove(keyPath)
-		return nil, fmt.Errorf("write seal.key: %w", wErr)
-	}
-	if sErr := f.Sync(); sErr != nil {
-		_ = f.Close()
-		_ = os.Remove(keyPath)
-		return nil, fmt.Errorf("fsync seal.key: %w", sErr)
-	}
-	if cErr := f.Close(); cErr != nil {
-		return nil, fmt.Errorf("close seal.key: %w", cErr)
-	}
-	syncDirBestEffort(dataDir)
 	return NewSealerFromKey(mk[:])
 }
 
 func loadExistingSealer(keyPath string) (*Sealer, error) {
-	raw, err := os.ReadFile(keyPath)
+	raw, err := readStartupFile(keyPath, func(data []byte) bool {
+		if len(data) == sealKeyBytes && !strings.HasPrefix(string(data), sealFilePrefix) {
+			return true
+		}
+		return len(data) >= len(sealFilePrefix)+base64.RawURLEncoding.EncodedLen(sealKeyBytes)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: read %s: %v", ErrSealKeyCorrupt, keyPath, err)
 	}

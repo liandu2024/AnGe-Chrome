@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -37,10 +36,10 @@ type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, 
 // wsConn is a pure-stdlib RFC 6455 WebSocket client supporting 16-bit/64-bit frames,
 // fragmented continuation reassembly, automatic Ping/Pong replies, and 16 MiB OOM protection.
 type wsConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
-	maxMsg  uint64
+	conn      net.Conn
+	br        *bufio.Reader
+	writeGate chan struct{}
+	maxMsg    uint64
 }
 
 func dialWS(ctx context.Context, rawWSURL string, dialFn DialContextFunc) (*wsConn, error) {
@@ -85,6 +84,10 @@ func dialWSWithTarget(ctx context.Context, rawWSURL, dialAddrOverride, hostHeade
 		return nil, fmt.Errorf("cdp ws dial failed: %w", err)
 	}
 
+	// The dialer only observes ctx until it returns the TCP connection.
+	// Stop watching before handing the socket to a persistent controller.
+	cancelHandshake := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer cancelHandshake()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {
@@ -104,6 +107,9 @@ func dialWSWithTarget(ctx context.Context, rawWSURL, dialAddrOverride, hostHeade
 	)
 	if _, err := io.WriteString(conn, reqLines); err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("cdp ws write handshake: %w", err)
 	}
 
@@ -111,11 +117,14 @@ func dialWSWithTarget(ctx context.Context, rawWSURL, dialAddrOverride, hostHeade
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("cdp ws read handshake: %w", err)
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		_ = resp.Body.Close()
 		_ = conn.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("cdp ws handshake status %d", resp.StatusCode)
 	}
 	expectedAccept := computeWSAccept(secKey)
@@ -124,10 +133,15 @@ func dialWSWithTarget(ctx context.Context, rawWSURL, dialAddrOverride, hostHeade
 		return nil, errors.New("cdp ws invalid Sec-WebSocket-Accept")
 	}
 
+	if !cancelHandshake() {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	return &wsConn{
-		conn:   conn,
-		br:     br,
-		maxMsg: MaxWSMessageBytes,
+		writeGate: make(chan struct{}, 1),
+		conn:      conn,
+		br:        br,
+		maxMsg:    MaxWSMessageBytes,
 	}, nil
 }
 
@@ -152,8 +166,30 @@ func (w *wsConn) setReadDeadline(t time.Time) error {
 
 // writeFrame writes a client-to-server masked WebSocket frame (RFC 6455 Section 5.2).
 func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
+	ctx := context.Background()
+	if opcode == 0x8 || opcode == 0xA {
+		timeout := 100 * time.Millisecond
+		if opcode == 0xA {
+			timeout = 500 * time.Millisecond
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return w.writeFrameContext(ctx, opcode, payload)
+}
+
+func (w *wsConn) writeFrameContext(ctx context.Context, opcode byte, payload []byte) error {
+	// A queued, canceled RPC must leave the writer and unrelated RPCs alone.
+	select {
+	case w.writeGate <- struct{}{}:
+		defer func() { <-w.writeGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var header [14]byte
 	header[0] = 0x80 | (opcode & 0x0F)
@@ -185,7 +221,13 @@ func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
 	for i := 0; i < n; i++ {
 		frame[hdrLen+i] = payload[i] ^ mask[i%4]
 	}
+	// A canceled write may leave a partial frame. Close the socket to interrupt
+	// Write and let the owning controller recover instead of reusing the stream.
+	stop := context.AfterFunc(ctx, func() { _ = w.conn.Close() })
 	_, err := w.conn.Write(frame)
+	if !stop() {
+		return ctx.Err()
+	}
 	return err
 }
 
@@ -265,9 +307,9 @@ func (w *wsConn) readTextMessage() ([]byte, error) {
 		case 0x8: // Close
 			return nil, io.EOF
 		case 0x9: // Ping -> reply Pong preserving payload with bounded write deadline
-			_ = w.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-			_ = w.writeFrame(0xA, payload)
-			_ = w.conn.SetWriteDeadline(time.Time{})
+			if err := w.writeFrame(0xA, payload); err != nil {
+				return nil, err
+			}
 			continue
 		case 0xA: // Pong
 			continue

@@ -67,7 +67,7 @@ func main() {
 	}
 
 	if !cfg.Stateless {
-		if effectiveFontsDir := resolveEffectiveFontsDir(cfg); effectiveFontsDir != "" {
+		if effectiveFontsDir := cfg.EffectiveFontsDir(); effectiveFontsDir != "" {
 			if syncRes, syncErr := fonts.SyncBundledBuiltinFonts(cfg.BundledFontsDir, effectiveFontsDir); syncErr != nil {
 				logger.Printf("bundled builtin fonts sync warning (%s -> %s, fix host permissions with: chown -R 65534:65534 <host-fonts-dir>): %v",
 					cfg.BundledFontsDir, effectiveFontsDir, syncErr)
@@ -253,23 +253,4 @@ func runHashPassword(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println(hash)
-}
-
-func resolveEffectiveFontsDir(cfg *config.Config) string {
-	if cfg == nil {
-		return ""
-	}
-	raw := strings.TrimSpace(cfg.FontsDir)
-	if raw != "" && raw != config.DefaultFontsDir {
-		return raw
-	}
-	if raw == config.DefaultFontsDir {
-		if fi, err := os.Stat(raw); err == nil && fi.IsDir() {
-			return raw
-		}
-	}
-	if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
-		return filepath.Join(dataDir, "fonts")
-	}
-	return raw
 }

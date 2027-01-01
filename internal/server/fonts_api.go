@@ -4,37 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"ange-chrome/internal/auth"
-	"ange-chrome/internal/config"
 	"ange-chrome/internal/fonts"
 	"ange-chrome/internal/store"
 )
 
 const maxFontsUploadPartsPerRequest = 16
-
-func (s *Server) effectiveFontsDir() string {
-	if s.cfg == nil {
-		return ""
-	}
-	raw := strings.TrimSpace(s.cfg.FontsDir)
-	if raw != "" && raw != config.DefaultFontsDir {
-		return raw
-	}
-	if raw == config.DefaultFontsDir {
-		if fi, err := os.Stat(raw); err == nil && fi.IsDir() {
-			return raw
-		}
-	}
-	if dataDir := strings.TrimSpace(s.cfg.DataDir); dataDir != "" {
-		return filepath.Join(dataDir, "fonts")
-	}
-	return raw
-}
 
 func (s *Server) handleAdminFonts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -43,31 +22,59 @@ func (s *Server) handleAdminFonts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fontsDir := s.effectiveFontsDir()
+	fontsDir := s.cfg.EffectiveFontsDir()
 	s.fontsMu.Lock()
 	inv := fonts.ScanInventory(fontsDir)
 	rt := s.store.GetSettings()
 	s.fontsMu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                 true,
-		"fontsDir":           inv.FontsDir,
-		"writable":           inv.Writable,
-		"stateless":          s.store.Stateless(),
-		"fingerprint":        inv.Fingerprint,
-		"builtinReadyCount":  inv.BuiltinReadyCount,
-		"builtinTotalCount":  inv.BuiltinTotalCount,
-		"customFileCount":    inv.CustomFileCount,
-		"builtin":            inv.Builtin,
-		"proprietaryRefs":    inv.ProprietaryRefs,
-		"customFiles":        inv.CustomFiles,
-		"availableFallbacks": inv.AvailableFallbacks,
-		"fontFallback":       store.NormalizeFontFallback(rt.FontFallback),
-		"scrollbarStyle":     store.NormalizeScrollbarStyle(rt.ScrollbarStyle),
-		"fontRevision":       rt.FontRevision,
-		"maxFileBytes":       fonts.MaxFontFileBytes,
-		"inventory":          inv,
+		"ok":                      true,
+		"fontsDir":                inv.FontsDir,
+		"writable":                inv.Writable,
+		"stateless":               s.store.Stateless(),
+		"fingerprint":             inv.Fingerprint,
+		"builtinReadyCount":       inv.BuiltinReadyCount,
+		"builtinTotalCount":       inv.BuiltinTotalCount,
+		"customFileCount":         inv.CustomFileCount,
+		"builtin":                 inv.Builtin,
+		"proprietaryRefs":         inv.ProprietaryRefs,
+		"customFiles":             inv.CustomFiles,
+		"availableFallbacks":      inv.AvailableFallbacks,
+		"availableLatinFallbacks": inv.AvailableLatinFallbacks,
+		"fontFallback":            store.NormalizeFontFallback(rt.FontFallback),
+		"fontLatinFallback":       store.NormalizeFontLatinFallback(rt.FontLatinFallback),
+		"scrollbarStyle":          store.NormalizeScrollbarStyle(rt.ScrollbarStyle),
+		"fontRevision":            rt.FontRevision,
+		"maxFileBytes":            fonts.MaxFontFileBytes,
+		"inventory":               inv,
 	})
+}
+
+// Both deletion and replacing a file on upload can remove a selected family.
+// Compare against the settings before the revision was saved for either action.
+type fontChange struct {
+	inventory                         fonts.Inventory
+	settings                          store.RuntimeSettings
+	fallbackReset, latinFallbackReset bool
+}
+
+func (s *Server) saveFontChange(change *fontChange, dir, action, ip, detail string) error {
+	change.inventory = fonts.ScanInventory(dir)
+	prev := s.store.GetSettings()
+	saved, err := s.store.BumpFontRevisionWithFallbacks(
+		store.DefaultFontFallback,
+		change.inventory.AvailableFallbacks,
+		change.inventory.AvailableLatinFallbacks,
+		action, ip, detail,
+	)
+	if err != nil {
+		return err
+	}
+	change.settings = saved
+	change.fallbackReset = store.NormalizeFontFallback(prev.FontFallback) != saved.FontFallback
+	change.latinFallbackReset = store.NormalizeFontLatinFallback(prev.FontLatinFallback) != saved.FontLatinFallback
+	return nil
 }
 
 func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +91,7 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	fontsDir := s.effectiveFontsDir()
+	fontsDir := s.cfg.EffectiveFontsDir()
 	if strings.TrimSpace(fontsDir) == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error":   "fonts_dir_unconfigured",
@@ -133,7 +140,14 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		rawFileName := strings.TrimSpace(part.FileName())
+		// Part.FileName strips directory components. Validate the original name
+		// so "subdir/current.ttf" cannot silently replace "current.ttf".
+		_, params, dispositionErr := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+		if dispositionErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_multipart", "message": "无效的上传字段"})
+			return
+		}
+		rawFileName := strings.TrimSpace(params["filename"])
 		if rawFileName == "" {
 			_, _ = io.Copy(io.Discard, io.LimitReader(part, 4096))
 			_ = part.Close()
@@ -192,7 +206,7 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var inv fonts.Inventory
+	var change fontChange
 	ip := auth.ClientIP(r, s.cfg.TrustProxy)
 
 	fileNames := make([]string, 0, len(uploaded))
@@ -209,15 +223,11 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	detail := fmt.Sprintf("上传自备字体 %s（识别族名: %s）", strings.Join(fileNames, ", "), strings.Join(familyNames, ", "))
-	var savedSettings store.RuntimeSettings
 	errorCode := "font_save_failed"
 	s.fontsMu.Lock()
 	err = batch.Commit(func() error {
 		errorCode = "font_revision_update_failed"
-		inv = fonts.ScanInventory(fontsDir)
-		var saveErr error
-		savedSettings, saveErr = s.store.BumpFontRevision(store.DefaultFontFallback, inv.AvailableFallbacks, "font_uploaded", ip, detail)
-		return saveErr
+		return s.saveFontChange(&change, fontsDir, "font_uploaded", ip, detail)
 	})
 	s.fontsMu.Unlock()
 	if err != nil {
@@ -241,8 +251,10 @@ func (s *Server) handleAdminFontsUpload(w http.ResponseWriter, r *http.Request) 
 		"ok":                  true,
 		"file":                uploaded[0],
 		"uploaded":            uploaded,
-		"inventory":           inv,
-		"settings":            savedSettings,
+		"fallbackReset":       change.fallbackReset,
+		"latinFallbackReset":  change.latinFallbackReset,
+		"inventory":           change.inventory,
+		"settings":            change.settings,
 		"reconciledIdleCount": reconciledIdle,
 		"activeAffectedCount": activeAffected,
 	})
@@ -262,7 +274,7 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	fontsDir := s.effectiveFontsDir()
+	fontsDir := s.cfg.EffectiveFontsDir()
 	if strings.TrimSpace(fontsDir) == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error":   "fonts_dir_unconfigured",
@@ -299,9 +311,16 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	var change fontChange
+	ip := auth.ClientIP(r, s.cfg.TrustProxy)
+	errorCode := "font_delete_failed"
 	s.fontsMu.Lock()
-	if err := fonts.DeleteCustomFont(fontsDir, targetName); err != nil {
-		s.fontsMu.Unlock()
+	err := fonts.DeleteCustomFontWithRevision(fontsDir, targetName, func() error {
+		errorCode = "font_revision_update_failed"
+		return s.saveFontChange(&change, fontsDir, "font_deleted", ip, fmt.Sprintf("删除自备字体 %s", targetName))
+	})
+	s.fontsMu.Unlock()
+	if err != nil {
 		switch {
 		case errors.Is(err, fonts.ErrInvalidFontFilename):
 			writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -315,38 +334,13 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 			})
 		default:
 			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"error":   "font_delete_failed",
+				"error":   errorCode,
 				"message": err.Error(),
 			})
 		}
 		return
 	}
 
-	inv := fonts.ScanInventory(fontsDir)
-	prevFallback := store.NormalizeFontFallback(s.store.GetSettings().FontFallback)
-	ip := auth.ClientIP(r, s.cfg.TrustProxy)
-	cleanName, _ := fonts.SanitizeFontFilename(targetName)
-	if cleanName == "" {
-		cleanName = targetName
-	}
-
-	savedSettings, err := s.store.BumpFontRevision(
-		store.DefaultFontFallback,
-		inv.AvailableFallbacks,
-		"font_deleted",
-		ip,
-		fmt.Sprintf("删除自备字体 %s", cleanName),
-	)
-	s.fontsMu.Unlock()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"error":   "font_revision_update_failed",
-			"message": err.Error(),
-		})
-		return
-	}
-
-	fallbackReset := prevFallback != store.NormalizeFontFallback(savedSettings.FontFallback)
 	reconciledIdle, activeAffected := 0, 0
 	if s.pool != nil {
 		reconciledIdle, activeAffected = s.pool.ReconcileRuntimeContainersForNamespaces(r.Context())
@@ -354,10 +348,11 @@ func (s *Server) handleAdminFontsCustomDelete(w http.ResponseWriter, r *http.Req
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
-		"deleted":             cleanName,
-		"fallbackReset":       fallbackReset,
-		"inventory":           inv,
-		"settings":            savedSettings,
+		"deleted":             targetName,
+		"fallbackReset":       change.fallbackReset,
+		"latinFallbackReset":  change.latinFallbackReset,
+		"inventory":           change.inventory,
+		"settings":            change.settings,
 		"reconciledIdleCount": reconciledIdle,
 		"activeAffectedCount": activeAffected,
 	})

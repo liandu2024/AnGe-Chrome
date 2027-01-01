@@ -1233,6 +1233,7 @@ func TestPulseAudioLowLatencyAnchorDaemonEventSubscribeFlockAndSigterm(t *testin
 
 	subStartedFile := filepath.Join(tmpDir, "subscribe.started")
 	subTriggerFile := filepath.Join(tmpDir, "subscribe.trigger")
+	subStoppedFile := filepath.Join(tmpDir, "subscribe.stopped")
 	pacatLogFile := filepath.Join(tmpDir, "pacat.jsonl")
 	pacatExitedFile := filepath.Join(tmpDir, "pacat.exited")
 	lockFile := filepath.Join(tmpDir, "anchor.lock")
@@ -1250,6 +1251,11 @@ if args == ["list", "sinks", "short"]:
             sys.stdout.write(f.read())
     sys.exit(0)
 if args == ["subscribe"]:
+    def on_sub_stop(*_):
+        with open(os.environ["FAKE_SUB_STOPPED"], "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_sub_stop)
     with open(os.environ["FAKE_SUB_STARTED"], "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     trig = os.environ["FAKE_SUB_TRIGGER"]
@@ -1299,24 +1305,39 @@ while True:
 		"FAKE_SINKS_FILE="+sinksFile,
 		"FAKE_SUB_STARTED="+subStartedFile,
 		"FAKE_SUB_TRIGGER="+subTriggerFile,
+		"FAKE_SUB_STOPPED="+subStoppedFile,
 		"FAKE_PACAT_LOG="+pacatLogFile,
 		"FAKE_PACAT_EXITED="+pacatExitedFile,
 	)
 
 	cmd1 := exec.Command(pyPath, anchorPyPath)
 	cmd1.Env = daemonEnv
-	var stderr1 bytes.Buffer
-	cmd1.Stderr = &stderr1
+	stderrFile, err := os.Create(filepath.Join(tmpDir, "daemon.stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stderrFile.Close() })
+	daemonStderr := func() string {
+		b, _ := os.ReadFile(stderrFile.Name())
+		return string(b)
+	}
+	cmd1.Stderr = stderrFile
 	if err := cmd1.Start(); err != nil {
 		t.Fatalf("Start daemon #1: %v", err)
 	}
 	cmd1Done := make(chan error, 1)
 	go func() {
 		cmd1Done <- cmd1.Wait()
+		close(cmd1Done)
 	}()
 	t.Cleanup(func() {
-		if cmd1.Process != nil {
+		// Let the daemon reap its child even if a test assertion failed.
+		_ = cmd1.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-cmd1Done:
+		case <-time.After(3 * time.Second):
 			_ = cmd1.Process.Kill()
+			<-cmd1Done
 		}
 	})
 
@@ -1329,12 +1350,13 @@ while True:
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for %s (daemon stderr=%s)", p, stderr1.String())
+		t.Fatalf("timed out waiting for %s (daemon stderr=%s)", p, daemonStderr())
 		return nil
 	}
 
 	// Verify initial state without "output" sink enters `pactl subscribe` without launching pacat.
-	_ = waitFile(subStartedFile, 3*time.Second)
+	// A cold test run starts the daemon and two Python pactl fixtures before subscription.
+	subPID := waitFile(subStartedFile, 15*time.Second)
 	if _, statErr := os.Stat(pacatLogFile); statErr == nil {
 		t.Fatal("pacat must NOT start before output sink exists")
 	}
@@ -1348,8 +1370,12 @@ while True:
 		t.Fatalf("WriteFile subTriggerFile: %v", err)
 	}
 
-	// Verify daemon wakes immediately and spawns pacat with exact low-latency arguments.
-	logBytes := waitFile(pacatLogFile, 3*time.Second)
+	// Check event handling before the three-second polling fallback. The two
+	// subsequent Python fixture launches are independent of event latency.
+	if stopped := waitFile(subStoppedFile, 2*time.Second); !bytes.Equal(stopped, subPID) {
+		t.Fatalf("wrong subscription stopped: got %q, want %q", stopped, subPID)
+	}
+	logBytes := waitFile(pacatLogFile, 15*time.Second)
 	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("expected 1 pacat invocation, got %d: %s", len(lines), string(logBytes))
@@ -1386,25 +1412,24 @@ while True:
 	}
 
 	// 3. Second concurrent instance must immediately exit 0 due to flock and NOT start a second pacat.
-	cmd2 := exec.Command(pyPath, anchorPyPath)
+	// Time lock acquisition after the interpreter and its imports are ready.
+	// Bound the whole process separately in case the lock blocks forever.
+	const duplicateCheck = `
+import runpy, sys, time
+main = runpy.run_path(sys.argv[1])["main"]
+start = time.monotonic()
+code = main()
+if time.monotonic() - start >= 2:
+    sys.exit("duplicate daemon blocked on flock")
+sys.exit(code)
+`
+	dupCtx, cancelDup := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelDup()
+	cmd2 := exec.CommandContext(dupCtx, pyPath, "-c", duplicateCheck, anchorPyPath)
 	cmd2.Env = daemonEnv
-	cmd2Done := make(chan error, 1)
-	if err := cmd2.Start(); err != nil {
-		t.Fatalf("Start daemon #2: %v", err)
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		t.Fatalf("expected duplicate daemon #2 to exit 0 via flock, got %v: %s", err, out)
 	}
-	go func() {
-		cmd2Done <- cmd2.Wait()
-	}()
-	select {
-	case err2 := <-cmd2Done:
-		if err2 != nil {
-			t.Fatalf("expected duplicate daemon #2 to exit 0 via flock, got %v", err2)
-		}
-	case <-time.After(2 * time.Second):
-		_ = cmd2.Process.Kill()
-		t.Fatal("duplicate daemon #2 did not exit immediately on flock")
-	}
-	time.Sleep(60 * time.Millisecond)
 	afterDupBytes, err := os.ReadFile(pacatLogFile)
 	if err != nil {
 		t.Fatalf("ReadFile pacatLogFile after dup: %v", err)
@@ -1420,10 +1445,10 @@ while True:
 	select {
 	case err1 := <-cmd1Done:
 		if err1 != nil {
-			t.Fatalf("expected daemon #1 to exit 0 on SIGTERM, got %v (stderr=%s)", err1, stderr1.String())
+			t.Fatalf("expected daemon #1 to exit 0 on SIGTERM, got %v (stderr=%s)", err1, daemonStderr())
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("daemon #1 did not exit cleanly within 2s after SIGTERM (stderr=%s)", stderr1.String())
+		t.Fatalf("daemon #1 did not exit cleanly within 2s after SIGTERM (stderr=%s)", daemonStderr())
 	}
 
 	exitedPIDBytes := waitFile(pacatExitedFile, 1*time.Second)

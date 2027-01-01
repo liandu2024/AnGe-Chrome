@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"ange-chrome/internal/testpipe"
 )
@@ -245,5 +247,107 @@ func TestWSMaxMessageLimitGuard(t *testing.T) {
 
 	if _, err := ws.readTextMessage(); !errors.Is(err, ErrWSMessageTooLarge) {
 		t.Fatalf("expected ErrWSMessageTooLarge, got %v", err)
+	}
+}
+
+func TestWSHandshakeCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	done := make(chan error, 1)
+	go func() {
+		ws, err := dialWS(ctx, "ws://mock", srv.Listener.DialContext)
+		if ws != nil {
+			_ = ws.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handshake was not started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handshake error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handshake ignored cancellation")
+	}
+}
+
+type observedWriteConn struct {
+	net.Conn
+	once    sync.Once
+	started chan struct{}
+}
+
+func (c *observedWriteConn) Write(b []byte) (int, error) {
+	c.once.Do(func() { close(c.started) })
+	return c.Conn.Write(b)
+}
+
+func TestWSPersistentSessionWriteAndCloseAreBounded(t *testing.T) {
+	for _, test := range []string{"close", "cancel-blocked-write", "cancel-queued-write"} {
+		t.Run(test, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := upgradeMockCDPWS(w, r)
+				if err != nil {
+					return
+				}
+				defer ws.Close()
+				<-release
+			}))
+			defer srv.Close()
+			defer close(release)
+			ws, err := dialWS(context.Background(), "ws://mock", srv.Listener.DialContext)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+			_ = ws.setDeadline(time.Time{})
+			first := make(chan struct{})
+			ws.conn = &observedWriteConn{Conn: ws.conn, started: first}
+			ec := newEmulConn(nil, ws, "136", "")
+			done := make(chan error, 1)
+			if test == "close" {
+				go func() { ec.closeWithError(nil, false); done <- nil }()
+			} else {
+				if test == "cancel-queued-write" {
+					go func() {
+						_ = ec.callRPC(context.Background(), "", "Runtime.enable", nil, nil)
+					}()
+					select {
+					case <-first:
+					case <-time.After(time.Second):
+						t.Fatal("first write did not start")
+					}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+				go func() { done <- ec.callRPC(ctx, "", "Page.enable", nil, nil) }()
+			}
+			select {
+			case err := <-done:
+				if test != "close" && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("write err = %v", err)
+				}
+				if test == "cancel-queued-write" && ec.isClosed() {
+					t.Fatal("queued timeout dropped a healthy connection")
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s blocked on unresponsive peer", test)
+			}
+		})
 	}
 }

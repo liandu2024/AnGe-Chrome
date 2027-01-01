@@ -159,6 +159,7 @@ services:
       - CHROME_CLI=--user-data-dir=/config/chrome-profile --remote-debugging-port=9222 --lang=zh-CN --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required ${EXTRA_CHROME_FLAGS:-}
       - BROWSER_KIOSK=${BROWSER_KIOSK:-true}
       - ANGE_FONT_FALLBACK=${ANGE_FONT_FALLBACK:-HarmonyOS Sans SC}
+      - ANGE_FONT_LATIN_FALLBACK=${ANGE_FONT_LATIN_FALLBACK:-}
       - BROWSER_LANG=${BROWSER_LANG:-zh_CN:zh}
       - BROWSER_UI_FONT_SIZE=${BROWSER_UI_FONT_SIZE:-9}
       - DOCKER_MODS=${BROWSER_DOCKER_MODS:-}

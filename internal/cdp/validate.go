@@ -63,7 +63,8 @@ func ValidateTargetURLWithResolver(ctx context.Context, rawURL string, allowPriv
 
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid target URL: %w", err)
+		// url.Error includes the original URL, which can contain credentials.
+		return "", errors.New("invalid target URL")
 	}
 
 	scheme := strings.ToLower(u.Scheme)
@@ -171,7 +172,7 @@ func ValidateProbeProxyServer(rawProxy string, _ []string) (string, error) {
 
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
+		return "", fmt.Errorf("%w: malformed proxy URL", ErrInvalidProbeProxy)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
@@ -249,7 +250,7 @@ func ValidateWorkspaceUpstreamProxy(rawProxy string, _ []string) (*url.URL, stri
 
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %v", ErrInvalidProbeProxy, err)
+		return nil, "", fmt.Errorf("%w: malformed proxy URL", ErrInvalidProbeProxy)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {

@@ -81,7 +81,7 @@ export function renderAuditView(container, ctx) {
 
   let disposed = false;
   let loading = true;
-  let loadError = '';
+  let loadFailed = false;
   let allItems = [];
   let activeCat = 'all';
   let searchQuery = '';
@@ -117,7 +117,7 @@ export function renderAuditView(container, ctx) {
           id: 'audit-export-btn',
           label: t('audit.exportJson'),
           icon: icons.download,
-          disabled: loading || filteredCount === 0,
+          disabled: loading || loadFailed || filteredCount === 0,
           onClick: () => exportFilteredJSON(),
         },
         {
@@ -250,23 +250,19 @@ export function renderAuditView(container, ctx) {
       return;
     }
 
-    if (loadError) {
+    if (loadFailed) {
       foot.hidden = true;
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = 6;
       td.className = 'empty-box';
-      const msg = document.createElement('div');
-      msg.style.marginBottom = '10px';
-      msg.style.color = 'var(--err)';
-      msg.textContent = loadError;
       const retryBtn = document.createElement('button');
       retryBtn.type = 'button';
       retryBtn.className = 'btn btn-sm';
       retryBtn.innerHTML = `${icons.refresh}<span></span>`;
       retryBtn.querySelector('span').textContent = t('audit.retryLoad');
       retryBtn.onclick = () => fetchAudit(false);
-      td.append(msg, retryBtn);
+      td.appendChild(retryBtn);
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -352,7 +348,7 @@ export function renderAuditView(container, ctx) {
 
   const fetchAudit = async (silent = true) => {
     loading = true;
-    loadError = '';
+    loadFailed = false;
     paintTable();
     try {
       const data = await api.listAudit('all', 500);
@@ -364,9 +360,9 @@ export function renderAuditView(container, ctx) {
     } catch (err) {
       if (disposed) return;
       loading = false;
-      loadError = err.message || t('audit.loadFail');
+      loadFailed = true;
       paintTable();
-      if (!silent) showToast(loadError, 'err');
+      showToast(err.message || t('audit.loadFail'), 'err');
     }
   };
 

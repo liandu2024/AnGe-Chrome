@@ -589,6 +589,18 @@ func TestAdminUpdatesAPIAuthCSRFAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("unexpected initial GET /admin/api/updates/settings: %+v", updSetGet1)
 	}
 
+	// Toggling only auto-update must preserve the configured hour and pruning.
+	toggleReq := httptest.NewRequest(http.MethodPut, "/admin/api/updates/settings", strings.NewReader(`{"chromeAutoUpdate":false}`))
+	toggleReq.Header.Set("Content-Type", "application/json")
+	addAdminAuth(toggleReq, true)
+	toggleRec := httptest.NewRecorder()
+	h.ServeHTTP(toggleRec, toggleReq)
+	wantToggle := updSetGet1.Settings
+	wantToggle.ChromeAutoUpdate = false
+	if toggleRec.Code != http.StatusOK || st.GetSettings().Updates != wantToggle {
+		t.Errorf("partial update discarded unrelated settings: %s", toggleRec.Body.String())
+	}
+
 	badUpdSetReq := httptest.NewRequest(http.MethodPut, "/admin/api/updates/settings", strings.NewReader(`{"chromeAutoUpdate":true,"chromeScheduleFreq":"monthly","chromeScheduleWeekday":0,"chromeScheduleHour":4,"chromePruneOldImages":true}`))
 	badUpdSetReq.Header.Set("Content-Type", "application/json")
 	addAdminAuth(badUpdSetReq, true)

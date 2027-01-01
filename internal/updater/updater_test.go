@@ -29,6 +29,7 @@ type fakeUpdaterDocker struct {
 	mu          sync.Mutex
 	gwImageRef  string
 	currentImg  dockerctl.ImageInfo
+	previousImg dockerctl.ImageInfo
 	pulledImg   dockerctl.ImageInfo
 	pullGateCh  chan struct{}
 	pullCalls   int
@@ -54,9 +55,12 @@ func (f *fakeUpdaterDocker) InspectContainer(_ context.Context, name string) (do
 func (f *fakeUpdaterDocker) StartContainer(_ context.Context, _ string) error       { return nil }
 func (f *fakeUpdaterDocker) StopContainer(_ context.Context, _ string, _ int) error { return nil }
 
-func (f *fakeUpdaterDocker) InspectImage(_ context.Context, _ string) (dockerctl.ImageInfo, error) {
+func (f *fakeUpdaterDocker) InspectImage(_ context.Context, ref string) (dockerctl.ImageInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if ref != "" && ref == f.previousImg.ID {
+		return f.previousImg, nil
+	}
 	if f.currentImg.ID == "" {
 		return dockerctl.ImageInfo{}, dockerctl.ErrImageNotFound
 	}
@@ -69,7 +73,7 @@ func (f *fakeUpdaterDocker) ListImages(_ context.Context) ([]dockerctl.ImageInfo
 	return []dockerctl.ImageInfo{f.currentImg}, nil
 }
 
-func (f *fakeUpdaterDocker) PullImage(_ context.Context, _ string, onProgress func(dockerctl.PullProgress)) error {
+func (f *fakeUpdaterDocker) PullImage(_ context.Context, ref string, onProgress func(dockerctl.PullProgress)) error {
 	f.mu.Lock()
 	f.pullCalls++
 	gate := f.pullGateCh
@@ -86,6 +90,13 @@ func (f *fakeUpdaterDocker) PullImage(_ context.Context, _ string, onProgress fu
 	}
 
 	f.mu.Lock()
+	f.previousImg = f.currentImg
+	f.previousImg.RepoTags = nil
+	for _, tag := range f.currentImg.RepoTags {
+		if tag != ref {
+			f.previousImg.RepoTags = append(f.previousImg.RepoTags, tag)
+		}
+	}
 	f.currentImg = f.pulledImg
 	f.mu.Unlock()
 	return nil
@@ -492,11 +503,15 @@ func TestManagerSingleFlightActiveProtectionOldImagePruneLocalBuildAndSchedule(t
 	if mgr.EvaluateScheduleAt(context.Background(), curTime.Add(10*time.Minute)) {
 		t.Fatal("expected EvaluateScheduleAt to deduplicate within same Sunday 04:xx window")
 	}
-	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
 		if !mgr.Snapshot(context.Background()).Chrome.Updating {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if mgr.Snapshot(context.Background()).Chrome.Updating {
+		t.Fatal("scheduled update did not finish")
 	}
 	fkDocker.mu.Lock()
 	removedWhenActive := len(fkDocker.removedImgs)

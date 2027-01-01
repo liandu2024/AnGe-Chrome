@@ -337,11 +337,13 @@ func (ec *emulConn) callRPC(ctx context.Context, sessionID, method string, param
 		return err
 	}
 
-	if err := ec.ws.writeFrame(0x1, raw); err != nil {
+	if err := ec.ws.writeFrameContext(ctx, 0x1, raw); err != nil {
 		ec.pendingMu.Lock()
 		delete(ec.pending, id)
 		ec.pendingMu.Unlock()
-		ec.closeWithError(err, true)
+		if ctx.Err() == nil {
+			ec.closeWithError(err, true)
+		}
 		return err
 	}
 

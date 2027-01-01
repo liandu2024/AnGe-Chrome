@@ -18,7 +18,7 @@ type UploadBatch struct {
 
 func NewUploadBatch(fontsDir string) (*UploadBatch, error) {
 	dir := filepath.Join(fontsDir, CustomSubdir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensureFontSubdir(dir); err != nil {
 		return nil, err
 	}
 	stage, err := os.MkdirTemp(dir, ".upload-*")
@@ -52,6 +52,9 @@ func (b *UploadBatch) Add(name string, r io.Reader) (CustomFontFile, error) {
 // Commit keeps replaced files until the inventory and revision are saved.
 // On failure roll back in reverse order, retaining backups if restoration fails.
 func (b *UploadBatch) Commit(saveRevision func() error) (err error) {
+	if err := checkFontSubdir(b.dir); err != nil {
+		return err
+	}
 	type change struct{ dest, backup string }
 	var changes []change
 	defer func() {

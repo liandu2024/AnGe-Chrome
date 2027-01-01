@@ -239,27 +239,38 @@ func (c *Client) runPageProbe(
 	screenshot bool,
 	keepTab bool,
 	startedAt time.Time,
-) (*ProbeResult, error) {
-	col := newProbeCollector(cleanURL)
+) (result *ProbeResult, err error) {
+	// Only this probe owns the page socket. Cancel a stalled read immediately
+	// while leaving the browser socket available for isolated context cleanup.
+	stop := context.AfterFunc(ctx, func() { _ = pageWS.Close() })
+	defer func() {
+		stop()
+		if ctx.Err() != nil {
+			result, err = nil, ctx.Err()
+		}
+	}()
 	rpcID := 0
 	nextID := func() int {
 		rpcID++
 		return rpcID
 	}
 
-	if err := pageWS.callRPCWithEvents(nextID(), "Page.enable", nil, nil, col.onEvent); err != nil {
+	if err := pageWS.callRPC(nextID(), "Page.enable", nil); err != nil {
 		return nil, err
 	}
-	if err := pageWS.callRPCWithEvents(nextID(), "Network.enable", nil, nil, col.onEvent); err != nil {
+	if err := pageWS.callRPC(nextID(), "Network.enable", nil); err != nil {
 		return nil, err
 	}
-	if err := pageWS.callRPCWithEvents(nextID(), "Runtime.enable", nil, nil, col.onEvent); err != nil {
+	if err := pageWS.callRPC(nextID(), "Runtime.enable", nil); err != nil {
 		return nil, err
 	}
 	if keepTab {
-		_ = pageWS.callRPCWithEvents(nextID(), "Page.bringToFront", nil, nil, col.onEvent)
+		_ = pageWS.callRPC(nextID(), "Page.bringToFront", nil)
 	}
 
+	// A reused target can emit buffered events for its previous document
+	// while the CDP domains are being enabled. Start collecting at navigate.
+	col := newProbeCollector(cleanURL)
 	var navRes struct {
 		FrameID   string `json:"frameId"`
 		ErrorText string `json:"errorText"`
@@ -330,11 +341,7 @@ func (c *Client) runPageProbe(
 	}
 
 	// Restore deadline for DOM extraction and optional PNG screenshot capture.
-	evalDeadline := hardDeadline
-	if minDL := time.Now().Add(2 * time.Second); evalDeadline.Before(minDL) && ctx.Err() == nil {
-		evalDeadline = minDL
-	}
-	_ = pageWS.setDeadline(evalDeadline)
+	_ = pageWS.setDeadline(hardDeadline)
 
 	const domExpr = `(() => {
 		let bodyText = "";
@@ -486,7 +493,14 @@ func (p *probeCollector) onEvent(method string, params json.RawMessage) {
 		isMainDoc := strings.EqualFold(resType, "Document") &&
 			(p.mainFrameID == "" || ev.FrameID == "" || ev.FrameID == p.mainFrameID)
 		if isMainDoc {
-			if p.mainDocReqID == "" || p.mainDocReqID == ev.RequestID || ev.RedirectResponse != nil {
+			// Script-driven top-level navigation creates a new request ID.
+			sameMainFrame := p.mainFrameID != "" && ev.FrameID == p.mainFrameID
+			if p.mainDocReqID == "" || p.mainDocReqID == ev.RequestID || ev.RedirectResponse != nil || sameMainFrame {
+				if p.mainDocReqID != ev.RequestID {
+					p.status, p.statusText, p.mimeType, p.remoteIP = 0, "", "", ""
+					p.navError = ""
+					p.loadFired = false
+				}
 				p.mainDocReqID = ev.RequestID
 				if ev.Request.URL != "" && ev.Request.URL != "about:blank" {
 					p.finalURL = ev.Request.URL
@@ -519,10 +533,13 @@ func (p *probeCollector) onEvent(method string, params json.RawMessage) {
 			if reqURL == "" {
 				reqURL = tr.url
 			}
+			if ev.FrameID == "" {
+				ev.FrameID = tr.frameID
+			}
 		}
 		isMainDoc := strings.EqualFold(resType, "Document") &&
 			(p.mainFrameID == "" || ev.FrameID == "" || ev.FrameID == p.mainFrameID) &&
-			(p.mainDocReqID == "" || ev.RequestID == "" || ev.RequestID == p.mainDocReqID || p.status == 0)
+			(p.mainDocReqID == "" || ev.RequestID == "" || ev.RequestID == p.mainDocReqID)
 		if isMainDoc {
 			p.status = ev.Response.Status
 			p.statusText = ev.Response.StatusText
@@ -541,6 +558,14 @@ func (p *probeCollector) onEvent(method string, params json.RawMessage) {
 				Status:    ev.Response.Status,
 				ErrorText: ev.Response.StatusText,
 			})
+		}
+
+	case "Network.loadingFinished":
+		var ev struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(params, &ev) == nil {
+			delete(p.requests, ev.RequestID)
 		}
 
 	case "Network.loadingFailed":
@@ -562,6 +587,7 @@ func (p *probeCollector) onEvent(method string, params json.RawMessage) {
 				resType = tr.resourceType
 			}
 		}
+		delete(p.requests, ev.RequestID)
 		if ev.RequestID != "" && ev.RequestID == p.mainDocReqID && p.navError == "" && ev.ErrorText != "" {
 			p.navError = ev.ErrorText
 		}

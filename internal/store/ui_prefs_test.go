@@ -206,3 +206,61 @@ func TestRuntimeSettingsUILangAndUIRadiusZeroPersistenceReloadAndBounds(t *testi
 		t.Fatalf("legacy upgraded store UI prefs = (%q, %d), want (auto, 16)", stLegacy.UILang(), stLegacy.UIRadius())
 	}
 }
+
+func TestPartialJSONPreservesSettingsAndExplicitZero(t *testing.T) {
+	dir := t.TempDir()
+	s := openPersistenceStore(t, dir)
+	cur := s.GetSettings()
+	cur.DefaultUIMode = UIModeStandard
+	cur.ImmersiveShellDisabled = true
+	cur.HideSelkiesSidebar = false
+	cur.MobileAutoAdapt = false
+	cur.AllowedProbeProxies = []string{"127.0.0.1"}
+	cur.AllowPrivateURLs = true
+	cur.AllowNotifications = true
+	cur.StandaloneLoginEnabled = true
+	cur.DisconnectGraceSec = 90
+	cur, err := s.UpdateSettings(cur, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{
+		`{"keepAliveMaxMin":180,"probeMaxConcurrency":2,"fontLatinFallback":"Inter"}`,
+		`{"keepAliveMaxMin":180,"probeMaxConcurrency":2,"hideSelkiesSidebar":null,"mobileAutoAdapt":null,"fontLatinFallback":null}`,
+	} {
+		var partial RuntimeSettings
+		if err := json.Unmarshal([]byte(payload), &partial); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.UpdateSettings(partial, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.ImmersiveShellDisabled || got.HideSelkiesSidebar || got.MobileAutoAdapt || got.Stream.Revision != cur.Stream.Revision {
+			t.Errorf("unsolicited UI changes for %s", payload)
+		}
+		if !got.AllowPrivateURLs || !got.AllowNotifications || !got.StandaloneLoginEnabled {
+			t.Errorf("unrelated options disabled for %s", payload)
+		}
+		if got.IdleTimeoutMin != cur.IdleTimeoutMin || got.DisconnectGraceSec != cur.DisconnectGraceSec {
+			t.Errorf("timeouts reset for %s", payload)
+		}
+		if len(got.AllowedProbeProxies) != 1 || got.AllowedProbeProxies[0] != "127.0.0.1" {
+			t.Errorf("proxy list lost for %s", payload)
+		}
+		if got.FontLatinFallback != "Inter" || got.FontRevision != 1 {
+			t.Errorf("font or revision changed for %s", payload)
+		}
+	}
+	var explicit RuntimeSettings
+	if err := json.Unmarshal([]byte(`{"keepAliveMaxMin":180,"probeMaxConcurrency":2,"idleTimeoutMin":0,"disconnectGraceSec":0,"hideSelkiesSidebar":true,"mobileAutoAdapt":true,"allowPrivateUrls":false,"allowNotifications":false,"standaloneLoginEnabled":false,"immersiveShellDisabled":false,"allowedProbeProxies":[],"fontLatinFallback":""}`), &explicit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateSettings(explicit, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := openPersistenceStore(t, dir).GetSettings()
+	if got.ImmersiveShellDisabled || !got.HideSelkiesSidebar || !got.MobileAutoAdapt || got.IdleTimeoutMin != 0 || got.DisconnectGraceSec != 0 || got.AllowPrivateURLs || got.AllowNotifications || got.StandaloneLoginEnabled || len(got.AllowedProbeProxies) != 0 || got.FontLatinFallback != "" || got.FontRevision != 2 {
+		t.Errorf("explicit zero / false / [] / empty string lost: %+v", got)
+	}
+}

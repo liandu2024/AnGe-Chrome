@@ -129,8 +129,9 @@ configure_ange_fontconfig() {
   local fonts_dir="${ANGE_FONTS_MOUNT_DIR:-/usr/local/share/fonts/ange}"
   local out_conf="${ANGE_FONTCONFIG_OUT:-/etc/fonts/conf.d/99-ange-fonts.conf}"
   local raw_fallback="${ANGE_FONT_FALLBACK:-}"
+  local raw_latin_fallback="${ANGE_FONT_LATIN_FALLBACK:-}"
 
-  if [ ! -d "$fonts_dir" ] && [ -z "$raw_fallback" ]; then
+  if [ ! -d "$fonts_dir" ] && [ -z "$raw_fallback" ] && [ -z "$raw_latin_fallback" ]; then
     return 0
   fi
 
@@ -143,7 +144,7 @@ configure_ange_fontconfig() {
   mkdir -p "$conf_dir" 2>/dev/null || true
 
   if command -v python3 >/dev/null 2>&1; then
-    ANGE_FC_DIR="$fonts_dir" ANGE_FC_OUT="$out_conf" ANGE_FC_FALLBACK="$raw_fallback" python3 - <<'PYFONTCONF' || true
+    ANGE_FC_DIR="$fonts_dir" ANGE_FC_OUT="$out_conf" ANGE_FC_FALLBACK="$raw_fallback" ANGE_FC_LATIN_FALLBACK="$raw_latin_fallback" python3 - <<'PYFONTCONF' || true
 from __future__ import annotations
 import os
 import xml.sax.saxutils as saxutils
@@ -157,7 +158,20 @@ raw_fb = os.environ.get("ANGE_FC_FALLBACK", "")
 clean_chars = [ch for ch in raw_fb if ord(ch) >= 32 and ord(ch) != 127]
 fb = " ".join("".join(clean_chars).split())[:80] or "HarmonyOS Sans SC"
 
+raw_latin = os.environ.get("ANGE_FC_LATIN_FALLBACK", "")
+clean_latin_chars = [ch for ch in raw_latin if ord(ch) >= 32 and ord(ch) != 127]
+latin_fb = " ".join("".join(clean_latin_chars).split())[:80]
+
+latin_prefix: list[str] = []
+if latin_fb:
+    latin_prefix.append(latin_fb)
+    if latin_fb.lower() == "inter":
+        latin_prefix.append("Inter Variable")
+    elif latin_fb.lower() == "inter variable":
+        latin_prefix.append("Inter")
+
 sans_candidates = [
+    *latin_prefix,
     fb,
     "HarmonyOS Sans SC",
     "MiSans",
@@ -287,17 +301,44 @@ os.replace(tmp_path, out_path)
 PYFONTCONF
   else
     local xml_escape_sed='s/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g; s/'"'"'/\&apos;/g'
+    # cut -c may count bytes in a C locale. Count UTF-8 leading bytes so the
+    # 80-character settings limit never splits a multibyte family name.
+    clean_font_family() {
+      printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177' | LC_ALL=C awk '{
+        $1=$1
+        for (i=1; i<=length($0); i++) {
+          ch=substr($0, i, 1)
+          if (ch !~ /[\200-\277]/ && ++chars>80) break
+          printf "%s", ch
+        }
+      }'
+    }
     local clean_fb
-    clean_fb="$(printf '%s' "$raw_fallback" | tr -d '\000-\037\177' | awk '{$1=$1; print}' | cut -c1-80)"
+    clean_fb="$(clean_font_family "$raw_fallback")"
     if [ -z "$clean_fb" ]; then
       clean_fb="HarmonyOS Sans SC"
     fi
+    local clean_latin_fb
+    clean_latin_fb="$(clean_font_family "$raw_latin_fallback")"
     local esc_dir
     esc_dir="$(printf '%s' "$fonts_dir" | sed "$xml_escape_sed")"
     local tmp_conf="${out_conf}.tmp.$$"
     emit_sans_tags() {
       local tag="$1"
-      printf '%s\nHarmonyOS Sans SC\nMiSans\nNoto Sans CJK SC\nInter\nInter Variable\nLiberation Sans\nNoto Color Emoji\n' "$clean_fb" | awk '!seen[tolower($0)]++' | while IFS= read -r fam; do
+      {
+        if [ -n "$clean_latin_fb" ]; then
+          printf '%s\n' "$clean_latin_fb"
+          case "$(printf '%s' "$clean_latin_fb" | tr '[:upper:]' '[:lower:]')" in
+            inter)
+              printf 'Inter Variable\n'
+              ;;
+            "inter variable")
+              printf 'Inter\n'
+              ;;
+          esac
+        fi
+        printf '%s\nHarmonyOS Sans SC\nMiSans\nNoto Sans CJK SC\nInter\nInter Variable\nLiberation Sans\nNoto Color Emoji\n' "$clean_fb"
+      } | awk '!seen[tolower($0)]++' | while IFS= read -r fam; do
         [ -n "$fam" ] || continue
         esc_fam="$(printf '%s' "$fam" | sed "$xml_escape_sed")"
         printf '      <%s>%s</%s>\n' "$tag" "$esc_fam" "$tag"
@@ -582,6 +623,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 path = sys.argv[1]
 changed = False
@@ -618,8 +660,13 @@ raw_fb = os.environ.get("ANGE_FONT_FALLBACK", "")
 clean_chars = [ch for ch in raw_fb if ord(ch) >= 32 and ord(ch) != 127]
 fb = " ".join("".join(clean_chars).split())[:80] or "HarmonyOS Sans SC"
 
+raw_latin = os.environ.get("ANGE_FONT_LATIN_FALLBACK", "")
+clean_latin_chars = [ch for ch in raw_latin if ord(ch) >= 32 and ord(ch) != 127]
+latin_fb = " ".join("".join(clean_latin_chars).split())[:80]
+
 serif_candidates = ["Songti SC", "SimSun", "Noto Serif SC", "Noto Serif CJK SC"]
 serif_hans = "Noto Serif SC"
+installed_map: dict[str, str] = {}
 fc_list_bin = shutil.which("fc-list")
 if fc_list_bin:
     try:
@@ -630,19 +677,34 @@ if fc_list_bin:
             errors="replace",
             timeout=5.0,
         )
-        installed: set[str] = set()
         for line in fc_out.splitlines():
             for part in line.split(","):
                 fam_name = part.replace("\\-", "-").strip()
                 if fam_name:
-                    installed.add(fam_name.lower())
-        if installed:
+                    installed_map.setdefault(fam_name.lower(), fam_name)
+        if installed_map:
             for cand in serif_candidates:
-                if cand.lower() in installed:
+                if cand.lower() in installed_map:
                     serif_hans = cand
                     break
     except Exception:
         pass
+
+primary_sans = fb
+if latin_fb:
+    latin_candidates = [latin_fb]
+    if latin_fb.lower() == "inter":
+        latin_candidates.append("Inter Variable")
+    elif latin_fb.lower() == "inter variable":
+        latin_candidates.append("Inter")
+    if installed_map:
+        for cand in latin_candidates:
+            matched = installed_map.get(cand.lower())
+            if matched:
+                primary_sans = matched
+                break
+    else:
+        primary_sans = latin_fb
 
 webkit = data.get("webkit")
 if not isinstance(webkit, dict):
@@ -661,8 +723,8 @@ if not isinstance(fonts_pref, dict):
     changed = True
 
 desired_fonts = {
-    "standard": {"Zyyy": fb, "Hans": fb, "Hant": fb},
-    "sansserif": {"Zyyy": fb, "Hans": fb, "Hant": fb},
+    "standard": {"Zyyy": primary_sans, "Hans": primary_sans, "Hant": primary_sans},
+    "sansserif": {"Zyyy": primary_sans, "Hans": primary_sans, "Hant": primary_sans},
     "serif": {"Hans": serif_hans, "Hant": serif_hans},
     "fixed": {"Hans": "Noto Sans Mono CJK SC"},
 }
@@ -678,14 +740,21 @@ for group_key, script_map in desired_fonts.items():
             changed = True
 
 if changed:
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    # The profile can contain private user data. Keep the temporary file and
+    # its atomic replacement owner-only, including while writing the JSON.
+    tmp = None
     try:
-        os.chmod(tmp, 0o644)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(path)),
+            prefix=".Preferences-", delete=False,
+        ) as f:
+            tmp = f.name
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
 PYEOF
   if [ -f "$prefs_file" ]; then
     chown abc:abc "$prefs_file" 2>/dev/null || true

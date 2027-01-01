@@ -1,4 +1,5 @@
 // Module 4: Single-Column Precision Runtime Settings (views/settings.js — #/settings)
+import { validNewPasswordLength } from '../api.js';
 import { t, getLangMode, getResolvedLang, setLangMode, normalizeLangMode } from '../i18n.js';
 
 const STREAM_PRESETS = {
@@ -203,7 +204,9 @@ const normalizeNewTabMediaPolicy = (v) => (v === 'autoplay' ? 'autoplay' : 'paus
 const normalizeScrollbarStyle = (v) => (v === 'classic' ? 'classic' : 'overlay');
 
 const DEFAULT_FONT_FALLBACK = 'HarmonyOS Sans SC';
+const DEFAULT_FONT_LATIN_FALLBACK = '';
 const BASELINE_FONT_FALLBACKS = ['HarmonyOS Sans SC', 'MiSans', 'Noto Sans CJK SC'];
+const BASELINE_FONT_LATIN_FALLBACKS = ['Inter', 'Liberation Sans'];
 const MAX_FONT_FILE_BYTES = 128 * 1024 * 1024;
 const ALLOWED_FONT_EXT_RE = /\.(ttf|otf|ttc|otc)$/i;
 
@@ -211,6 +214,30 @@ const normalizeFontFallback = (v) => {
   const s = String(v || '').trim();
   return s || DEFAULT_FONT_FALLBACK;
 };
+
+const normalizeFontLatinFallback = (v) => String(v || '').trim();
+
+const fontFamilyKey = (value, latin) => {
+  const key = String(value || '').trim().toLowerCase();
+  return latin && key === 'inter variable' ? 'inter' : key;
+};
+
+// Keep a local edit only while the selected family still exists after a file change.
+export function reconcileFontDraft(current, previous, saved, inventory) {
+  const next = { ...current };
+  for (const latin of [false, true]) {
+    const key = latin ? 'fontLatinFallback' : 'fontFallback';
+    if (!Object.prototype.hasOwnProperty.call(saved, key)) continue;
+    const available = inventory?.[latin ? 'availableLatinFallbacks' : 'availableFallbacks'];
+    const family = fontFamilyKey(current[key], latin);
+    const removed = family && Array.isArray(available) &&
+      !available.some((item) => fontFamilyKey(item, latin) === family);
+    if (current[key] === previous[key] || removed) {
+      next[key] = latin ? normalizeFontLatinFallback(saved[key]) : normalizeFontFallback(saved[key]);
+    }
+  }
+  return next;
+}
 
 const formatFontSizeMB = (bytes) => {
   const n = Number(bytes) || 0;
@@ -224,6 +251,7 @@ const defaultFontInventory = () => ({
   builtinTotalCount: 5,
   customFileCount: 0,
   availableFallbacks: [...BASELINE_FONT_FALLBACKS],
+  availableLatinFallbacks: [...BASELINE_FONT_LATIN_FALLBACKS],
   customFiles: [],
   builtin: [
     { id: 'harmonyos-sans-sc', name: 'HarmonyOS Sans SC', glyph: '字', role: 'cjk_sans', license: 'free_commercial', defaultFallback: true, installed: false },
@@ -407,9 +435,13 @@ export function renderSettingsView(container, ctx) {
   let newTabMediaPolicy = 'pause';
   let scrollbarStyle = 'overlay';
   let fontFallback = DEFAULT_FONT_FALLBACK;
+  let fontLatinFallback = DEFAULT_FONT_LATIN_FALLBACK;
   let fontInventory = defaultFontInventory();
   let fontUploading = false;
   let fontChecking = false;
+  let fontDeleting = false;
+  const fontMutationPending = () => fontDeleting || fontUploading;
+  const fontActionsDisabled = () => !loadedSnapshot || saving || fontChecking || fontMutationPending();
   let allowPrivateUrls = true;
   let allowNotifications = false;
   let singleTabMode = false;
@@ -740,6 +772,18 @@ export function renderSettingsView(container, ctx) {
             <div class="setting-ctrl">
               <div class="font-select-wrap">
                 <select class="select" id="st-font-fallback" data-i18n-aria="st.fontFallbackName"></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name" data-i18n="st.fontLatinFallbackName"></div>
+              <div class="setting-desc" data-i18n="st.fontLatinFallbackDesc"></div>
+            </div>
+            <div class="setting-ctrl">
+              <div class="font-select-wrap">
+                <select class="select" id="st-font-latin-fallback" data-i18n-aria="st.fontLatinFallbackName"></select>
               </div>
             </div>
           </div>
@@ -1134,6 +1178,7 @@ export function renderSettingsView(container, ctx) {
   ];
 
   const fontFallbackSelect = container.querySelector('#st-font-fallback');
+  const fontLatinFallbackSelect = container.querySelector('#st-font-latin-fallback');
   const scrollbarBtns = Array.from(container.querySelectorAll('#st-scrollbar-style-seg .seg-btn'));
   const fontBuiltinBadge = container.querySelector('#st-font-builtin-badge');
   const fontCheckBtn = container.querySelector('#st-font-check-btn');
@@ -1148,15 +1193,15 @@ export function renderSettingsView(container, ctx) {
   const fontCustomList = container.querySelector('#st-font-custom-list');
 
   const readStreamForm = () => ({
-    framerate: parseInt(streamFpsInput.value, 10),
-    videoCrf: parseInt(streamCrfInput.value, 10),
+    framerate: streamFpsInput.valueAsNumber,
+    videoCrf: streamCrfInput.valueAsNumber,
     usePaintOver: streamUsePaintOver,
-    paintOverCrf: parseInt(streamPoCrfInput.value, 10),
+    paintOverCrf: streamPoCrfInput.valueAsNumber,
     videoFullcolor: streamVideoFullcolor,
     useCssScaling: !streamNativeHidpi,
-    videoBitrateMbps: parseInt(streamBitrateInput.value, 10),
+    videoBitrateMbps: streamBitrateInput.valueAsNumber,
     cpuEncodeThreading: streamCpuThreading,
-    audioBitrateKbps: parseInt(streamAudioInput.value, 10),
+    audioBitrateKbps: streamAudioInput.valueAsNumber,
   });
 
   const detectStreamPreset = (cfg) => {
@@ -1192,6 +1237,7 @@ export function renderSettingsView(container, ctx) {
     newTabMediaPolicy,
     scrollbarStyle,
     fontFallback,
+    fontLatinFallback,
     allowPrivateUrls,
     allowNotifications,
     singleTabMode,
@@ -1242,6 +1288,9 @@ export function renderSettingsView(container, ctx) {
   };
 
   const syncTopbar = () => {
+    container.querySelectorAll('[data-spanel]').forEach((panel) => {
+      panel.inert = !loadedSnapshot || saving;
+    });
     setTopbar({
       title: t('nav.settings'),
       meta: (slot) => {
@@ -1268,7 +1317,7 @@ export function renderSettingsView(container, ctx) {
         {
           id: 'st-reset-btn',
           label: t('common.reset'),
-          disabled: saving || !isDirty,
+          disabled: saving || fontMutationPending() || !isDirty,
           onClick: () => {
             if (!loadedSnapshot) return;
             extInput.value = '';
@@ -1282,7 +1331,7 @@ export function renderSettingsView(container, ctx) {
           label: saving ? t('st.savingBtn') : t('st.saveBtn'),
           icon: icons.save,
           primary: true,
-          disabled: saving,
+          disabled: !loadedSnapshot || saving || fontMutationPending(),
           onClick: () => handleSaveSettings(),
         },
       ],
@@ -1660,7 +1709,6 @@ export function renderSettingsView(container, ctx) {
   };
 
   const paintFontFallbackOptions = () => {
-    if (!fontFallbackSelect) return;
     const customFamilySet = new Set();
     (Array.isArray(fontInventory.customFiles) ? fontInventory.customFiles : []).forEach((f) => {
       (Array.isArray(f.families) ? f.families : []).forEach((fam) => {
@@ -1670,38 +1718,36 @@ export function renderSettingsView(container, ctx) {
         }
       });
     });
-    const baselineLower = new Set(BASELINE_FONT_FALLBACKS.map((x) => x.toLowerCase()));
-    const candidates = [];
-    const seen = new Set();
-    const addOpt = (fam) => {
-      const clean = String(fam || '').trim();
-      if (!clean || clean.startsWith('.')) return;
-      const key = clean.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      candidates.push(clean);
-    };
-    BASELINE_FONT_FALLBACKS.forEach(addOpt);
-    (Array.isArray(fontInventory.availableFallbacks) ? fontInventory.availableFallbacks : []).forEach(addOpt);
-    addOpt(fontFallback);
 
-    fontFallbackSelect.innerHTML = '';
-    candidates.forEach((fam) => {
-      const opt = document.createElement('option');
-      opt.value = fam;
-      const lower = fam.toLowerCase();
-      if (lower === DEFAULT_FONT_FALLBACK.toLowerCase()) {
-        opt.textContent = `${fam}${t('st.fontOptDefaultSuffix')}`;
-      } else if (!baselineLower.has(lower) && customFamilySet.has(lower)) {
-        opt.textContent = `${fam}${t('st.fontOptUploadedSuffix')}`;
-      } else {
-        opt.textContent = fam;
+    const paintOptions = (select, current, latin) => {
+      if (!select) return;
+      const baseline = latin ? BASELINE_FONT_LATIN_FALLBACKS : BASELINE_FONT_FALLBACKS;
+      const available = latin ? fontInventory.availableLatinFallbacks : fontInventory.availableFallbacks;
+      const selected = fontFamilyKey(current, latin);
+      const seen = new Set();
+      select.innerHTML = '';
+      if (latin) {
+        select.appendChild(new Option(t('st.fontLatinOptFollowCjk'), '', false, !selected));
       }
-      if (lower === fontFallback.toLowerCase()) {
-        opt.selected = true;
+      for (const value of [...baseline, ...available, current]) {
+        const family = String(value || '').trim();
+        const key = fontFamilyKey(family, latin);
+        if (!family || family.startsWith('.') || seen.has(key)) continue;
+        seen.add(key);
+        let suffix = '';
+        if (!latin && key === DEFAULT_FONT_FALLBACK.toLowerCase()) {
+          suffix = t('st.fontOptDefaultSuffix');
+        } else if (latin && key === 'inter') {
+          suffix = t('st.fontOptBuiltinSuffix');
+        } else if (!baseline.includes(family) && customFamilySet.has(key)) {
+          suffix = t('st.fontOptUploadedSuffix');
+        }
+        const display = key === selected ? current : family;
+        select.appendChild(new Option(display + suffix, display, false, key === selected));
       }
-      fontFallbackSelect.appendChild(opt);
-    });
+    };
+    paintOptions(fontFallbackSelect, fontFallback, false);
+    paintOptions(fontLatinFallbackSelect, fontLatinFallback, true);
   };
 
   const paintFontBuiltinList = () => {
@@ -1714,7 +1760,7 @@ export function renderSettingsView(container, ctx) {
       : list.filter((x) => x.installed).length;
     fontBuiltinBadge.textContent = t('st.fontBuiltinReadyBadge', { ready: readyCount });
     fontBuiltinBadge.className = readyCount === list.length ? 'badge ok tabular-nums' : 'badge accent tabular-nums';
-    if (fontCheckBtn) fontCheckBtn.disabled = fontChecking;
+    if (fontCheckBtn) fontCheckBtn.disabled = fontChecking || fontMutationPending();
 
     fontBuiltinList.innerHTML = '';
     list.forEach((item) => {
@@ -1771,12 +1817,12 @@ export function renderSettingsView(container, ctx) {
     fontCustomBadge.textContent = t('st.fontCustomCountBadge', { n: customFiles.length });
     fontCustomBadge.className = customFiles.length > 0 ? 'badge accent tabular-nums' : 'badge tabular-nums';
 
-    if (fontUploadBtn) fontUploadBtn.disabled = fontUploading;
+    if (fontUploadBtn) fontUploadBtn.disabled = fontActionsDisabled();
     if (fontUploadBtnTxt) {
       fontUploadBtnTxt.textContent = fontUploading ? t('st.fontUploadingBtn') : t('st.fontUploadBtn');
     }
     if (fontDropzone) {
-      fontDropzone.disabled = fontUploading;
+      fontDropzone.disabled = fontActionsDisabled();
       fontDropzone.classList.toggle('is-uploading', fontUploading);
     }
     if (fontDropzoneTxt && !fontUploading) {
@@ -1927,7 +1973,7 @@ export function renderSettingsView(container, ctx) {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'icon-btn danger';
-      delBtn.disabled = fontUploading;
+      delBtn.disabled = fontActionsDisabled();
       const delAria = t('st.fontDeleteAria', { name: fileItem.filename });
       delBtn.title = delAria;
       delBtn.setAttribute('aria-label', delAria);
@@ -1957,14 +2003,18 @@ export function renderSettingsView(container, ctx) {
       availableFallbacks: Array.isArray(inv.availableFallbacks) && inv.availableFallbacks.length > 0
         ? inv.availableFallbacks
         : [...BASELINE_FONT_FALLBACKS],
+      availableLatinFallbacks: Array.isArray(inv.availableLatinFallbacks) && inv.availableLatinFallbacks.length > 0
+        ? inv.availableLatinFallbacks
+        : [...BASELINE_FONT_LATIN_FALLBACKS],
     };
     paintFontsPanel();
   };
 
   const loadFontsInventory = async ({ toastOnSuccess = false } = {}) => {
-    if (fontChecking) return;
+    if (fontChecking || fontMutationPending()) return;
     fontChecking = true;
     if (fontCheckBtn) fontCheckBtn.disabled = true;
+    paintFontCustomCard();
     try {
       const res = await api.getFonts();
       if (disposed) return;
@@ -1981,15 +2031,34 @@ export function renderSettingsView(container, ctx) {
       }
     } catch (err) {
       fontChecking = false;
+      if (disposed) return;
       if (fontCheckBtn) fontCheckBtn.disabled = false;
-      if (!disposed && toastOnSuccess) {
+      paintFontCustomCard();
+      if (toastOnSuccess || activeSubTab === 'fonts') {
         showToast(err.message || t('st.fontLoadFail'), 'err');
       }
     }
   };
 
+  const applyFontMutation = (res) => {
+    if (res.settings) {
+      const clean = JSON.parse(cleanSerialized);
+      ({ fontFallback, fontLatinFallback } = reconcileFontDraft(
+        { fontFallback, fontLatinFallback }, clean, res.settings, res.inventory,
+      ));
+      for (const key of ['fontFallback', 'fontLatinFallback']) {
+        if (Object.prototype.hasOwnProperty.call(res.settings, key)) {
+          loadedSnapshot.settings[key] = clean[key] = res.settings[key];
+        }
+      }
+      cleanSerialized = JSON.stringify(clean);
+      recomputeDirty();
+    }
+    if (res.inventory) applyFontInventoryPayload(res.inventory);
+  };
+
   const handleUploadFontFiles = async (rawFiles) => {
-    if (fontUploading) return;
+    if (fontActionsDisabled()) return;
     const files = Array.from(rawFiles || []).filter(Boolean);
     if (files.length === 0) return;
 
@@ -2005,7 +2074,8 @@ export function renderSettingsView(container, ctx) {
     }
 
     fontUploading = true;
-    paintFontCustomCard();
+    syncTopbar();
+    paintFontsPanel();
 
     let uploadedCount = 0;
     let lastUploadedFile = null;
@@ -2022,12 +2092,8 @@ export function renderSettingsView(container, ctx) {
         if (res && typeof res.activeAffectedCount === 'number') {
           maxActiveAffected = Math.max(maxActiveAffected, res.activeAffectedCount);
         }
-        if (res && res.inventory) {
-          applyFontInventoryPayload(res.inventory);
-        }
+        applyFontMutation(res);
       }
-      fontUploading = false;
-      paintFontsPanel();
       if (maxActiveAffected > 0) {
         showToast(t('st.fontUploadActiveToast', { n: maxActiveAffected }), 'ok');
       } else if (uploadedCount === 1 && lastUploadedFile) {
@@ -2042,16 +2108,18 @@ export function renderSettingsView(container, ctx) {
         showToast(t('st.fontUploadMultiOkToast', { n: uploadedCount }), 'ok');
       }
     } catch (err) {
+      if (!disposed) showToast(err.message || t('st.fontUploadFail'), 'err');
+    } finally {
       fontUploading = false;
       if (!disposed) {
+        syncTopbar();
         paintFontsPanel();
-        showToast(err.message || t('st.fontUploadFail'), 'err');
       }
     }
   };
 
   const handleDeleteCustomFont = async (fileItem) => {
-    if (!fileItem || !fileItem.filename || fontUploading) return;
+    if (!fileItem || !fileItem.filename || fontActionsDisabled()) return;
     const famLabel = Array.isArray(fileItem.families) && fileItem.families.length > 0
       ? fileItem.families.join(', ')
       : fileItem.filename;
@@ -2062,42 +2130,31 @@ export function renderSettingsView(container, ctx) {
         confirmText: t('st.fontConfirmDeleteBtn'),
         danger: true,
       });
-      if (!confirmed || disposed) return;
+      if (!confirmed || disposed || fontActionsDisabled()) return;
     }
+    fontDeleting = true;
+    syncTopbar();
+    paintFontsPanel();
     try {
       const res = await api.deleteCustomFont(fileItem.filename);
       if (disposed) return;
-      const wasDirty = isDirty;
-      if (res && res.settings && res.settings.fontFallback) {
-        const serverFallback = normalizeFontFallback(res.settings.fontFallback);
-        if (loadedSnapshot && loadedSnapshot.settings) {
-          loadedSnapshot.settings.fontFallback = serverFallback;
-        }
-        if (res.fallbackReset || !wasDirty) {
-          fontFallback = serverFallback;
-        }
-      }
-      if (res && res.inventory) {
-        applyFontInventoryPayload(res.inventory);
-      } else {
-        await loadFontsInventory();
-      }
-      if (!wasDirty) {
-        cleanSerialized = serializeCurrentDraft();
-        isDirty = false;
-        syncTopbar();
-      } else {
-        recomputeDirty();
-      }
+      applyFontMutation(res);
+      const deleteToastKey = res && res.fallbackReset
+        ? 'st.fontDeleteResetToast'
+        : (res && res.latinFallbackReset ? 'st.fontDeleteResetLatinToast' : 'st.fontDeleteOkToast');
       showToast(
-        t(res && res.fallbackReset ? 'st.fontDeleteResetToast' : 'st.fontDeleteOkToast', {
+        t(deleteToastKey, {
           name: fileItem.filename,
         }),
         'ok',
       );
     } catch (err) {
+      if (!disposed) showToast(err.message || t('st.fontDeleteFail'), 'err');
+    } finally {
+      fontDeleting = false;
       if (!disposed) {
-        showToast(err.message || t('st.fontDeleteFail'), 'err');
+        syncTopbar();
+        paintFontsPanel();
       }
     }
   };
@@ -2209,6 +2266,13 @@ export function renderSettingsView(container, ctx) {
     });
   }
 
+  if (fontLatinFallbackSelect) {
+    fontLatinFallbackSelect.addEventListener('change', () => {
+      fontLatinFallback = normalizeFontLatinFallback(fontLatinFallbackSelect.value);
+      recomputeDirty();
+    });
+  }
+
   scrollbarBtns.forEach((btn) => {
     btn.onclick = () => {
       scrollbarStyle = normalizeScrollbarStyle(btn.dataset.scrollbar);
@@ -2224,7 +2288,7 @@ export function renderSettingsView(container, ctx) {
   }
 
   const triggerFontFilePicker = () => {
-    if (fontUploading || !fontFileInput) return;
+    if (fontActionsDisabled() || !fontFileInput) return;
     fontFileInput.value = '';
     fontFileInput.click();
   };
@@ -2235,7 +2299,7 @@ export function renderSettingsView(container, ctx) {
       fontDropzone.addEventListener(evName, (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (!fontUploading) fontDropzone.classList.add('is-dragover');
+        if (!fontActionsDisabled()) fontDropzone.classList.add('is-dragover');
       });
     });
     ['dragleave', 'dragend'].forEach((evName) => {
@@ -2420,6 +2484,7 @@ export function renderSettingsView(container, ctx) {
     newTabMediaPolicy = normalizeNewTabMediaPolicy(s.newTabMediaPolicy);
     scrollbarStyle = normalizeScrollbarStyle(s.scrollbarStyle);
     fontFallback = normalizeFontFallback(s.fontFallback);
+    fontLatinFallback = normalizeFontLatinFallback(s.fontLatinFallback);
 
     const rawIdle = typeof s.idleTimeoutMin === 'number' ? s.idleTimeoutMin : 15;
     const effectiveIdle = s.autoSleepDisabled ? 0 : rawIdle;
@@ -2486,6 +2551,9 @@ export function renderSettingsView(container, ctx) {
     try {
       const data = await api.getSettings();
       if (disposed) return;
+      if (!data?.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) {
+        throw new Error(t('st.loadFail'));
+      }
       loadedSnapshot = JSON.parse(JSON.stringify(data));
       applySettingsSnapshot(data, { persistGlobal: true });
     } catch (err) {
@@ -2498,7 +2566,7 @@ export function renderSettingsView(container, ctx) {
   };
 
   const handleSaveSettings = async () => {
-    if (saving) return;
+    if (!loadedSnapshot || saving || fontMutationPending()) return;
     if (extInput.value.trim()) {
       if (!commitExtensionInput(true)) {
         switchToSubTab('extensions');
@@ -2506,39 +2574,39 @@ export function renderSettingsView(container, ctx) {
       }
     }
 
-    if (!Number.isFinite(uiRadius) || uiRadius < MIN_UI_RADIUS || uiRadius > MAX_UI_RADIUS) {
+    if (!Number.isInteger(uiRadius) || uiRadius < MIN_UI_RADIUS || uiRadius > MAX_UI_RADIUS) {
       switchToSubTab('basic');
       showToast(t('st.errRadius'), 'warn');
       radiusSlider.focus();
       return;
     }
 
-    const parsedMaxActive = parseInt(maxActiveInput.value, 10);
-    if (!Number.isFinite(parsedMaxActive) || parsedMaxActive < 1 || parsedMaxActive > 16) {
+    const parsedMaxActive = maxActiveInput.valueAsNumber;
+    if (!Number.isInteger(parsedMaxActive) || parsedMaxActive < 1 || parsedMaxActive > 16) {
       switchToSubTab('basic');
       showToast(t('st.errMaxBrowsers'), 'warn');
       maxActiveInput.focus();
       return;
     }
 
-    const idleTimeoutMin = parseInt(idleMinInput.value, 10);
-    if (!Number.isFinite(idleTimeoutMin) || idleTimeoutMin < 0 || idleTimeoutMin > 1440) {
+    const idleTimeoutMin = idleMinInput.valueAsNumber;
+    if (!Number.isInteger(idleTimeoutMin) || idleTimeoutMin < 0 || idleTimeoutMin > 1440) {
       switchToSubTab('basic');
       showToast(t('st.errIdleSleep'), 'warn');
       idleMinInput.focus();
       return;
     }
 
-    const parsedKeepMax = parseInt(keepMaxInput.value, 10);
-    if (!Number.isFinite(parsedKeepMax) || parsedKeepMax < 1 || parsedKeepMax > 1440) {
+    const parsedKeepMax = keepMaxInput.valueAsNumber;
+    if (!Number.isInteger(parsedKeepMax) || parsedKeepMax < 1 || parsedKeepMax > 1440) {
       switchToSubTab('basic');
       showToast(t('st.errKeepMax'), 'warn');
       keepMaxInput.focus();
       return;
     }
 
-    const parsedGrace = parseInt(graceSecInput.value, 10);
-    if (!Number.isFinite(parsedGrace) || parsedGrace < 0 || parsedGrace > 3600) {
+    const parsedGrace = graceSecInput.valueAsNumber;
+    if (!Number.isInteger(parsedGrace) || parsedGrace < 0 || parsedGrace > 3600) {
       switchToSubTab('basic');
       showToast(t('st.errGrace'), 'warn');
       graceSecInput.focus();
@@ -2546,39 +2614,39 @@ export function renderSettingsView(container, ctx) {
     }
 
     const streamForm = readStreamForm();
-    if (!Number.isFinite(streamForm.framerate) || streamForm.framerate < 8 || streamForm.framerate > 60) {
+    if (!Number.isInteger(streamForm.framerate) || streamForm.framerate < 8 || streamForm.framerate > 60) {
       switchToSubTab('stream');
       showToast(t('st.errFps'), 'warn');
       streamFpsInput.focus();
       return;
     }
-    if (!Number.isFinite(streamForm.videoCrf) || streamForm.videoCrf < 5 || streamForm.videoCrf > 50) {
+    if (!Number.isInteger(streamForm.videoCrf) || streamForm.videoCrf < 5 || streamForm.videoCrf > 50) {
       switchToSubTab('stream');
       showToast(t('st.errCrf'), 'warn');
       streamCrfInput.focus();
       return;
     }
-    if (!Number.isFinite(streamForm.paintOverCrf) || streamForm.paintOverCrf < 5 || streamForm.paintOverCrf > 50) {
+    if (!Number.isInteger(streamForm.paintOverCrf) || streamForm.paintOverCrf < 5 || streamForm.paintOverCrf > 50) {
       switchToSubTab('stream');
       showToast(t('st.errPaintCrf'), 'warn');
       streamPoCrfInput.focus();
       return;
     }
-    if (!Number.isFinite(streamForm.videoBitrateMbps) || streamForm.videoBitrateMbps < 1 || streamForm.videoBitrateMbps > 100) {
+    if (!Number.isInteger(streamForm.videoBitrateMbps) || streamForm.videoBitrateMbps < 1 || streamForm.videoBitrateMbps > 100) {
       switchToSubTab('stream');
       showToast(t('st.errMaxBitrate'), 'warn');
       streamBitrateInput.focus();
       return;
     }
-    if (!Number.isFinite(streamForm.audioBitrateKbps) || streamForm.audioBitrateKbps < 32 || streamForm.audioBitrateKbps > 320) {
+    if (!Number.isInteger(streamForm.audioBitrateKbps) || streamForm.audioBitrateKbps < 32 || streamForm.audioBitrateKbps > 320) {
       switchToSubTab('stream');
       showToast(t('st.errAudioBitrate'), 'warn');
       streamAudioInput.focus();
       return;
     }
 
-    const parsedConc = parseInt(probeConcInput.value, 10);
-    if (!Number.isFinite(parsedConc) || parsedConc < 1 || parsedConc > 32) {
+    const parsedConc = probeConcInput.valueAsNumber;
+    if (!Number.isInteger(parsedConc) || parsedConc < 1 || parsedConc > 32) {
       switchToSubTab('security');
       showToast(t('st.errProbeMax'), 'warn');
       probeConcInput.focus();
@@ -2594,6 +2662,7 @@ export function renderSettingsView(container, ctx) {
       newTabMediaPolicy: normalizeNewTabMediaPolicy(newTabMediaPolicy),
       scrollbarStyle: normalizeScrollbarStyle(scrollbarStyle),
       fontFallback: normalizeFontFallback(fontFallback),
+      fontLatinFallback: normalizeFontLatinFallback(fontLatinFallback),
       idleTimeoutMin,
       autoSleepDisabled: idleTimeoutMin === 0,
       disconnectGraceSec: parsedGrace,
@@ -2631,26 +2700,30 @@ export function renderSettingsView(container, ctx) {
     syncTopbar();
     try {
       const res = await api.saveSettings(payload);
-      const savedStream = res && res.settings && res.settings.stream;
+      if (!res?.settings || typeof res.settings !== 'object' || Array.isArray(res.settings)) {
+        throw new Error(t('st.saveFail'));
+      }
+      const savedStream = res.settings.stream;
       if (savedStream && typeof savedStream.revision === 'number' && savedStream.revision !== lastStreamRevision) {
         lastStreamRevision = savedStream.revision;
         try {
           localStorage.setItem('ange_chrome_stream_updated', String(savedStream.revision));
         } catch (_) {}
       }
-      if (typeof commitGlobalUIPrefs === 'function') {
-        commitGlobalUIPrefs({ uiLang, uiRadius });
-      }
+      if (disposed) return;
       saving = false;
+      loadedSnapshot.settings = res.settings;
+      applySettingsSnapshot(loadedSnapshot, { persistGlobal: true });
       if (res && Number(res.activeAffectedCount) > 0 && (res.scrollbarStyleChanged || res.fontFallbackChanged)) {
         showToast(t('st.savedActiveNoticeToast', { n: res.activeAffectedCount }), 'ok');
       } else {
         showToast(t('st.savedToast'), 'ok');
       }
-      await loadSettings();
     } catch (err) {
+      if (disposed) return;
       saving = false;
       syncTopbar();
+      paintFontCustomCard();
       showToast(err.message || t('st.saveFail'), 'err');
     }
   };
@@ -2664,7 +2737,7 @@ export function renderSettingsView(container, ctx) {
       curPwd.input.focus();
       return;
     }
-    if (next.length < 8) {
+    if (!validNewPasswordLength(next)) {
       showToast(t('st.newPwdMinWarn'), 'warn');
       newPwd.input.focus();
       return;

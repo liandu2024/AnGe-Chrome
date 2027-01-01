@@ -238,7 +238,7 @@ func FetchRemoteImageMeta(ctx context.Context, client *http.Client, imageRef, ta
 			if err != nil {
 				return nil, nil, err
 			}
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 			_ = resp.Body.Close()
 			if readErr != nil {
 				return nil, nil, readErr
@@ -260,6 +260,9 @@ func FetchRemoteImageMeta(ctx context.Context, client *http.Client, imageRef, ta
 			if resp.StatusCode != http.StatusOK {
 				return nil, nil, fmt.Errorf("registry GET %s returned HTTP %d", reqURL, resp.StatusCode)
 			}
+			if int64(len(body)) > maxBytes {
+				return nil, nil, fmt.Errorf("registry response exceeds %d bytes", maxBytes)
+			}
 			return body, resp.Header, nil
 		}
 		return nil, nil, errors.New("registry authentication retry exhausted")
@@ -277,7 +280,14 @@ func FetchRemoteImageMeta(ctx context.Context, client *http.Client, imageRef, ta
 		return RemoteImageMeta{}, fmt.Errorf("fetch manifest for %q: %w", imageRef, err)
 	}
 
-	topDigest := digestFromHeaderOrBytes(topHdr.Get("Docker-Content-Digest"), topBytes)
+	pin := ""
+	if strings.Contains(imageRef, "@") {
+		pin = tag
+	}
+	topDigest, err := verifyContentDigest(topBytes, topHdr, pin)
+	if err != nil {
+		return RemoteImageMeta{}, fmt.Errorf("verify manifest: %w", err)
+	}
 
 	type platformSpec struct {
 		Architecture string `json:"architecture"`
@@ -335,14 +345,17 @@ func FetchRemoteImageMeta(ctx context.Context, client *http.Client, imageRef, ta
 			return RemoteImageMeta{}, fmt.Errorf("no manifest in index matches platform %s/%s", targetOS, targetArch)
 		}
 		meta.PlatformDigest = strings.TrimSpace(chosen.Digest)
+		if err := dockerctl.ValidateImageDigestID(meta.PlatformDigest); err != nil {
+			return RemoteImageMeta{}, fmt.Errorf("invalid platform descriptor: %w", err)
+		}
 
 		platURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, repo, meta.PlatformDigest)
 		platBytes, platHdr, pErr := doRegistryGET(platURL, []string{mediaTypeOCIManifest, mediaTypeDockerManifestV2}, 1024*1024)
 		if pErr != nil {
 			return RemoteImageMeta{}, fmt.Errorf("fetch platform manifest %s: %w", meta.PlatformDigest, pErr)
 		}
-		if d := digestFromHeaderOrBytes(platHdr.Get("Docker-Content-Digest"), platBytes); d != "" && meta.PlatformDigest == "" {
-			meta.PlatformDigest = d
+		if _, err := verifyContentDigest(platBytes, platHdr, meta.PlatformDigest); err != nil {
+			return RemoteImageMeta{}, fmt.Errorf("verify platform manifest: %w", err)
 		}
 		var platDoc struct {
 			Config descriptor `json:"config"`
@@ -356,15 +369,18 @@ func FetchRemoteImageMeta(ctx context.Context, client *http.Client, imageRef, ta
 		configDigest = strings.TrimSpace(topDoc.Config.Digest)
 	}
 
-	if !strings.HasPrefix(configDigest, "sha256:") {
+	if dockerctl.ValidateImageDigestID(configDigest) != nil {
 		return RemoteImageMeta{}, fmt.Errorf("manifest missing valid sha256 config digest (got %q)", configDigest)
 	}
 	meta.ConfigDigest = configDigest
 
 	blobURL := fmt.Sprintf("%s/v2/%s/blobs/%s", baseURL, repo, configDigest)
-	blobBytes, _, bErr := doRegistryGET(blobURL, []string{"application/vnd.oci.image.config.v1+json", "application/json"}, 2*1024*1024)
+	blobBytes, blobHdr, bErr := doRegistryGET(blobURL, []string{"application/vnd.oci.image.config.v1+json", "application/json"}, 2*1024*1024)
 	if bErr != nil {
 		return RemoteImageMeta{}, fmt.Errorf("fetch config blob %s: %w", configDigest, bErr)
+	}
+	if _, err := verifyContentDigest(blobBytes, blobHdr, configDigest); err != nil {
+		return RemoteImageMeta{}, fmt.Errorf("verify config blob: %w", err)
 	}
 
 	var cfgBlob struct {
@@ -396,19 +412,24 @@ func FetchRemoteImageMeta(ctx context.Context, client *http.Client, imageRef, ta
 	if osName := strings.TrimSpace(cfgBlob.OS); osName != "" {
 		meta.OS = osName
 	}
+	if !strings.EqualFold(meta.OS, targetOS) || !strings.EqualFold(meta.Architecture, targetArch) {
+		return RemoteImageMeta{}, fmt.Errorf("image platform %s/%s does not match %s/%s", meta.OS, meta.Architecture, targetOS, targetArch)
+	}
 	return meta, nil
 }
 
-func digestFromHeaderOrBytes(hdr string, raw []byte) string {
-	h := strings.TrimSpace(hdr)
-	if strings.HasPrefix(h, "sha256:") && len(h) == len("sha256:")+64 {
-		return strings.ToLower(h)
-	}
-	if len(raw) == 0 {
-		return ""
-	}
+// Verify the bytes actually decoded, including registries that omit the digest
+// header on redirected blob downloads. A tag has no pinned digest.
+func verifyContentDigest(raw []byte, headers http.Header, expected string) (string, error) {
 	sum := sha256.Sum256(raw)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	if expected != "" && expected != digest {
+		return "", errors.New("content digest does not match descriptor")
+	}
+	if h := strings.TrimSpace(headers.Get("Docker-Content-Digest")); h != "" && !strings.EqualFold(h, digest) {
+		return "", errors.New("content digest does not match registry header")
+	}
+	return digest, nil
 }
 
 // CompareLocalAndRemote reports whether local already matches remote (true = up to date, false = update available or local missing).

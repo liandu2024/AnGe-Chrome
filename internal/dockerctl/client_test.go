@@ -483,3 +483,60 @@ func TestInspectContainerDecodesNetworks(t *testing.T) {
 		t.Fatalf("unexpected network endpoint: %+v", ep)
 	}
 }
+
+func TestAPIRetriesWhenAnotherRequestAlreadyNegotiated(t *testing.T) {
+	// Keep the first request in flight while a successful ping downgrades the shared version.
+	first := make(chan struct{})
+	resume := make(chan struct{})
+	srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_ping":
+			w.Header().Set("Api-Version", "1.43")
+		case "/v1.45/containers/browser/json":
+			close(first)
+			<-resume
+			http.Error(w, "client version 1.45 is too new. Maximum supported API version is 1.43", http.StatusBadRequest)
+		case "/v1.43/containers/browser/json":
+			_, _ = io.WriteString(w, `{"State":{"Running":true}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cli, err := NewClientWithDialer(srv.BaseURL, "v1.45", srv.Listener.DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := cli.InspectContainer(context.Background(), "browser")
+		finished <- err
+	}()
+	<-first
+	err = cli.Ping(context.Background())
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreateContainerRejectsInvalidSuccessBody(t *testing.T) {
+	for _, body := range []string{"", "{}", `{"Id":" "}`, `{"Id":"test"`} {
+		srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, body)
+		}))
+		cli, err := NewClientWithDialer(srv.BaseURL, "v1.45", srv.Listener.DialContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cli.CreateContainer(context.Background(), CreateContainerSpec{Name: "ange-chrome-u-test", Image: "example:latest"})
+		srv.Close()
+		if err == nil {
+			t.Errorf("accepted create response %q without a valid container ID", body)
+		}
+	}
+}

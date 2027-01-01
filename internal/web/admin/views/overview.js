@@ -400,18 +400,7 @@ export function renderOverviewView(container, ctx) {
       const tdState = document.createElement('td');
       tdState.className = 'nowrap';
       tdState.appendChild(buildInlineStatus(stateName));
-      if (lastError) {
-        const errLine = document.createElement('div');
-        errLine.style.fontSize = '11.5px';
-        errLine.style.color = 'var(--err)';
-        errLine.style.marginTop = '2px';
-        errLine.style.maxWidth = '200px';
-        errLine.style.overflow = 'hidden';
-        errLine.style.textOverflow = 'ellipsis';
-        errLine.title = lastError;
-        errLine.textContent = lastError;
-        tdState.appendChild(errLine);
-      }
+      if (lastError) tdState.title = lastError;
 
       const tdWs = document.createElement('td');
       tdWs.className = 'mono nowrap tabular-nums';
@@ -574,6 +563,7 @@ export function renderOverviewView(container, ctx) {
   };
 
   const renderSnapshot = (data) => {
+    const previous = latestData;
     latestData = data;
     fetchedAtMs = Date.now();
     const st = data.status || {};
@@ -623,6 +613,15 @@ export function renderOverviewView(container, ctx) {
 
     renderWorkspacesTable(data);
     paintCountdownOnly();
+
+    // Report new failures once, keeping historical details on the existing status cells.
+    const previousErrors = new Map((previous?.workspaces || []).map((ws) =>
+      [ws.workspaceKey || ws.slug, ws.lastError || ws.status?.lastError]));
+    const errors = workspaces.filter((ws) => {
+      const error = ws.lastError || ws.status?.lastError;
+      return error && error !== previousErrors.get(ws.workspaceKey || ws.slug);
+    }).map((ws) => `${resolveWorkspaceDisplay(ws).displayIdentity} · ${ws.lastError || ws.status.lastError}`);
+    if (errors.length) showToast(errors.join(' / '), 'err');
 
     // Conditional Admin Browser Tabs Card (only shown when READY and has tabs)
     const tabs = Array.isArray(data.tabs) ? data.tabs : [];

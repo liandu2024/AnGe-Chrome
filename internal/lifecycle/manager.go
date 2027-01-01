@@ -86,6 +86,12 @@ type wakeFlight struct {
 	err   error
 }
 
+type drainFlight struct {
+	done  chan struct{}
+	state State
+	err   error
+}
+
 type reqTracker struct {
 	evicted   bool
 	last      WakeEvent
@@ -100,9 +106,10 @@ type Manager struct {
 	cdp    cdp.Navigator
 	opts   Options
 
-	activeWS    atomic.Int64
-	activeTasks int // guarded by mu, excludes WebSocket streams
-	wakeSeq     atomic.Int64
+	activeWS     atomic.Int64
+	activeTasks  int // guarded by mu, excludes WebSocket streams
+	wakeRequests int // guarded by mu, protects capacity until wake and navigation finish
+	wakeSeq      atomic.Int64
 
 	mu               sync.Mutex
 	startedAt        time.Time
@@ -112,7 +119,8 @@ type Manager struct {
 	lastDisconnectAt time.Time
 	keepAliveUntil   time.Time
 	flight           *wakeFlight
-	drainDone        chan struct{}
+	drain            *drainFlight
+	drainSeq         uint64
 	requests         map[string]*reqTracker
 	reqOrder         []string
 
@@ -208,10 +216,9 @@ func (m *Manager) ActiveWS() int64 {
 
 // LastActiveTime returns the exact last activity timestamp (including sub-second precision for LRU eviction).
 func (m *Manager) LastActiveTime() time.Time {
-	ws := m.activeWS.Load()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ws > 0 {
+	if m.activeWS.Load() > 0 {
 		m.lastActiveAt = m.opts.Now()
 	}
 	return m.lastActiveAt
@@ -220,7 +227,7 @@ func (m *Manager) LastActiveTime() time.Time {
 // ResetSleeping resets a non-running container manager back to clean SLEEPING state (e.g. after container cleanup).
 func (m *Manager) ResetSleeping() {
 	m.mu.Lock()
-	if m.flight == nil && m.drainDone == nil {
+	if m.flight == nil && m.drain == nil {
 		m.state = StateSleeping
 		m.lastError = ""
 		m.keepAliveUntil = time.Time{}
@@ -236,9 +243,9 @@ func (m *Manager) UpdateRuntimeConfig(idleTimeout, disconnectGrace time.Duration
 		wasDisabled := m.opts.IdleTimeout <= 0
 		m.opts.IdleTimeout = idleTimeout
 		m.opts.DisableAutoSleep = idleTimeout == 0
-		if idleTimeout == 0 {
+		if idleTimeout == 0 && !wasDisabled {
 			m.keepAliveUntil = time.Time{}
-		} else if wasDisabled && m.state == StateReady {
+		} else if idleTimeout > 0 && wasDisabled && m.state == StateReady {
 			// Start the fresh idle timer from now when re-enabling auto-sleep on a running container.
 			m.lastActiveAt = m.opts.Now()
 		}
@@ -262,10 +269,7 @@ func (m *Manager) SyncState(ctx context.Context) error {
 			m.mu.Unlock()
 			return nil
 		}
-		m.mu.Lock()
-		m.state = StateError
-		m.lastError = err.Error()
-		m.mu.Unlock()
+		m.recordSyncError(err)
 		return err
 	}
 
@@ -298,11 +302,39 @@ func (m *Manager) SyncState(ctx context.Context) error {
 	return nil
 }
 
+func (m *Manager) recordSyncError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = StateError
+	m.lastError = err.Error()
+}
+
 // State returns the current lifecycle state.
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.state
+}
+
+// Count a reserved wake even between a preceding drain and the next start.
+func (m *Manager) slotState() State {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.wakeRequests > 0 {
+		return StateWaking
+	}
+	return m.state
+}
+
+func (m *Manager) beginWakeRequest() func() {
+	m.mu.Lock()
+	m.wakeRequests++
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		m.wakeRequests--
+		m.mu.Unlock()
+	}
 }
 
 // WakeGeneration returns a positive monotonically increasing token for the current READY wake cycle, or 0 when not READY.
@@ -331,6 +363,7 @@ func (m *Manager) TriggerWake(reqID, targetURL string) (string, State) {
 	if reqID == "" {
 		reqID = NewReqID()
 	}
+	release := m.beginWakeRequest()
 	m.mu.Lock()
 	cur := m.state
 	m.mu.Unlock()
@@ -353,6 +386,7 @@ func (m *Manager) TriggerWake(reqID, targetURL string) (string, State) {
 						Message: "云浏览器已就绪",
 					})
 					m.mu.Unlock()
+					release()
 					return reqID, StateReady
 				}
 				m.mu.Unlock()
@@ -369,6 +403,7 @@ func (m *Manager) TriggerWake(reqID, targetURL string) (string, State) {
 
 	fl := m.reserveWake(reqID)
 	go func() {
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), m.opts.WakingTimeout+m.opts.StopTimeout+15*time.Second)
 		defer cancel()
 		_ = m.finishWakeRequest(ctx, reqID, targetURL, fl)
@@ -391,7 +426,7 @@ func (m *Manager) reserveWake(reqID string) *wakeFlight {
 		stage = StageNavigating
 	} else if m.flight != nil {
 		stage = m.flight.stage
-	} else if m.drainDone == nil {
+	} else if m.drain == nil {
 		m.startWakeLocked()
 	}
 	m.publishReqLocked(WakeEvent{ReqID: reqID, Stage: stage, State: StateWaking, Message: stageMessage(stage)})
@@ -446,6 +481,8 @@ func (m *Manager) EnsureAwake(ctx context.Context, reqID, targetURL string) erro
 		reqID = NewReqID()
 	}
 
+	release := m.beginWakeRequest()
+	defer release()
 	return m.finishWakeRequest(ctx, reqID, targetURL, nil)
 }
 
@@ -454,7 +491,7 @@ func (m *Manager) finishWakeRequest(ctx context.Context, reqID, targetURL string
 	if fl != nil {
 		err = waitForWake(ctx, fl)
 	} else {
-		err = m.ensureContainerReady(ctx, reqID)
+		err = m.ensureContainerReady(ctx, reqID, nil)
 	}
 	if err != nil {
 		m.mu.Lock()
@@ -517,11 +554,22 @@ func (m *Manager) probeLive(ctx context.Context) error {
 }
 
 func (m *Manager) navigateWithRecovery(ctx context.Context, reqID, targetURL string) error {
+	m.mu.Lock()
+	if m.state != StateReady {
+		m.mu.Unlock()
+		return errors.New("browser stopped before navigation")
+	}
+	drainSeq := m.drainSeq
+	m.mu.Unlock()
+
 	navCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	err := m.cdp.Navigate(navCtx, targetURL)
 	cancel()
 	if err == nil {
 		return nil
+	}
+	if m.State() != StateReady || ctx.Err() != nil {
+		return err
 	}
 
 	// If CDP became unreachable mid-flight (e.g. user closed the last browser window or Chrome
@@ -542,7 +590,7 @@ func (m *Manager) navigateWithRecovery(ctx context.Context, reqID, targetURL str
 		return ctx.Err()
 	}
 
-	if healErr := m.ensureContainerReady(ctx, reqID); healErr != nil {
+	if healErr := m.ensureContainerReady(ctx, reqID, &drainSeq); healErr != nil {
 		return healErr
 	}
 
@@ -561,12 +609,27 @@ func (m *Manager) navigateWithRecovery(ctx context.Context, reqID, targetURL str
 	return retryErr
 }
 
-func (m *Manager) ensureContainerReady(ctx context.Context, reqID string) error {
+func (m *Manager) ensureContainerReady(ctx context.Context, reqID string, recoveryDrainSeq *uint64) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		m.mu.Lock()
+		// A failed navigation may heal a crashed browser, but must never undo
+		// a subsequent sleep or workspace deletion while waiting to retry.
+		if recoveryDrainSeq != nil && *recoveryDrainSeq != m.drainSeq {
+			m.mu.Unlock()
+			return errors.New("browser stopped during navigation")
+		}
+		select {
+		case <-m.stopBg:
+			m.mu.Unlock()
+			return errors.New("browser manager closed")
+		default:
+		}
 		// If currently draining, wait for drain completion before starting fresh.
-		if m.state == StateDraining && m.drainDone != nil {
-			waitDrain := m.drainDone
+		if m.state == StateDraining && m.drain != nil {
+			waitDrain := m.drain.done
 			m.mu.Unlock()
 			select {
 			case <-waitDrain:
@@ -577,13 +640,18 @@ func (m *Manager) ensureContainerReady(ctx context.Context, reqID string) error 
 		}
 
 		if m.state == StateReady {
+			probeDrainSeq := m.drainSeq
 			m.mu.Unlock()
 			probeCtx, probeCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			liveErr := m.probeLive(probeCtx)
 			probeCancel()
+			// A canceled caller says nothing about the shared browser's health.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if liveErr == nil {
 				m.mu.Lock()
-				if m.state == StateReady {
+				if m.state == StateReady && probeDrainSeq == m.drainSeq {
 					m.lastActiveAt = m.opts.Now()
 					m.mu.Unlock()
 					return nil
@@ -594,7 +662,7 @@ func (m *Manager) ensureContainerReady(ctx context.Context, reqID string) error 
 			// Cached StateReady is stale (e.g. Chrome exited inside container or container stopped externally).
 			// Downgrade and fall through into singleflight wake & auto-heal.
 			m.mu.Lock()
-			if m.state == StateReady {
+			if m.state == StateReady && probeDrainSeq == m.drainSeq {
 				m.state = StateError
 				m.lastError = liveErr.Error()
 			}
@@ -844,18 +912,18 @@ func (m *Manager) OnWSOpen() {
 
 // OnWSClose records a closed WebSocket stream and stamps lastDisconnectAt when active streams hit zero.
 func (m *Manager) OnWSClose() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	rem := m.activeWS.Add(-1)
 	if rem < 0 {
 		m.activeWS.Store(0)
 		rem = 0
 	}
 	now := m.opts.Now()
-	m.mu.Lock()
 	m.lastActiveAt = now
 	if rem == 0 {
 		m.lastDisconnectAt = now
 	}
-	m.mu.Unlock()
 }
 
 // TouchHTTP refreshes activity timestamp on authenticated HTTP proxy traffic.
@@ -880,7 +948,7 @@ func (m *Manager) BeginTask() func() {
 }
 
 func (m *Manager) inUseLocked() bool {
-	return m.activeWS.Load() > 0 || m.activeTasks > 0 || m.keepAliveUntil.After(m.opts.Now())
+	return m.activeWS.Load() > 0 || m.activeTasks > 0 || m.wakeRequests > 0 || m.keepAliveUntil.After(m.opts.Now())
 }
 
 func (m *Manager) inUse() bool {
@@ -914,9 +982,6 @@ func (m *Manager) SleepNow(ctx context.Context) (State, error) {
 var errWorkspaceBusy = errors.New("workspace is no longer idle")
 
 func (m *Manager) sleep(ctx context.Context, onlyIdle bool) (State, error) {
-	var closeWS func() int
-	var drainDone chan struct{}
-
 	for {
 		m.mu.Lock()
 		// Recheck at the transition to DRAINING. Activity can start after LRU selection.
@@ -926,7 +991,7 @@ func (m *Manager) sleep(ctx context.Context, onlyIdle bool) (State, error) {
 			return state, errWorkspaceBusy
 		}
 		m.keepAliveUntil = time.Time{}
-		closeWS = m.opts.CloseAllWS
+		closeWS := m.opts.CloseAllWS
 
 		// If a wake cycle is currently in flight, wait for it to settle before stopping so
 		// the wake completion cannot overwrite StateSleeping back to StateReady.
@@ -940,96 +1005,69 @@ func (m *Manager) sleep(ctx context.Context, onlyIdle bool) (State, error) {
 				return m.State(), ctx.Err()
 			}
 		}
-
-		if m.state == StateSleeping {
-			m.mu.Unlock()
-			if closeWS != nil {
-				closeWS()
-			}
-			// Never blindly trust cached SLEEPING: an external `docker compose up -d` or
-			// `docker start` may have started the container after gateway SyncState ran.
-			if st, err := m.docker.InspectContainer(ctx, m.opts.TargetContainer); err != nil || !st.Running {
-				return StateSleeping, nil
-			}
-			m.mu.Lock()
-			if m.state == StateDraining && m.drainDone != nil {
-				waitDrain := m.drainDone
-				m.mu.Unlock()
-				select {
-				case <-waitDrain:
-					return m.State(), nil
-				case <-ctx.Done():
-					return m.State(), ctx.Err()
-				}
-			}
-			if m.flight != nil {
-				waitFlight := m.flight.done
-				m.mu.Unlock()
-				select {
-				case <-waitFlight:
-					continue
-				case <-ctx.Done():
-					return m.State(), ctx.Err()
-				}
-			}
-			drainDone = make(chan struct{})
-			m.state = StateDraining
-			m.drainDone = drainDone
-			m.mu.Unlock()
-			break
-		}
-		if m.state == StateDraining && m.drainDone != nil {
-			waitDrain := m.drainDone
+		if pending := m.drain; pending != nil {
 			m.mu.Unlock()
 			if closeWS != nil {
 				closeWS()
 			}
 			select {
-			case <-waitDrain:
-				return m.State(), nil
+			case <-pending.done:
+				if pending.state == StateReady && pending.err == nil {
+					// An automatic drain was canceled by new activity. Manual sleep still applies.
+					continue
+				}
+				return pending.state, pending.err
 			case <-ctx.Done():
 				return m.State(), ctx.Err()
 			}
 		}
 
-		drainDone = make(chan struct{})
-		m.state = StateDraining
-		m.drainDone = drainDone
+		wasSleeping := m.state == StateSleeping
+		drain := m.startDrainLocked()
 		m.mu.Unlock()
-		break
+		if closeWS != nil {
+			closeWS()
+		}
+		if wasSleeping {
+			// Never blindly trust cached SLEEPING: an external `docker compose up -d` or
+			// `docker start` may have started the container after gateway SyncState ran.
+			st, err := m.docker.InspectContainer(ctx, m.opts.TargetContainer)
+			if err != nil || !st.Running {
+				return m.finishDrain(drain, err, false)
+			}
+		}
+		return m.finishDrain(drain, m.executeGracefulStop(ctx), true)
 	}
+}
 
-	if closeWS != nil {
-		closeWS()
+func (m *Manager) startDrainLocked() *drainFlight {
+	m.drainSeq++
+	m.state = StateDraining
+	m.drain = &drainFlight{done: make(chan struct{})}
+	return m.drain
+}
+
+func (m *Manager) finishDrain(drain *drainFlight, err error, notify bool) (State, error) {
+	if m.opts.AllowMissingContainer && errors.Is(err, dockerctl.ErrContainerNotFound) {
+		err = nil
 	}
-
-	err := m.executeGracefulStop(ctx)
-
 	m.mu.Lock()
 	if err != nil {
-		if m.opts.AllowMissingContainer && errors.Is(err, dockerctl.ErrContainerNotFound) {
-			m.state = StateSleeping
-			m.lastError = ""
-			err = nil
-		} else {
-			m.state = StateError
-			m.lastError = err.Error()
-		}
+		m.state = StateError
+		m.lastError = err.Error()
 	} else {
 		m.state = StateSleeping
 		m.lastError = ""
 	}
-	m.drainDone = nil
-	close(drainDone)
-	finalState := m.state
+	drain.state, drain.err = m.state, err
+	m.drain = nil
+	close(drain.done)
 	onSleep := m.opts.OnSleep
 	m.mu.Unlock()
-
-	if finalState == StateSleeping && err == nil && onSleep != nil {
+	if notify && err == nil && onSleep != nil {
 		onSleep()
 	}
-
-	return finalState, err
+	return drain.state, drain.err
 }
 
 func (m *Manager) executeGracefulStop(ctx context.Context) error {
@@ -1047,14 +1085,12 @@ func (m *Manager) executeGracefulStop(ctx context.Context) error {
 
 // Status returns a consistent point-in-time StatusSnapshot.
 func (m *Manager) Status() StatusSnapshot {
-	ws := m.activeWS.Load()
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
+	ws := m.activeWS.Load()
 	now := m.opts.Now()
 	lastActive := m.lastActiveAt
-	if ws > 0 || m.activeTasks > 0 {
+	if ws > 0 || m.activeTasks > 0 || m.wakeRequests > 0 {
 		lastActive = now
 	}
 
@@ -1086,7 +1122,7 @@ func (m *Manager) Status() StatusSnapshot {
 
 func (m *Manager) computeSleepDeadlineLocked(now time.Time, ws int64) time.Time {
 	base := m.lastActiveAt
-	if ws > 0 || m.activeTasks > 0 {
+	if ws > 0 || m.activeTasks > 0 || m.wakeRequests > 0 {
 		base = now
 	}
 	deadline := base.Add(m.opts.IdleTimeout)
@@ -1117,11 +1153,10 @@ func (m *Manager) idleLoop() {
 }
 
 func (m *Manager) checkIdleOnce() {
-	ws := m.activeWS.Load()
-
 	m.mu.Lock()
+	ws := m.activeWS.Load()
 	now := m.opts.Now()
-	if ws > 0 || m.activeTasks > 0 {
+	if ws > 0 || m.activeTasks > 0 || m.wakeRequests > 0 {
 		m.lastActiveAt = now
 		m.mu.Unlock()
 		return
@@ -1164,9 +1199,7 @@ func (m *Manager) checkIdleOnce() {
 		return
 	}
 
-	drainDone := make(chan struct{})
-	m.state = StateDraining
-	m.drainDone = drainDone
+	drain := m.startDrainLocked()
 	m.mu.Unlock()
 
 	// Last-moment check before closing browser: if a WS stream just connected, abort drain back to READY.
@@ -1174,28 +1207,12 @@ func (m *Manager) checkIdleOnce() {
 		m.mu.Lock()
 		m.state = StateReady
 		m.lastActiveAt = m.opts.Now()
-		m.drainDone = nil
-		close(drainDone)
+		drain.state = m.state
+		m.drain = nil
+		close(drain.done)
 		m.mu.Unlock()
 		return
 	}
 
-	err := m.executeGracefulStop(context.Background())
-
-	m.mu.Lock()
-	if err != nil {
-		m.state = StateError
-		m.lastError = err.Error()
-	} else {
-		m.state = StateSleeping
-		m.lastError = ""
-	}
-	m.drainDone = nil
-	close(drainDone)
-	onSleep := m.opts.OnSleep
-	m.mu.Unlock()
-
-	if err == nil && onSleep != nil {
-		onSleep()
-	}
+	m.finishDrain(drain, m.executeGracefulStop(context.Background()), true)
 }

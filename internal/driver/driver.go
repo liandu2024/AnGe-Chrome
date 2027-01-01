@@ -93,6 +93,9 @@ func newBaseDriver(name, scheme, upstreamAddr, cdpAddr, user, pass string, skipT
 		cdpClient: &http.Client{
 			Transport: cdpTr,
 			Timeout:   2 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }

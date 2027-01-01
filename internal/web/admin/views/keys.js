@@ -295,10 +295,30 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
     container.querySelector('#snippet-pre').textContent = buildSnippetText('');
   };
 
+  const copySecret = async (id, name, plain, ttlSec) => {
+    const copied = await copyToClipboard(plain, t('keys.copiedKeyToast', { name }));
+    if (copied || disposed || !plain) return;
+    const findRow = () => Array.from(container.querySelectorAll('[data-secret-id]'))
+      .find((row) => row.dataset.secretId === id);
+    if (!findRow()) return;
+    if (!revealedMap.has(id)) {
+      revealedMap.set(id, { plain, expiresAtMs: Date.now() + ttlSec * 1000 });
+      renderTable();
+    }
+    const code = findRow()?.querySelector('.secret-code');
+    if (!code || code.textContent !== plain) return;
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+
   const doRevealAndMaybeCopy = async (id, name, mode) => {
     try {
       const res = await api.revealKey(id, mode);
-      const ttlSec = res.maskAfterSec || 30;
+      if (disposed) return;
+      const ttlSec = Math.min(30, Number(res.maskAfterSec) || 30);
       if (mode === 'view') {
         revealedMap.set(id, {
           plain: res.key,
@@ -308,11 +328,11 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         renderSnippet();
         showToast(t('keys.revealedToast', { sec: ttlSec }), 'ok');
       } else {
-        await copyToClipboard(res.key, t('keys.copiedKeyToast', { name }));
+        await copySecret(id, name, res.key, ttlSec);
       }
       return res.key;
     } catch (err) {
-      showToast(err.message || t('keys.revealFail'), 'err');
+      if (!disposed) showToast(err.message || t('keys.revealFail'), 'err');
       return '';
     }
   };
@@ -369,6 +389,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
     const maskInfo = buildExactMaskedSecret(prefix, suffix, masked, secretLength);
 
     const line = document.createElement('div');
+    line.dataset.secretId = id;
     line.className = isRevealed ? 'secret-line is-revealed' : 'secret-line';
 
     const keyPrefix = document.createElement('span');
@@ -444,7 +465,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         e.stopPropagation();
         const cur = revealedMap.get(id);
         if (cur && cur.expiresAtMs > Date.now()) {
-          copyToClipboard(cur.plain, t('keys.copiedKeyToast', { name }));
+          copySecret(id, name, cur.plain, 30);
         } else {
           doRevealAndMaybeCopy(id, name, 'copy');
         }
@@ -555,7 +576,8 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             namespace: nsCheck.value,
             scopes: ALL_SCOPES,
           });
-          closeModal();
+          if (disposed) return;
+          if (dialog.isConnected) closeModal();
           showToast(t('keys.updatedToast', { name }), 'ok');
           await loadKeys();
         } catch (err) {
@@ -641,6 +663,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
         try {
           data = await api.getKeyPolicy(keyId);
         } catch (err) {
+          if (disposed || !dialog.isConnected) return;
           closeModal();
           showToast(err.message || t('keys.loadPolicyFail'), 'err');
           return;
@@ -1482,7 +1505,8 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                 localStorage.setItem(`ange_chrome_policy_updated:${res.namespace}`, String(Date.now()));
               } catch (_) {}
             }
-            closeModal();
+            if (disposed) return;
+            if (dialog.isConnected) closeModal();
             await loadKeys();
             if (res && Number(res.activeAffectedCount) > 0) {
               showToast(t('st.savedActiveNoticeToast', { n: res.activeAffectedCount }), 'ok');
@@ -1545,14 +1569,14 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             payload.scrollbarStyle = normalizeScrollbar(state.scrollbarStyle);
           }
           if (state.customLifecycle) {
-            const idleVal = parseInt(idleInput.value, 10);
-            if (!Number.isFinite(idleVal) || idleVal < 0 || idleVal > 1440) {
+            const idleVal = idleInput.valueAsNumber;
+            if (!Number.isInteger(idleVal) || idleVal < 0 || idleVal > 1440) {
               showToast(t('keys.idleRangeWarn'), 'warn');
               idleInput.focus();
               return;
             }
-            const keepVal = parseInt(keepInput.value, 10);
-            if (!Number.isFinite(keepVal) || keepVal < 1 || keepVal > 1440) {
+            const keepVal = keepInput.valueAsNumber;
+            if (!Number.isInteger(keepVal) || keepVal < 1 || keepVal > 1440) {
               showToast(t('keys.keepRangeWarn'), 'warn');
               keepInput.focus();
               return;
@@ -1570,7 +1594,8 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
                 localStorage.setItem(`ange_chrome_policy_updated:${res.namespace}`, String(Date.now()));
               } catch (_) {}
             }
-            closeModal();
+            if (disposed) return;
+            if (dialog.isConnected) closeModal();
             await loadKeys();
             if (res && Number(res.activeAffectedCount) > 0) {
               showToast(t('st.savedActiveNoticeToast', { n: res.activeAffectedCount }), 'ok');
@@ -2025,7 +2050,8 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           };
           if (nsCheck.value) payload.namespace = nsCheck.value;
           const res = await api.createKey(payload);
-          closeModal();
+          if (disposed) return;
+          if (dialog.isConnected) closeModal();
           if (res.item && res.key) {
             revealedMap.set(res.item.id, {
               plain: res.key,

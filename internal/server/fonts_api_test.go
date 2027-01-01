@@ -145,20 +145,12 @@ func (z *zeroFillReader) Read(p []byte) (int, error) {
 		p = p[:rem]
 	}
 	n := 0
-	for n < len(p) {
-		cur := z.pos + int64(n)
-		if cur < int64(len(z.prefix)) {
-			copied := copy(p[n:], z.prefix[cur:])
-			n += copied
-		} else {
-			for i := n; i < len(p); i++ {
-				p[i] = 0
-			}
-			n = len(p)
-		}
+	if z.pos < int64(len(z.prefix)) {
+		n = copy(p, z.prefix[z.pos:])
 	}
-	z.pos += int64(n)
-	return n, nil
+	clear(p[n:])
+	z.pos += int64(len(p))
+	return len(p), nil
 }
 
 func newFontsTestServer(t *testing.T, stateless bool) (*Server, *store.Store, string, []*http.Cookie, string) {
@@ -376,22 +368,27 @@ func TestFontsAdminAPISecurityStreamingUploadDeleteSettingsAndPerKeyScrollbar(t 
 		t.Fatalf("expected Cache-Control: no-store, got %q", get1.Header().Get("Cache-Control"))
 	}
 	var fontsResp1 struct {
-		OK                 bool                          `json:"ok"`
-		FontsDir           string                        `json:"fontsDir"`
-		FontFallback       string                        `json:"fontFallback"`
-		ScrollbarStyle     string                        `json:"scrollbarStyle"`
-		FontRevision       int64                         `json:"fontRevision"`
-		MaxFileBytes       int64                         `json:"maxFileBytes"`
-		Builtin            []fonts.BuiltinFontStatus     `json:"builtin"`
-		ProprietaryRefs    []fonts.ProprietaryFontStatus `json:"proprietaryRefs"`
-		CustomFiles        []fonts.CustomFontFile        `json:"customFiles"`
-		AvailableFallbacks []string                      `json:"availableFallbacks"`
+		OK                      bool                          `json:"ok"`
+		FontsDir                string                        `json:"fontsDir"`
+		FontFallback            string                        `json:"fontFallback"`
+		FontLatinFallback       string                        `json:"fontLatinFallback"`
+		ScrollbarStyle          string                        `json:"scrollbarStyle"`
+		FontRevision            int64                         `json:"fontRevision"`
+		MaxFileBytes            int64                         `json:"maxFileBytes"`
+		Builtin                 []fonts.BuiltinFontStatus     `json:"builtin"`
+		ProprietaryRefs         []fonts.ProprietaryFontStatus `json:"proprietaryRefs"`
+		CustomFiles             []fonts.CustomFontFile        `json:"customFiles"`
+		AvailableFallbacks      []string                      `json:"availableFallbacks"`
+		AvailableLatinFallbacks []string                      `json:"availableLatinFallbacks"`
 	}
 	if err := json.Unmarshal(get1.Body.Bytes(), &fontsResp1); err != nil {
 		t.Fatalf("unmarshal fontsResp1: %v", err)
 	}
-	if !fontsResp1.OK || fontsResp1.FontsDir != fontsDir || fontsResp1.FontFallback != "HarmonyOS Sans SC" || fontsResp1.ScrollbarStyle != "overlay" || fontsResp1.MaxFileBytes != 128<<20 {
+	if !fontsResp1.OK || fontsResp1.FontsDir != fontsDir || fontsResp1.FontFallback != "HarmonyOS Sans SC" || fontsResp1.FontLatinFallback != "" || fontsResp1.ScrollbarStyle != "overlay" || fontsResp1.MaxFileBytes != 128<<20 {
 		t.Fatalf("unexpected initial GET /admin/api/fonts: %+v", fontsResp1)
+	}
+	if len(fontsResp1.AvailableLatinFallbacks) < 2 || fontsResp1.AvailableLatinFallbacks[0] != "Inter" {
+		t.Fatalf("expected Inter baseline in availableLatinFallbacks, got %v", fontsResp1.AvailableLatinFallbacks)
 	}
 	var checkedPF, checkedSK bool
 	for _, pr := range fontsResp1.ProprietaryRefs {
@@ -629,6 +626,81 @@ func TestFontsAdminAPISecurityStreamingUploadDeleteSettingsAndPerKeyScrollbar(t 
 		t.Fatalf("delete Kaiti.ttc failed: %d %s", delKaitiRec.Code, delKaitiRec.Body.String())
 	}
 
+	// 6b. Upload custom Latin font (SF-Pro.ttf), select as fontLatinFallback, verify classification & auto-reset on delete
+	sfProTTF := buildTestSFNT("\x00\x01\x00\x00", []syntheticNameRec{
+		{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 16, text: "SF Pro", utf16BE: true},
+	})
+	sfStream, sfCT := buildMultipartStream("file", "SF-Pro.ttf", bytes.NewReader(sfProTTF))
+	sfUpRec := doAdminReq(http.MethodPost, "/admin/api/fonts/upload", sfStream, sfCT)
+	if sfUpRec.Code != http.StatusOK {
+		t.Fatalf("upload SF-Pro.ttf failed: %d %s", sfUpRec.Code, sfUpRec.Body.String())
+	}
+	getAfterSF := doAdminReq(http.MethodGet, "/admin/api/fonts", nil, "")
+	var fontsAfterSF struct {
+		AvailableFallbacks      []string `json:"availableFallbacks"`
+		AvailableLatinFallbacks []string `json:"availableLatinFallbacks"`
+	}
+	if err := json.Unmarshal(getAfterSF.Body.Bytes(), &fontsAfterSF); err != nil {
+		t.Fatalf("unmarshal fontsAfterSF: %v", err)
+	}
+	foundSFInLatin := false
+	for _, f := range fontsAfterSF.AvailableLatinFallbacks {
+		if f == "SF Pro" {
+			foundSFInLatin = true
+		}
+	}
+	if !foundSFInLatin {
+		t.Fatalf("expected SF Pro in availableLatinFallbacks, got %v", fontsAfterSF.AvailableLatinFallbacks)
+	}
+	for _, f := range fontsAfterSF.AvailableFallbacks {
+		if f == "SF Pro" {
+			t.Fatalf("pure-Latin SF Pro must not appear in CJK availableFallbacks: %v", fontsAfterSF.AvailableFallbacks)
+		}
+	}
+
+	// PUT /admin/api/settings updates fontLatinFallback="SF Pro"
+	curSettingsRec2 := doAdminReq(http.MethodGet, "/admin/api/settings", nil, "")
+	var curSettingsWrap2 struct {
+		Settings map[string]any `json:"settings"`
+	}
+	_ = json.Unmarshal(curSettingsRec2.Body.Bytes(), &curSettingsWrap2)
+	curSettingsWrap2.Settings["fontLatinFallback"] = "SF Pro"
+	putLatinBytes, _ := json.Marshal(curSettingsWrap2.Settings)
+	putLatinRec := doAdminReq(http.MethodPut, "/admin/api/settings", bytes.NewReader(putLatinBytes), "application/json")
+	if putLatinRec.Code != http.StatusOK {
+		t.Fatalf("PUT fontLatinFallback=SF Pro failed: %d %s", putLatinRec.Code, putLatinRec.Body.String())
+	}
+	var putLatinResp struct {
+		OK                       bool                  `json:"ok"`
+		FontFallbackChanged      bool                  `json:"fontFallbackChanged"`
+		FontLatinFallbackChanged bool                  `json:"fontLatinFallbackChanged"`
+		Settings                 store.RuntimeSettings `json:"settings"`
+	}
+	if err := json.Unmarshal(putLatinRec.Body.Bytes(), &putLatinResp); err != nil {
+		t.Fatalf("unmarshal putLatinResp: %v", err)
+	}
+	if !putLatinResp.OK || !putLatinResp.FontFallbackChanged || !putLatinResp.FontLatinFallbackChanged || putLatinResp.Settings.FontLatinFallback != "SF Pro" {
+		t.Fatalf("unexpected putLatinResp: %+v", putLatinResp)
+	}
+
+	// Deleting SF-Pro.ttf auto-resets fontLatinFallback back to "" (follow CJK)
+	delSFRec := doAdminReq(http.MethodDelete, "/admin/api/fonts/custom?name=SF-Pro.ttf", nil, "")
+	if delSFRec.Code != http.StatusOK {
+		t.Fatalf("delete SF-Pro.ttf failed: %d %s", delSFRec.Code, delSFRec.Body.String())
+	}
+	var delSFResp struct {
+		OK                 bool                  `json:"ok"`
+		FallbackReset      bool                  `json:"fallbackReset"`
+		LatinFallbackReset bool                  `json:"latinFallbackReset"`
+		Settings           store.RuntimeSettings `json:"settings"`
+	}
+	if err := json.Unmarshal(delSFRec.Body.Bytes(), &delSFResp); err != nil {
+		t.Fatalf("unmarshal delSFResp: %v", err)
+	}
+	if !delSFResp.OK || delSFResp.FallbackReset || !delSFResp.LatinFallbackReset || delSFResp.Settings.FontLatinFallback != "" {
+		t.Fatalf("expected deleting active SF-Pro.ttf to reset fontLatinFallback to empty, got %+v", delSFResp)
+	}
+
 	// Verify audit trail captured font_uploaded and font_deleted
 	audits := st.ListAudit(store.AuditCategoryAll, 50)
 	var sawUploaded, sawDeleted bool
@@ -723,6 +795,10 @@ func TestAdminFontsFrontendSubtabKeysDrawerAndStitchMetadataContract(t *testing.
 		`data-spanel="fonts"`,
 		`id="st-font-match-card"`,
 		`id="st-font-fallback"`,
+		`id="st-font-latin-fallback"`,
+		`fontLatinFallback`,
+		`st.fontLatinFallbackName`,
+		`st.fontLatinOptFollowCjk`,
 		`id="st-font-builtin-card"`,
 		`id="st-font-builtin-list"`,
 		`id="st-font-custom-card"`,
@@ -843,4 +919,98 @@ func TestFontBatchRejectsInvalidPartBeforeCommit(t *testing.T) {
 	if err == nil || before != s.store.GetSettings().FontRevision {
 		t.Errorf("failed batch changed disk or font revision: %v", s.store.GetSettings().FontRevision)
 	}
+}
+
+func TestFontDeleteRestoresFileOnRevisionFailure(t *testing.T) {
+	s, st, dir, _, _ := newFontsTestServer(t, false)
+	font := buildTestSFNT("OTTO", []syntheticNameRec{{platformID: 3, encodingID: 1, languageID: 0x0409, nameID: 1, text: "SF Pro", utf16BE: true}})
+	if _, err := fonts.SaveCustomFont(dir, "current.otf", bytes.NewReader(font), fonts.MaxFontFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.UpdateSettings(st.GetSettings().WithFontLatinFallback("SF Pro"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make only the final state rename fail. The shared fonts directory remains writable.
+	state := filepath.Join(s.cfg.DataDir, "state.json")
+	if err := os.Rename(state, state+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(state); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(state+".orig", state); err != nil {
+			t.Error(err)
+		}
+	})
+	req := httptest.NewRequest(http.MethodDelete, "/admin/api/fonts/custom?name=current.otf", nil)
+	w := httptest.NewRecorder()
+	s.handleAdminFontsCustomDelete(w, req)
+	if w.Code != 500 || !strings.Contains(w.Body.String(), "font_revision_update_failed") {
+		t.Fatalf("unexpected response %d %s", w.Code, w.Body.String())
+	}
+	after := st.GetSettings()
+	if after.FontRevision != before.FontRevision || after.FontLatinFallback != before.FontLatinFallback {
+		t.Errorf("failed deletion changed settings: revision %d, Latin fallback %q", after.FontRevision, after.FontLatinFallback)
+	}
+	for _, entry := range st.ListAudit(store.AuditCategoryAll, 50) {
+		if entry.Action == "font_deleted" {
+			t.Error("failed deletion added a success audit")
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dir, fonts.CustomSubdir, "current.otf"))
+	if err != nil || !bytes.Equal(got, font) {
+		t.Fatalf("failed deletion lost original font: %v", err)
+	}
+}
+
+func TestFontUploadRejectsDirectoryAndReportsReplacedFallbacks(t *testing.T) {
+	s, st, dir, _, _ := newFontsTestServer(t, false)
+	old := buildTestTTC([][]syntheticNameRec{
+		{{platformID: 3, encodingID: 1, languageID: 0x409, nameID: 1, text: "PingFang SC", utf16BE: true}},
+		{{platformID: 3, encodingID: 1, languageID: 0x409, nameID: 1, text: "SF Pro", utf16BE: true}},
+	})
+	replacement := buildTestSFNT("OTTO", []syntheticNameRec{{platformID: 3, encodingID: 1, languageID: 0x409, nameID: 1, text: "New CJK", utf16BE: true}})
+	upload := func(name string) *httptest.ResponseRecorder {
+		body, ct := buildMultipartStream("file", name, bytes.NewReader(replacement))
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/fonts/upload", body)
+		req.Header.Set("Content-Type", ct)
+		w := httptest.NewRecorder()
+		s.handleAdminFontsUpload(w, req)
+		return w
+	}
+	if _, err := fonts.SaveCustomFont(dir, "current.ttc", bytes.NewReader(old), fonts.MaxFontFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("directory", func(t *testing.T) {
+		before := st.GetSettings().FontRevision
+		w := upload("subdirectory/current.ttc")
+		got, err := os.ReadFile(filepath.Join(dir, fonts.CustomSubdir, "current.ttc"))
+		if w.Code != http.StatusBadRequest || st.GetSettings().FontRevision != before || err != nil || !bytes.Equal(got, old) {
+			t.Fatalf("directory-prefixed upload returned %d, preserved original %v, error %v", w.Code, bytes.Equal(got, old), err)
+		}
+	})
+	t.Run("replacement", func(t *testing.T) {
+		settings := st.GetSettings().WithFontLatinFallback("SF Pro")
+		settings.FontFallback = "PingFang SC"
+		if _, err := st.UpdateSettings(settings, ""); err != nil {
+			t.Fatal(err)
+		}
+		w := upload("current.ttc")
+		var result struct {
+			FallbackReset      bool                  `json:"fallbackReset"`
+			LatinFallbackReset bool                  `json:"latinFallbackReset"`
+			Settings           store.RuntimeSettings `json:"settings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != 200 || !result.FallbackReset || !result.LatinFallbackReset || result.Settings.FontFallback != store.DefaultFontFallback || result.Settings.FontLatinFallback != "" {
+			t.Fatalf("replacement returned %d, reset flags %v/%v, fallbacks %q/%q", w.Code, result.FallbackReset, result.LatinFallbackReset, result.Settings.FontFallback, result.Settings.FontLatinFallback)
+		}
+	})
 }

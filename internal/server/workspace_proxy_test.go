@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -438,6 +439,28 @@ func TestWorkspaceProxyAPI_VerifyBindManagedPolicyAndSleepCleanup(t *testing.T) 
 		t.Fatalf("standalone namespace policy was polluted by open-box proxy: %+v", polStandalone)
 	}
 
+	// Renewing an existing listener must preserve streams but never claim that
+	// a failed policy write succeeded. Recover on the next heartbeat.
+	policyPath := filepath.Join(policyDir, store.PolicyDirName("open-box"), store.ChromeManagedPolicyFileName)
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(policyPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	renew := map[string]any{"proxyServer": socksPrefix + "obuser:obpass@127.0.0.1:" + upstreamPort}
+	resp, body = doReq(openBoxPlainKey, http.MethodPut, "/api/v1/workspaces/proxy", renew)
+	if resp.StatusCode != 500 || !strings.Contains(string(body), "proxy_policy_sync_failed") || srvHandler.activeNamespaceLocalProxy("open-box") != bindOut.LocalProxy {
+		t.Errorf("renewal failed to report persistence error or dropped live proxy: %d %s", resp.StatusCode, body)
+	}
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = doReq(openBoxPlainKey, http.MethodPut, "/api/v1/workspaces/proxy", renew)
+	if resp.StatusCode != 200 || readNSPolicy("open-box")["ProxySettings"] == nil {
+		t.Fatalf("renewal did not restore policy: %d %s", resp.StatusCode, body)
+	}
+
 	// 6. DELETE /api/v1/workspaces/proxy -> unbinds and removes ProxySettings/QuicAllowed/WebRtcIPHandling from ManagedPolicy!
 	delResp, delBody := doReq(openBoxPlainKey, http.MethodDelete, "/api/v1/workspaces/proxy", nil)
 	if delResp.StatusCode != http.StatusOK {
@@ -854,17 +877,32 @@ func TestWorkspaceProxyPoolMode_LeaseExpiryRetryRaceShutdownAndOrphanReconcile(t
 		t.Fatal(err)
 	}
 	advance(35 * time.Second)
-	waitUntil("listener expiry during unwritable policy", func() bool {
-		return srvHandler.activeNamespaceLocalProxy("open-box") == ""
+	waitUntil("listener expiry and failed policy write queued for retry", func() bool {
+		srvHandler.pendingProxySyncMu.Lock()
+		_, pending := srvHandler.pendingProxySyncNS["open-box"]
+		srvHandler.pendingProxySyncMu.Unlock()
+		return pending && srvHandler.activeNamespaceLocalProxy("open-box") == ""
 	})
-	// Restore file with stale ProxySettings while directory block is lifted -> OnSweep retry must strip it!
-	if err := os.Remove(nsPolicyPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(nsPolicyPath, []byte(orphanStale), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// The sweep must observe either the blocked path or the stale file.
+	// A successful sweep between Remove and WriteFile would finish the
+	// retry before the test had restored its fixture.
+	func() {
+		srvHandler.policySyncMu.Lock()
+		defer srvHandler.policySyncMu.Unlock()
+		if err := os.Remove(nsPolicyPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nsPolicyPath, []byte(orphanStale), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	waitUntil("sweep retry strips stale ProxySettings after transient failure", func() bool {
+		srvHandler.pendingProxySyncMu.Lock()
+		_, pending := srvHandler.pendingProxySyncNS["open-box"]
+		srvHandler.pendingProxySyncMu.Unlock()
+		if pending {
+			return false
+		}
 		raw, err := os.ReadFile(nsPolicyPath)
 		if err != nil {
 			return false
@@ -943,5 +981,50 @@ func TestWorkspaceProxyPoolMode_LeaseExpiryRetryRaceShutdownAndOrphanReconcile(t
 		if _, exists := polAfterClose[k]; exists {
 			t.Fatalf("Server.Close() left stale %s in %s: %+v", k, nsPolicyPath, polAfterClose)
 		}
+	}
+}
+
+func TestChangingPrivateURLPolicyRestrictsExistingBridge(t *testing.T) {
+	for _, scope := range []string{"namespace", "global"} {
+		t.Run(scope, func(t *testing.T) {
+			s, _ := newWorkspaceAPITestServer(t, store.UIModeStandard)
+			key, _, err := s.store.CreateAPIKey(store.CreateKeyInput{Name: "demo", Namespace: "demo"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Use only in-memory listeners and the existing bridge callbacks.
+			_ = s.proxyBridge.Close()
+			pn := newServerPipeNet()
+			s.initProxyBridge(Dependencies{ProxyBridgeListenFn: pn.listen, ProxyBridgeDialFn: pn.dial})
+			setPrivate := func(allow bool) {
+				rec := httptest.NewRecorder()
+				if scope == "namespace" {
+					req := httptest.NewRequest(http.MethodPut, "/admin/api/keys/"+key.ID+"/policy", strings.NewReader(fmt.Sprintf(`{"allowPrivateUrls":%t}`, allow)))
+					s.handleAdminKeyPolicy(rec, req, key.ID)
+				} else {
+					cfg := s.store.GetSettings()
+					cfg.AllowPrivateURLs = allow
+					body, _ := json.Marshal(cfg)
+					s.handleAdminSettings(rec, httptest.NewRequest(http.MethodPut, "/admin/api/settings", bytes.NewReader(body)))
+				}
+				if rec.Code != 200 || s.effectivePolicy("demo").AllowPrivateURLs != allow {
+					t.Fatalf("set policy failed: %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			setPrivate(true)
+			upstream, _, err := cdp.ValidateWorkspaceUpstreamProxy("socks5://proxy.test:1080", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, _, err := s.proxyBridge.Bind("demo", upstream, time.Minute, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setPrivate(false)
+			after, _, changed, err := s.proxyBridge.BindOrRenew("demo", upstream, time.Minute, false)
+			if err != nil || changed || after != before {
+				t.Errorf("active bridge still needed policy change: changed=%t err=%v", changed, err)
+			}
+		})
 	}
 }

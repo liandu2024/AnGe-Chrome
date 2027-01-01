@@ -144,7 +144,7 @@ type Manager struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	checkMu sync.Mutex
+	checkSlot chan struct{}
 
 	mu                  sync.RWMutex
 	settings            store.UpdateSettings
@@ -155,6 +155,7 @@ type Manager struct {
 	hasRemoteChrome     bool
 	chromeUpdateAvail   bool
 	chromeUpdating      bool
+	pullGeneration      uint64
 	chromeProgressPct   int
 	chromeProgressStage string
 	chromeProgressText  string
@@ -225,6 +226,7 @@ func NewManager(opts Options) *Manager {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m := &Manager{
+		checkSlot:         make(chan struct{}, 1),
 		opts:              opts,
 		cfg:               opts.Config,
 		store:             opts.Store,
@@ -273,16 +275,22 @@ func IsLocalDevelopmentImage(imageRef string) bool {
 // Close gracefully stops background update checks and waits for in-flight workers to exit.
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
+		// Serialize cancellation with the final worker admission and wg.Add.
+		m.mu.Lock()
 		m.bgCancel()
+		m.mu.Unlock()
 		m.wg.Wait()
 	})
 }
 
 // NotifySettingsChanged hot-updates the scheduler's cached UpdateSettings immediately after PUT /admin/api/settings.
 func (m *Manager) NotifySettingsChanged(upd store.UpdateSettings) {
-	clean := store.NormalizeUpdateSettings(upd)
 	m.mu.Lock()
-	m.settings = clean
+	// Concurrent saves can notify us out of order.
+	if m.store != nil {
+		upd = m.store.GetSettings().Updates
+	}
+	m.settings = store.NormalizeUpdateSettings(upd)
 	m.mu.Unlock()
 }
 
@@ -329,6 +337,12 @@ func (m *Manager) refreshLocalDockerState(ctx context.Context) {
 
 	// 2. Inspect local BROWSER_IMAGE metadata and sync PoolManager's targetImageID
 	if m.imgCtrl != nil {
+		m.mu.RLock()
+		generation, updating := m.pullGeneration, m.chromeUpdating
+		m.mu.RUnlock()
+		if updating {
+			return
+		}
 		info, err := m.imgCtrl.InspectImage(ctx, m.browserImageRef)
 		missing := errors.Is(err, dockerctl.ErrImageNotFound)
 		if missing || (err == nil && strings.TrimSpace(info.ID) != "") {
@@ -336,12 +350,16 @@ func (m *Manager) refreshLocalDockerState(ctx context.Context) {
 				info = dockerctl.ImageInfo{}
 			}
 			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.pullGeneration != generation {
+				// The worker owns the new tag and pool target once a pull starts.
+				return
+			}
 			m.localImage = info
 			m.hasLocalImage = !missing
 			if m.hasRemoteChrome {
 				m.chromeUpdateAvail = missing || !CompareLocalAndRemote(info, m.remoteChrome)
 			}
-			m.mu.Unlock()
 			if m.pool != nil {
 				m.pool.SetTargetBrowserImageID(info.ID)
 			}
@@ -416,10 +434,10 @@ func (m *Manager) EvaluateScheduleAt(ctx context.Context, now time.Time) bool {
 	m.mu.Unlock()
 
 	snap, err := m.checkInternal(ctx, TargetChrome, "低峰自动更新调度", "-", true)
-	if err != nil || !snap.Chrome.UpdateAvailable {
+	if err != nil || ctx.Err() != nil || !snap.Chrome.UpdateAvailable {
 		return false
 	}
-	return m.StartChromeUpdateWithActor(TriggerSchedule, "低峰自动更新调度", "-") == nil
+	return m.startChromeUpdate(TriggerSchedule, "低峰自动更新调度", "-", &cfg) == nil
 }
 
 // CheckNow performs an immediate upstream check for target ("all" | "chrome" | "gateway") and returns the fresh Snapshot.
@@ -433,8 +451,22 @@ func (m *Manager) CheckNowWithActor(ctx context.Context, target, actor, ip strin
 }
 
 func (m *Manager) checkInternal(ctx context.Context, target, actor, ip string, silent bool) (Snapshot, error) {
-	m.checkMu.Lock()
-	defer m.checkMu.Unlock()
+	// A slow registry must not keep queued HTTP requests or shutdown waiting
+	// past their own cancellation deadlines.
+	select {
+	case <-ctx.Done():
+		return Snapshot{}, ctx.Err()
+	case <-m.bgCtx.Done():
+		return Snapshot{}, m.bgCtx.Err()
+	case m.checkSlot <- struct{}{}:
+		defer func() { <-m.checkSlot }()
+	}
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	if err := m.bgCtx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 
 	normTarget := strings.ToLower(strings.TrimSpace(target))
 	if normTarget == "" {
@@ -540,6 +572,13 @@ func (m *Manager) StartChromeUpdate(trigger string) error {
 
 // StartChromeUpdateWithActor triggers an asynchronous single-flight Chrome update with explicit audit actor & client IP.
 func (m *Manager) StartChromeUpdateWithActor(trigger, actor, ip string) error {
+	return m.startChromeUpdate(trigger, actor, ip, nil)
+}
+
+func (m *Manager) startChromeUpdate(trigger, actor, ip string, scheduled *store.UpdateSettings) error {
+	if err := m.bgCtx.Err(); err != nil {
+		return err
+	}
 	if m.imgCtrl == nil {
 		return ErrImageControlUnavailable
 	}
@@ -564,6 +603,17 @@ func (m *Manager) StartChromeUpdateWithActor(trigger, actor, ip string) error {
 	}
 
 	m.mu.Lock()
+	if err := m.bgCtx.Err(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if scheduled != nil && (!m.settings.ChromeAutoUpdate ||
+		scheduled.ChromeScheduleFreq != m.settings.ChromeScheduleFreq ||
+		scheduled.ChromeScheduleWeekday != m.settings.ChromeScheduleWeekday ||
+		scheduled.ChromeScheduleHour != m.settings.ChromeScheduleHour) {
+		m.mu.Unlock()
+		return errors.New("automatic update schedule changed during check")
+	}
 	if m.chromeUpdating {
 		m.mu.Unlock()
 		return ErrUpdateInProgress
@@ -573,6 +623,8 @@ func (m *Manager) StartChromeUpdateWithActor(trigger, actor, ip string) error {
 		return ErrAlreadyUpToDate
 	}
 	m.chromeUpdating = true
+	m.pullGeneration++
+	m.wg.Add(1)
 	m.chromeProgressPct = 1
 	m.chromeProgressStage = "pulling"
 	m.chromeProgressText = "Preparing image pull..."
@@ -583,7 +635,6 @@ func (m *Manager) StartChromeUpdateWithActor(trigger, actor, ip string) error {
 
 	m.recordAudit(AuditChromeUpdateStarted, actor, ip, fmt.Sprintf("开始拉取并平滑更新云端 Chrome 镜像 (%s, 触发方式=%s)", imageRef, trigger))
 
-	m.wg.Add(1)
 	go m.runChromeUpdateWorker(imageRef, pruneOld, trigger, actor, ip)
 	return nil
 }
@@ -634,6 +685,14 @@ func (m *Manager) runChromeUpdateWorker(imageRef string, pruneOld bool, trigger,
 	}
 
 	newImgInfo, inspErr := m.imgCtrl.InspectImage(pullCtx, imageRef)
+	if inspErr == nil && newImgInfo.ID != "" && newImgInfo.ID == oldImgInfo.ID {
+		m.mu.RLock()
+		stillOutdated := m.hasRemoteChrome && !CompareLocalAndRemote(newImgInfo, m.remoteChrome)
+		m.mu.RUnlock()
+		if stillOutdated {
+			inspErr = errors.New("browser image is unchanged after pull and still differs from the checked version")
+		}
+	}
 	if inspErr != nil || strings.TrimSpace(newImgInfo.ID) == "" {
 		errMsg := "inspect pulled image failed"
 		if inspErr != nil {
@@ -671,7 +730,7 @@ func (m *Manager) runChromeUpdateWorker(imageRef string, pruneOld bool, trigger,
 	if pruneOld && oldID != "" && oldID != strings.TrimSpace(newImgInfo.ID) &&
 		syncSum.ActiveUsingOld == 0 && syncSum.PendingSleep == 0 &&
 		dockerctl.ValidateImageDigestID(oldID) == nil &&
-		imageMatchesTargetRepo(oldImgInfo, imageRef) {
+		imageMatchesTargetRepo(oldImgInfo, imageRef) && m.isUntaggedImage(pullCtx, oldID) {
 		m.mu.Lock()
 		m.chromeProgressPct = 98
 		m.chromeProgressStage = "pruning"
@@ -715,6 +774,21 @@ func (m *Manager) runChromeUpdateWorker(imageRef string, pruneOld bool, trigger,
 	)
 }
 
+// Pull moves the configured tag. Reinspect by immutable ID to preserve any
+// other tags, including rollback tags added while the pull was in progress.
+func (m *Manager) isUntaggedImage(ctx context.Context, id string) bool {
+	info, err := m.imgCtrl.InspectImage(ctx, id)
+	if err != nil || strings.TrimSpace(info.ID) != id {
+		return false
+	}
+	for _, tag := range info.RepoTags {
+		if tag = strings.TrimSpace(tag); tag != "" && tag != "<none>:<none>" {
+			return false
+		}
+	}
+	return true
+}
+
 func imageMatchesTargetRepo(img dockerctl.ImageInfo, targetRef string) bool {
 	wantReg, wantRepo, _ := ParseImageRef(targetRef)
 	for _, rt := range img.RepoTags {
@@ -741,13 +815,6 @@ func imageMatchesTargetRepo(img dockerctl.ImageInfo, targetRef string) bool {
 
 // Snapshot builds a consistent point-in-time Snapshot for GET /admin/api/updates.
 func (m *Manager) Snapshot(ctx context.Context) Snapshot {
-	if m.store != nil {
-		latestSettings := store.NormalizeUpdateSettings(m.store.GetSettings().Updates)
-		m.mu.Lock()
-		m.settings = latestSettings
-		m.mu.Unlock()
-	}
-
 	m.mu.RLock()
 	hasLocal := m.hasLocalImage
 	updating := m.chromeUpdating
@@ -781,6 +848,9 @@ func (m *Manager) Snapshot(ctx context.Context) Snapshot {
 	gChecked := m.gatewayCheckedAt
 	gErr := m.gatewayLastErr
 	m.mu.RUnlock()
+	if m.store != nil {
+		cfg = store.NormalizeUpdateSettings(m.store.GetSettings().Updates)
+	}
 
 	var wsSync lifecycle.ImageSyncSummary
 	if m.pool != nil {
@@ -791,7 +861,7 @@ func (m *Manager) Snapshot(ctx context.Context) Snapshot {
 	switch {
 	case updating:
 		chromeState = StateUpdating
-	case cErr != "" && !hasRemote:
+	case cErr != "":
 		chromeState = StateError
 	case hasRemote && chromeAvail:
 		chromeState = StateUpdateAvailable
@@ -829,13 +899,11 @@ func (m *Manager) Snapshot(ctx context.Context) Snapshot {
 	switch {
 	case gwLocal:
 		gwState = StateLocalBuild
-	case gErr != "" && !hasGwRel:
+	case gErr != "":
 		gwState = StateError
 	case hasGwRel && gwAvail:
 		gwState = StateUpdateAvailable
 	case hasGwRel && !gwAvail:
-		gwState = StateUpToDate
-	default:
 		gwState = StateUpToDate
 	}
 

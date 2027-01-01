@@ -84,6 +84,9 @@ func SyncBundledBuiltinFonts(bundledDir, fontsDir string) (SyncResult, error) {
 	})
 
 	destBuiltinDir := filepath.Join(cleanFonts, BuiltinSubdir)
+	if err := checkFontSubdir(destBuiltinDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return SyncResult{}, err
+	}
 	if filepath.Clean(cleanBundled) == filepath.Clean(destBuiltinDir) {
 		return SyncResult{Skipped: len(candidates)}, nil
 	}
@@ -112,7 +115,7 @@ func SyncBundledBuiltinFonts(bundledDir, fontsDir string) (SyncResult, error) {
 		}
 
 		if !dirEnsured {
-			if mkErr := os.MkdirAll(destBuiltinDir, 0o755); mkErr != nil {
+			if mkErr := ensureFontSubdir(destBuiltinDir); mkErr != nil {
 				return res, fmt.Errorf("prepare builtin fonts dir %s: %w", destBuiltinDir, mkErr)
 			}
 			_ = os.Chmod(destBuiltinDir, 0o755)

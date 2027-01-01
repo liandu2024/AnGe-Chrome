@@ -56,7 +56,7 @@ func TestArmTabMediaGateSlowSubframeNeverDropsPersistentWSOrRevokesNewDocumentSc
 					case <-done:
 						return
 					case <-emitBindingCh:
-						_ = safeWrite([]byte(`{"method":"Runtime.bindingCalled","params":{"name":"__angeMediaGateRelease","payload":"mg_slow"}}`))
+						_ = safeWrite([]byte(`{"method":"Runtime.bindingCalled","params":{"name":"__angeMediaGateRelease","payload":"mg_1"}}`))
 					}
 				}()
 
@@ -75,6 +75,10 @@ func TestArmTabMediaGateSlowSubframeNeverDropsPersistentWSOrRevokesNewDocumentSc
 					}
 
 					switch req.Method {
+					case "Runtime.addBinding":
+						// A delayed release from a previous session cannot disarm this gate.
+						_ = safeWrite([]byte(`{"method":"Runtime.bindingCalled","params":{"name":"__angeMediaGateRelease","payload":"mg_old"}}`))
+						_ = safeWrite([]byte(fmt.Sprintf(`{"id":%d,"result":{}}`, req.ID)))
 					case "Page.addScriptToEvaluateOnNewDocument":
 						mu.Lock()
 						addedMainID = "script_slow_main_1"
@@ -205,7 +209,7 @@ func TestArmTabMediaGateToleratesTransientMainFrameEvaluateErrorOnBlankRenderer(
 					case <-done:
 						return
 					case <-emitBindingCh:
-						_ = safeWrite([]byte(`{"method":"Runtime.bindingCalled","params":{"name":"__angeMediaGateRelease","payload":"mg_blank"}}`))
+						_ = safeWrite([]byte(`{"method":"Runtime.bindingCalled","params":{"name":"__angeMediaGateRelease","payload":"mg_1"}}`))
 					}
 				}()
 

@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"ange-chrome/internal/auth"
 	"ange-chrome/internal/cdp"
@@ -65,6 +67,7 @@ var (
 	ErrInvalidKeyInput    = errors.New("invalid API key parameters")
 	ErrTooManyKeys        = errors.New("maximum number of API keys reached")
 	ErrKeyNotFound        = errors.New("API key not found")
+	ErrAuditSaveFailed    = errors.New("failed to persist mandatory audit entry")
 	ErrStatelessReadOnly  = errors.New("persistent mutations are disabled in stateless mode")
 	ErrInvalidBearer      = errors.New("invalid, disabled, or expired bearer key")
 	ErrInsufficientScope  = errors.New("API key lacks required scope")
@@ -84,13 +87,15 @@ const (
 	ScrollbarStyleOverlay = "overlay"
 	ScrollbarStyleClassic = "classic"
 
-	DefaultFontFallback  = "HarmonyOS Sans SC"
-	MaxFontFallbackRunes = 80
+	DefaultFontFallback      = "HarmonyOS Sans SC"
+	DefaultFontLatinFallback = ""
+	MaxFontFallbackRunes     = 80
 )
 
 var (
-	ErrInvalidScrollbarStyle = errors.New("invalid scrollbarStyle: must be \"overlay\" or \"classic\"")
-	ErrInvalidFontFallback   = errors.New("invalid fontFallback: must be <= 80 chars and free of XML/control characters")
+	ErrInvalidScrollbarStyle    = errors.New("invalid scrollbarStyle: must be \"overlay\" or \"classic\"")
+	ErrInvalidFontFallback      = errors.New("invalid fontFallback: must be <= 80 chars and free of XML/control characters")
+	ErrInvalidFontLatinFallback = errors.New("invalid fontLatinFallback: must be <= 80 chars and free of XML/control characters")
 )
 
 // ValidateScrollbarStyle validates an explicitly supplied scrollbarStyle ("overlay" or "classic").
@@ -112,12 +117,10 @@ func NormalizeScrollbarStyle(raw string) string {
 	return ScrollbarStyleOverlay
 }
 
-// ValidateFontFallback validates and canonicalizes a configured fontFallback family name.
-// Empty input resolves to DefaultFontFallback ("HarmonyOS Sans SC").
-func ValidateFontFallback(raw string) (string, error) {
+func validateFontFamilyName(raw, defaultVal string, invalidErr error) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return DefaultFontFallback, nil
+		return defaultVal, nil
 	}
 	var b strings.Builder
 	b.Grow(len(trimmed))
@@ -125,7 +128,7 @@ func ValidateFontFallback(raw string) (string, error) {
 	runeCount := 0
 	for _, r := range trimmed {
 		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) || strings.ContainsRune(`<>&"'`, r) {
-			return "", ErrInvalidFontFallback
+			return "", invalidErr
 		}
 		if unicode.IsSpace(r) {
 			if !lastSpace {
@@ -139,21 +142,19 @@ func ValidateFontFallback(raw string) (string, error) {
 		lastSpace = false
 		runeCount++
 		if runeCount > MaxFontFallbackRunes {
-			return "", ErrInvalidFontFallback
+			return "", invalidErr
 		}
 	}
 	cleaned := strings.TrimSpace(b.String())
 	if cleaned == "" {
-		return DefaultFontFallback, nil
+		return defaultVal, nil
 	}
 	return cleaned, nil
 }
 
-// NormalizeFontFallback sanitizes raw into a safe font family name (<= 80 runes, no XML/control chars),
-// falling back to DefaultFontFallback ("HarmonyOS Sans SC").
-func NormalizeFontFallback(raw string) string {
+func normalizeFontFamilyName(raw, defaultVal string) string {
 	if strings.TrimSpace(raw) == "" {
-		return DefaultFontFallback
+		return defaultVal
 	}
 	var b strings.Builder
 	b.Grow(len(raw))
@@ -175,14 +176,38 @@ func NormalizeFontFallback(raw string) string {
 		lastSpace = false
 		runeCount++
 		if runeCount > MaxFontFallbackRunes {
-			return DefaultFontFallback
+			return defaultVal
 		}
 	}
 	cleaned := strings.TrimSpace(b.String())
 	if cleaned == "" {
-		return DefaultFontFallback
+		return defaultVal
 	}
 	return cleaned
+}
+
+// ValidateFontFallback validates and canonicalizes a configured fontFallback family name.
+// Empty input resolves to DefaultFontFallback ("HarmonyOS Sans SC").
+func ValidateFontFallback(raw string) (string, error) {
+	return validateFontFamilyName(raw, DefaultFontFallback, ErrInvalidFontFallback)
+}
+
+// NormalizeFontFallback sanitizes raw into a safe font family name (<= 80 runes, no XML/control chars),
+// falling back to DefaultFontFallback ("HarmonyOS Sans SC").
+func NormalizeFontFallback(raw string) string {
+	return normalizeFontFamilyName(raw, DefaultFontFallback)
+}
+
+// ValidateFontLatinFallback validates and canonicalizes an optional Western/digit fallback family name.
+// Empty input resolves to DefaultFontLatinFallback ("", meaning follow the CJK fallback font).
+func ValidateFontLatinFallback(raw string) (string, error) {
+	return validateFontFamilyName(raw, DefaultFontLatinFallback, ErrInvalidFontLatinFallback)
+}
+
+// NormalizeFontLatinFallback sanitizes raw into a safe Western/digit fallback family name,
+// falling back to DefaultFontLatinFallback ("").
+func NormalizeFontLatinFallback(raw string) string {
+	return normalizeFontFamilyName(raw, DefaultFontLatinFallback)
 }
 
 // ValidateUILang validates and canonicalizes a configured UI language identifier.
@@ -455,6 +480,8 @@ func formatChromeSyncAuditSummary(s ChromeSyncSettings) string {
 
 // RuntimeSettings holds hot-reloadable gateway settings persisted in state.json.
 type RuntimeSettings struct {
+	// Only present while decoding a JSON request. Persisted snapshots never retain request data.
+	input                  *runtimeSettingsInput
 	IdleTimeoutMin         int  `json:"idleTimeoutMin"`
 	AutoSleepDisabled      bool `json:"autoSleepDisabled,omitempty"`
 	DisconnectGraceSec     int  `json:"disconnectGraceSec"`
@@ -474,8 +501,10 @@ type RuntimeSettings struct {
 	NewTabMediaPolicy      string `json:"newTabMediaPolicy"`
 	ScrollbarStyle         string `json:"scrollbarStyle"`
 	FontFallback           string `json:"fontFallback"`
-	FontRevision           int64  `json:"fontRevision,omitempty"`
-	MobileAutoAdapt        bool   `json:"mobileAutoAdapt"`
+	FontLatinFallback      string `json:"fontLatinFallback"`
+	fontLatinFallbackSet   bool
+	FontRevision           int64 `json:"fontRevision,omitempty"`
+	MobileAutoAdapt        bool  `json:"mobileAutoAdapt"`
 	mobileAutoAdaptSet     bool
 	UILang                 string `json:"uiLang"`
 	UIRadius               int    `json:"uiRadius"`
@@ -499,6 +528,8 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		ImmersiveMethod:       ImmersiveMethodApp,
 		ScrollbarStyle:        ScrollbarStyleOverlay,
 		FontFallback:          DefaultFontFallback,
+		FontLatinFallback:     DefaultFontLatinFallback,
+		fontLatinFallbackSet:  true,
 		MobileAutoAdapt:       true,
 		mobileAutoAdaptSet:    true,
 		UILang:                UILangAuto,
@@ -528,8 +559,33 @@ func (r RuntimeSettings) WithSingleTabMode(v bool) RuntimeSettings {
 	return r
 }
 
+// WithFontLatinFallback explicitly sets FontLatinFallback (including "" to follow CJK fallback) on a Go struct literal.
+func (r RuntimeSettings) WithFontLatinFallback(v string) RuntimeSettings {
+	r.FontLatinFallback = v
+	r.fontLatinFallbackSet = true
+	return r
+}
+
+// runtimeSettingsInput distinguishes omitted JSON fields from deliberate zero values.
+// Existing Go callers continue to use the RuntimeSettings value and With* helpers.
+type runtimeSettingsInput struct {
+	IdleTimeoutMin         *int            `json:"idleTimeoutMin"`
+	DisconnectGraceSec     *int            `json:"disconnectGraceSec"`
+	AllowPrivateURLs       *bool           `json:"allowPrivateUrls"`
+	AllowNotifications     *bool           `json:"allowNotifications"`
+	StandaloneLoginEnabled *bool           `json:"standaloneLoginEnabled"`
+	ImmersiveShellDisabled *bool           `json:"immersiveShellDisabled"`
+	HideSelkiesSidebar     *bool           `json:"hideSelkiesSidebar"`
+	MobileAutoAdapt        *bool           `json:"mobileAutoAdapt"`
+	SingleTabMode          *bool           `json:"singleTabMode"`
+	UIRadius               *int            `json:"uiRadius"`
+	FontLatinFallback      *string         `json:"fontLatinFallback"`
+	Updates                json.RawMessage `json:"updates"`
+}
+
 // UnmarshalJSON defaults HideSelkiesSidebar to true, MobileAutoAdapt to true, and UIRadius to 16 when omitted in legacy state.json
-// or partial JSON payloads, while preserving explicit "hideSelkiesSidebar": false, "mobileAutoAdapt": false, "singleTabMode", and "uiRadius": 0 values.
+// or partial JSON payloads, while preserving explicit "hideSelkiesSidebar": false, "mobileAutoAdapt": false, "singleTabMode",
+// "fontLatinFallback": "", and "uiRadius": 0 values.
 func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	type rawRuntimeSettings RuntimeSettings
 	tmp := rawRuntimeSettings{
@@ -540,17 +596,17 @@ func (r *RuntimeSettings) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &tmp); err != nil {
 		return err
 	}
-	var rawFields map[string]json.RawMessage
-	_ = json.Unmarshal(data, &rawFields)
-	_, hasHideSelkiesSidebar := rawFields["hideSelkiesSidebar"]
-	_, hasMobileAutoAdapt := rawFields["mobileAutoAdapt"]
-	_, hasSingleTabMode := rawFields["singleTabMode"]
-	_, hasUIRadius := rawFields["uiRadius"]
+	var fields runtimeSettingsInput
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
 	*r = RuntimeSettings(tmp)
-	r.hideSelkiesSidebarSet = hasHideSelkiesSidebar
-	r.mobileAutoAdaptSet = hasMobileAutoAdapt
-	r.singleTabModeSet = hasSingleTabMode
-	r.uiRadiusSet = hasUIRadius
+	r.input = &fields
+	r.hideSelkiesSidebarSet = fields.HideSelkiesSidebar != nil
+	r.mobileAutoAdaptSet = fields.MobileAutoAdapt != nil
+	r.singleTabModeSet = fields.SingleTabMode != nil
+	r.uiRadiusSet = fields.UIRadius != nil
+	r.fontLatinFallbackSet = fields.FontLatinFallback != nil
 	return nil
 }
 
@@ -797,6 +853,7 @@ func NewFromConfig(cfg *config.Config) (*Store, error) {
 }
 
 func normalizeDefaultSettings(in RuntimeSettings, envHasPwd bool) RuntimeSettings {
+	in.input = nil
 	if in.AutoSleepDisabled {
 		in.IdleTimeoutMin = 0
 	} else if in.IdleTimeoutMin <= 0 {
@@ -837,6 +894,8 @@ func normalizeDefaultSettings(in RuntimeSettings, envHasPwd bool) RuntimeSetting
 	in.NewTabMediaPolicy = NormalizeNewTabMediaPolicy(in.NewTabMediaPolicy)
 	in.ScrollbarStyle = NormalizeScrollbarStyle(in.ScrollbarStyle)
 	in.FontFallback = NormalizeFontFallback(in.FontFallback)
+	in.FontLatinFallback = NormalizeFontLatinFallback(in.FontLatinFallback)
+	in.fontLatinFallbackSet = true
 	if !in.mobileAutoAdaptSet && !in.MobileAutoAdapt {
 		in.MobileAutoAdapt = true
 	}
@@ -901,18 +960,28 @@ func (s *Store) newInitialState() persistedState {
 
 func (s *Store) loadOrInitStateFile() error {
 	statePath := filepath.Join(s.opts.DataDir, stateFileName)
-	raw, err := os.ReadFile(statePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			s.state = s.newInitialState()
-			return s.saveLocked()
+	raw, err := readStartupFile(statePath, json.Valid)
+	if errors.Is(err, os.ErrNotExist) {
+		s.state = s.newInitialState()
+		if err := s.writeStateLocked(true); !errors.Is(err, os.ErrExist) {
+			return err
 		}
+		// Another startup has already initialized the store. Use its state.
+		raw, err = readStartupFile(statePath, json.Valid)
+	}
+	if err != nil {
 		return fmt.Errorf("read %s: %w", statePath, err)
 	}
 
-	var loaded persistedState
+	var loaded *persistedState
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return fmt.Errorf("parse %s: %w", statePath, err)
+	}
+	if loaded == nil {
+		return fmt.Errorf("parse %s: expected a state object", statePath)
+	}
+	if loaded.SchemaVersion > stateSchemaVer {
+		return fmt.Errorf("unsupported state schema version %d in %s (maximum %d)", loaded.SchemaVersion, statePath, stateSchemaVer)
 	}
 	if loaded.SchemaVersion <= 0 {
 		loaded.SchemaVersion = stateSchemaVer
@@ -981,6 +1050,8 @@ func (s *Store) loadOrInitStateFile() error {
 	loaded.Settings.NewTabMediaPolicy = NormalizeNewTabMediaPolicy(loaded.Settings.NewTabMediaPolicy)
 	loaded.Settings.ScrollbarStyle = NormalizeScrollbarStyle(loaded.Settings.ScrollbarStyle)
 	loaded.Settings.FontFallback = NormalizeFontFallback(loaded.Settings.FontFallback)
+	loaded.Settings.FontLatinFallback = NormalizeFontLatinFallback(loaded.Settings.FontLatinFallback)
+	loaded.Settings.fontLatinFallbackSet = true
 	if loaded.Settings.FontRevision < 0 {
 		loaded.Settings.FontRevision = 0
 	}
@@ -1022,9 +1093,18 @@ func (s *Store) loadOrInitStateFile() error {
 	} else {
 		loaded.Settings.ChromeExtensions = DefaultChromeExtensionsSettings()
 	}
+	loaded.Settings.input = nil
 	loaded.Settings.Updates = NormalizeUpdateSettings(loaded.Settings.Updates)
 	loaded.Settings.StandaloneLoginEnabled = loaded.StandaloneLoginEnabled
-	s.state = loaded
+	// Retain sequence numbers across fast restarts within the same second.
+	for _, entry := range loaded.Audit {
+		if suffix, ok := strings.CutPrefix(entry.ID, fmt.Sprintf("aud_%d_", entry.Timestamp)); ok {
+			if seq, err := strconv.ParseUint(suffix, 10, 64); err == nil {
+				s.auditSeq = max(s.auditSeq, seq)
+			}
+		}
+	}
+	s.state = *loaded
 	return nil
 }
 
@@ -1091,46 +1171,27 @@ func (s *Store) flushLoop() {
 }
 
 func (s *Store) saveLocked() error {
+	return s.writeStateLocked(false)
+}
+
+func (s *Store) writeStateLocked(initial bool) error {
 	if s.opts.Stateless {
 		return nil
 	}
-	s.state.UpdatedAt = s.opts.Now().Unix()
-	s.state.StandaloneLoginEnabled = s.state.Settings.StandaloneLoginEnabled
+	next := s.state
+	next.UpdatedAt = s.opts.Now().Unix()
+	next.StandaloneLoginEnabled = next.Settings.StandaloneLoginEnabled
 
-	payload, err := json.MarshalIndent(s.state, "", "  ")
+	payload, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal state.json: %w", err)
 	}
 	payload = append(payload, '\n')
 
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	tmpPath := filepath.Join(s.opts.DataDir, ".state.json.tmp."+hex.EncodeToString(rnd[:]))
-	finalPath := filepath.Join(s.opts.DataDir, stateFileName)
-
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("create temp state file: %w", err)
+	if err := writeStoreFile(filepath.Join(s.opts.DataDir, stateFileName), payload, initial); err != nil {
+		return err
 	}
-	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("write temp state file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("fsync temp state file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp state file: %w", err)
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("atomic rename state.json: %w", err)
-	}
-	syncDirBestEffort(s.opts.DataDir)
+	s.state = next
 	s.dirty = false
 	return nil
 }
@@ -1203,8 +1264,7 @@ func (s *Store) SetupAdminPassword(password, ip string) (int64, error) {
 	if s.state.PwdVer <= 0 {
 		s.state.PwdVer = 1
 	}
-	s.appendAuditLocked("SETUP", AuditCategoryAuth, "管理员 Web 会话", ip, "完成首次管理员访问口令初始化")
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveWithAuditLocked("SETUP", AuditCategoryAuth, "管理员 Web 会话", ip, "完成首次管理员访问口令初始化"); err != nil {
 		s.state.AdminPasswordHash = ""
 		return 0, err
 	}
@@ -1234,6 +1294,7 @@ func (s *Store) ChangeAdminPassword(currentPassword, newPassword, ip string) (in
 	}
 	s.mu.RLock()
 	curHash := s.effectivePasswordHashLocked()
+	curVer := s.state.PwdVer
 	stateless := s.opts.Stateless
 	s.mu.RUnlock()
 
@@ -1256,7 +1317,9 @@ func (s *Store) ChangeAdminPassword(currentPassword, newPassword, ip string) (in
 	defer s.mu.Unlock()
 
 	// Re-verify under write lock in case a concurrent password change just occurred.
-	if !auth.VerifyPassword(currentPassword, s.effectivePasswordHashLocked()) {
+	// Validate the verified snapshot, avoiding another password derivation
+	// while holding the exclusive lock shared by all workspace requests.
+	if s.state.PwdVer != curVer || s.effectivePasswordHashLocked() != curHash {
 		return 0, ErrInvalidPassword
 	}
 	prevHash := s.state.AdminPasswordHash
@@ -1264,8 +1327,7 @@ func (s *Store) ChangeAdminPassword(currentPassword, newPassword, ip string) (in
 
 	s.state.AdminPasswordHash = newHash
 	s.state.PwdVer++
-	s.appendAuditLocked("PASSWORD_CHANGE", AuditCategoryAuth, "管理员 Web 会话", ip, fmt.Sprintf("更新管理员访问口令 (pwdVer=%d，旧会话已吊销)", s.state.PwdVer))
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveWithAuditLocked("PASSWORD_CHANGE", AuditCategoryAuth, "管理员 Web 会话", ip, fmt.Sprintf("更新管理员访问口令 (pwdVer=%d，旧会话已吊销)", s.state.PwdVer)); err != nil {
 		s.state.AdminPasswordHash = prevHash
 		s.state.PwdVer = prevVer
 		return 0, err
@@ -1274,7 +1336,7 @@ func (s *Store) ChangeAdminPassword(currentPassword, newPassword, ip string) (in
 }
 
 func validatePasswordStrength(pw string) error {
-	if len(pw) < MinPasswordLen || len(pw) > MaxPasswordLen {
+	if n := utf8.RuneCountInString(pw); n < MinPasswordLen || n > MaxPasswordLen {
 		return ErrWeakPassword
 	}
 	return nil
@@ -1320,6 +1382,15 @@ type CreateKeyInput struct {
 	Scopes        []string `json:"scopes"`
 	ExpiresAt     *int64   `json:"expiresAt"`
 	ExpiresInDays int      `json:"expiresInDays"`
+}
+
+func expiryAfterDays(now time.Time, days int) (*int64, error) {
+	const day = 24 * time.Hour
+	if days > int((1<<63-1)/day) {
+		return nil, fmt.Errorf("%w: expiresInDays exceeds supported duration", ErrInvalidKeyInput)
+	}
+	exp := now.Add(time.Duration(days) * day).Unix()
+	return &exp, nil
 }
 
 // CreateAPIKey generates a 256-bit `agc_*` API key, seals it with KeyID AAD, persists state.json, and returns the view + one-time plaintext.
@@ -1368,8 +1439,10 @@ func (s *Store) CreateAPIKey(in CreateKeyInput, ip string) (APIKeyView, string, 
 		exp := *in.ExpiresAt
 		expiresAt = &exp
 	} else if in.ExpiresInDays > 0 {
-		exp := now.Add(time.Duration(in.ExpiresInDays) * 24 * time.Hour).Unix()
-		expiresAt = &exp
+		expiresAt, err = expiryAfterDays(now, in.ExpiresInDays)
+		if err != nil {
+			return APIKeyView{}, "", err
+		}
 	}
 
 	s.mu.Lock()
@@ -1403,14 +1476,13 @@ func (s *Store) CreateAPIKey(in CreateKeyInput, ip string) (APIKeyView, string, 
 	if rec.Namespace != "" {
 		nsSuffix = " ns=" + rec.Namespace
 	}
-	s.appendAuditLocked(
+	if err := s.saveWithAuditLocked(
 		"KEY_CREATE",
 		AuditCategoryAuth,
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf("新建 API Key: %s (%s)%s [%s]", rec.Name, maskPrefixSuffix(rec.Prefix, rec.Suffix), nsSuffix, strings.Join(shortScopes(rec.Scopes), ", ")),
-	)
-	if err := s.saveLocked(); err != nil {
+	); err != nil {
 		s.state.Keys = s.state.Keys[1:]
 		delete(s.keyHashRaw, keyID)
 		return APIKeyView{}, "", err
@@ -1567,11 +1639,16 @@ func (s *Store) UpdateAPIKey(id string, in UpdateKeyInput, ip string) (APIKeyVie
 		if *in.ExpiresInDays <= 0 {
 			updated.ExpiresAt = nil
 		} else {
-			exp := now.Add(time.Duration(*in.ExpiresInDays) * 24 * time.Hour).Unix()
-			updated.ExpiresAt = &exp
+			expiry, err := expiryAfterDays(now, *in.ExpiresInDays)
+			if err != nil {
+				return APIKeyView{}, err
+			}
+			updated.ExpiresAt = expiry
 		}
 	}
 
+	// Check for remaining users of the old namespace after moving this key.
+	s.state.Keys[idx] = updated
 	var migratedFromNS, migratedToNS string
 	var migratedPol AppPolicy
 	var migratedPrevRev int64
@@ -1585,7 +1662,9 @@ func (s *Store) UpdateAPIKey(id string, in UpdateKeyInput, ip string) (APIKeyVie
 			migratedToNS = newEffNS
 			migratedPol = oldPol.Clone()
 			s.state.AppPolicies[newEffNS] = migratedPol.Clone()
-			delete(s.state.AppPolicies, oldEffNS)
+			if !s.isNamespaceReferencedLocked(oldEffNS) {
+				delete(s.state.AppPolicies, oldEffNS)
+			}
 			if s.state.PolicyRevisions == nil {
 				s.state.PolicyRevisions = make(map[string]int64)
 			}
@@ -1595,13 +1674,11 @@ func (s *Store) UpdateAPIKey(id string, in UpdateKeyInput, ip string) (APIKeyVie
 		}
 	}
 
-	s.state.Keys[idx] = updated
 	detail := fmt.Sprintf("更新 API Key: %s (%s)", updated.Name, strings.Join(changes, ", "))
 	if len(changes) == 0 {
 		detail = fmt.Sprintf("更新 API Key: %s", updated.Name)
 	}
-	s.appendAuditLocked("KEY_UPDATE", AuditCategoryAuth, "管理员 Web 会话", ip, detail)
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveWithAuditLocked("KEY_UPDATE", AuditCategoryAuth, "管理员 Web 会话", ip, detail); err != nil {
 		s.state.Keys[idx] = orig
 		if migratedFromNS != "" {
 			s.state.AppPolicies[migratedFromNS] = migratedPol
@@ -1635,16 +1712,14 @@ func (s *Store) DeleteAPIKey(id, ip string) error {
 	s.removeOrphanPolicyLocked(EffectiveKeyNamespace(removed.ID, removed.Namespace))
 	delete(s.keyHashRaw, id)
 
-	s.appendAuditLocked(
+	if err := s.saveWithAuditLocked(
 		"KEY_DELETE",
 		AuditCategoryAuth,
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf("吊销并删除 API Key: %s (%s)", removed.Name, maskPrefixSuffix(removed.Prefix, removed.Suffix)),
-	)
-	if err := s.saveLocked(); err != nil {
+	); err != nil {
 		s.state = previous
-		s.auditSeq--
 		s.rebuildHashCacheLocked()
 		return err
 	}
@@ -1666,14 +1741,15 @@ func (s *Store) RevealAPIKey(id, mode, ip string) (string, error) {
 			return "", ErrKeyNotFound
 		}
 		p, sf := extractPrefixSuffix(s.opts.EnvAPISecret)
-		s.appendAuditLocked(
+		if err := s.saveWithAuditLocked(
 			"KEY_REVEAL",
 			AuditCategoryReveal,
 			"管理员 Web 会话",
 			ip,
 			fmt.Sprintf("%s: 环境变量内置主密钥 (%s)", modeLabel, maskPrefixSuffix(p, sf)),
-		)
-		_ = s.saveLocked()
+		); err != nil {
+			return "", fmt.Errorf("%w: %w", ErrAuditSaveFailed, err)
+		}
 		return s.opts.EnvAPISecret, nil
 	}
 
@@ -1691,19 +1767,19 @@ func (s *Store) RevealAPIKey(id, mode, ip string) (string, error) {
 			ip,
 			fmt.Sprintf("%s失败 (封存校验拒绝): %s (%s)", modeLabel, rec.Name, maskPrefixSuffix(rec.Prefix, rec.Suffix)),
 		)
+		s.dirty = true
 		_ = s.saveLocked()
 		return "", err
 	}
 
-	s.appendAuditLocked(
+	if err := s.saveWithAuditLocked(
 		"KEY_REVEAL",
 		AuditCategoryReveal,
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf("%s API Key: %s (%s)", modeLabel, rec.Name, maskPrefixSuffix(rec.Prefix, rec.Suffix)),
-	)
-	if err := s.saveLocked(); err != nil {
-		return "", err
+	); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrAuditSaveFailed, err)
 	}
 	return plain, nil
 }
@@ -1723,8 +1799,7 @@ func (s *Store) SetIgnoreEnvAPISecret(ignore bool, ip string) error {
 	if ignore {
 		msg = "停用环境变量内置主密钥（仅允许后台签发的 API Key）"
 	}
-	s.appendAuditLocked("ENV_KEY_POLICY", AuditCategoryAuth, "管理员 Web 会话", ip, msg)
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveWithAuditLocked("ENV_KEY_POLICY", AuditCategoryAuth, "管理员 Web 会话", ip, msg); err != nil {
 		s.state.IgnoreEnvAPISecret = prev
 		return err
 	}
@@ -1821,8 +1896,11 @@ func (s *Store) ActiveIssuer(id, namespace string) bool {
 func (s *Store) GetSettings() RuntimeSettings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.settingsLocked()
+}
+
+func (s *Store) settingsLocked() RuntimeSettings {
 	out := s.state.Settings
-	out.StandaloneLoginEnabled = s.state.Settings.StandaloneLoginEnabled
 	out.AllowedProbeProxies = append([]string(nil), s.state.Settings.AllowedProbeProxies...)
 	out.ChromeExtensions = s.state.Settings.ChromeExtensions.Clone()
 	return out
@@ -1847,6 +1925,7 @@ func (s *Store) UIRadius() int {
 
 // ValidateRuntimeSettings checks invariants on RuntimeSettings before saving and hot-applying.
 func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
+	in.input = nil
 	if in.IdleTimeoutMin < 0 || in.IdleTimeoutMin > 1440 {
 		return in, errors.New("idleTimeoutMin must be between 0 and 1440 (0 disables auto-sleep)")
 	}
@@ -1913,6 +1992,12 @@ func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
 		return in, err
 	}
 	in.FontFallback = cleanFallback
+	cleanLatinFallback, err := ValidateFontLatinFallback(in.FontLatinFallback)
+	if err != nil {
+		return in, err
+	}
+	in.FontLatinFallback = cleanLatinFallback
+	in.fontLatinFallbackSet = true
 	if !in.mobileAutoAdaptSet && !in.MobileAutoAdapt {
 		in.MobileAutoAdapt = true
 	}
@@ -1980,12 +2065,55 @@ func ValidateRuntimeSettings(in RuntimeSettings) (RuntimeSettings, error) {
 func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.updateSettingsLocked(in, ip)
+}
 
+func (s *Store) updateSettingsLocked(in RuntimeSettings, ip string) (RuntimeSettings, error) {
 	if s.opts.Stateless {
 		return RuntimeSettings{}, ErrStatelessReadOnly
 	}
 	prev := s.state.Settings
 	prevStandalone := s.state.StandaloneLoginEnabled
+
+	if fields := in.input; fields != nil {
+		if fields.IdleTimeoutMin == nil {
+			in.IdleTimeoutMin = prev.IdleTimeoutMin
+		}
+		if fields.DisconnectGraceSec == nil {
+			in.DisconnectGraceSec = prev.DisconnectGraceSec
+		}
+		if fields.AllowPrivateURLs == nil {
+			in.AllowPrivateURLs = prev.AllowPrivateURLs
+		}
+		if fields.AllowNotifications == nil {
+			in.AllowNotifications = prev.AllowNotifications
+		}
+		if fields.StandaloneLoginEnabled == nil {
+			in.StandaloneLoginEnabled = prev.StandaloneLoginEnabled
+		}
+		if fields.ImmersiveShellDisabled == nil && strings.TrimSpace(in.DefaultUIMode) == "" {
+			in.ImmersiveShellDisabled = prev.ImmersiveShellDisabled
+		}
+		if fields.HideSelkiesSidebar == nil {
+			in.HideSelkiesSidebar = prev.HideSelkiesSidebar
+		}
+		if fields.MobileAutoAdapt == nil {
+			in.MobileAutoAdapt = prev.MobileAutoAdapt
+		}
+		if in.Updates.Configured && len(fields.Updates) > 0 {
+			// Overlay an explicit partial update without resetting sibling options.
+			type rawUpdates UpdateSettings
+			merged := rawUpdates(prev.Updates)
+			if err := json.Unmarshal(fields.Updates, &merged); err != nil {
+				return RuntimeSettings{}, err
+			}
+			in.Updates = UpdateSettings(merged)
+			in.Updates.Configured = true
+		}
+	}
+	if in.AllowedProbeProxies == nil {
+		in.AllowedProbeProxies = prev.AllowedProbeProxies
+	}
 
 	if in.MaxActiveBrowsers == 0 {
 		if prev.MaxActiveBrowsers >= MinMaxActiveBrowsers && prev.MaxActiveBrowsers <= MaxMaxActiveBrowsers {
@@ -2025,6 +2153,14 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 	}
 	if strings.TrimSpace(in.FontFallback) == "" {
 		in.FontFallback = NormalizeFontFallback(prev.FontFallback)
+	}
+	if !in.fontLatinFallbackSet {
+		if strings.TrimSpace(in.FontLatinFallback) != "" {
+			in.fontLatinFallbackSet = true
+		} else {
+			in.FontLatinFallback = NormalizeFontLatinFallback(prev.FontLatinFallback)
+			in.fontLatinFallbackSet = true
+		}
 	}
 	if !in.mobileAutoAdaptSet {
 		if in.MobileAutoAdapt {
@@ -2105,12 +2241,13 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 	}
 
 	prevFallback := NormalizeFontFallback(prev.FontFallback)
+	prevLatinFallback := NormalizeFontLatinFallback(prev.FontLatinFallback)
 	if prev.FontRevision < 0 {
 		clean.FontRevision = 0
 	} else {
 		clean.FontRevision = prev.FontRevision
 	}
-	if prevFallback != clean.FontFallback {
+	if prevFallback != clean.FontFallback || prevLatinFallback != clean.FontLatinFallback {
 		clean.FontRevision++
 	}
 
@@ -2165,14 +2302,18 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 	if prev.Updates != clean.Updates {
 		syncAuditSuffix += ", " + formatUpdatesAuditSummary(clean.Updates)
 	}
+	latinFontLabel := clean.FontLatinFallback
+	if latinFontLabel == "" {
+		latinFontLabel = "跟随中文"
+	}
 	extAuditSummary := formatChromeExtensionsAuditSummary(clean.ChromeExtensions)
-	s.appendAuditLocked(
+	if err := s.saveWithAuditLocked(
 		"SETTINGS_UPDATE",
 		AuditCategoryControl,
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf(
-			"热更新运行配置: 语言=%s, 圆角=%dpx, 闲置休眠=%s, 断线宽限=%ds, 保活上限=%dm, 并发上限=%d, 默认界面=%s, 隐栏=%s, 新页签媒体=%s, 滚动条=%s, 兜底字体=%s, 移动适配=%v, 允许内网=%v, 通知=%s, 单页签=%s, 独立登录=%v, 纯净宿主壳=%v, 侧边栏=%s, 探针并发=%d, 代理白名单=%d项, 画质=%s(%dfps/CRF%d), %s%s",
+			"热更新运行配置: 语言=%s, 圆角=%dpx, 闲置休眠=%s, 断线宽限=%ds, 保活上限=%dm, 并发上限=%d, 默认界面=%s, 隐栏=%s, 新页签媒体=%s, 滚动条=%s, 中文兜底=%s, 西文兜底=%s, 移动适配=%v, 允许内网=%v, 通知=%s, 单页签=%s, 独立登录=%v, 纯净宿主壳=%v, 侧边栏=%s, 探针并发=%d, 代理白名单=%d项, 画质=%s(%dfps/CRF%d), %s%s",
 			clean.UILang,
 			clean.UIRadius,
 			idleLabel,
@@ -2184,6 +2325,7 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 			clean.NewTabMediaPolicy,
 			clean.ScrollbarStyle,
 			clean.FontFallback,
+			latinFontLabel,
 			clean.MobileAutoAdapt,
 			clean.AllowPrivateURLs,
 			notifLabel,
@@ -2199,8 +2341,7 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 			extAuditSummary,
 			syncAuditSuffix,
 		),
-	)
-	if err := s.saveLocked(); err != nil {
+	); err != nil {
 		s.state.Settings = prev
 		s.state.StandaloneLoginEnabled = prevStandalone
 		for k, oldMode := range prevWorkspaceModes {
@@ -2211,10 +2352,7 @@ func (s *Store) UpdateSettings(in RuntimeSettings, ip string) (RuntimeSettings, 
 		}
 		return RuntimeSettings{}, err
 	}
-	out := clean
-	out.AllowedProbeProxies = append([]string(nil), clean.AllowedProbeProxies...)
-	out.ChromeExtensions = clean.ChromeExtensions.Clone()
-	return out, nil
+	return s.settingsLocked(), nil
 }
 
 // UpdateUpdateSettings validates and atomically persists ONLY the Updates policy block
@@ -2233,14 +2371,13 @@ func (s *Store) UpdateUpdateSettings(in UpdateSettings, ip string) (UpdateSettin
 	}
 	prev := s.state.Settings.Updates
 	s.state.Settings.Updates = clean
-	s.appendAuditLocked(
+	if err := s.saveWithAuditLocked(
 		"SETTINGS_UPDATE",
 		AuditCategoryControl,
 		"管理员 Web 会话",
 		ip,
 		fmt.Sprintf("更新自动更新策略: %s", formatUpdatesAuditSummary(clean)),
-	)
-	if err := s.saveLocked(); err != nil {
+	); err != nil {
 		s.state.Settings.Updates = prev
 		return UpdateSettings{}, err
 	}
@@ -2251,6 +2388,13 @@ func (s *Store) UpdateUpdateSettings(in UpdateSettings, ip string) (UpdateSettin
 // if current FontFallback is not contained in allowedFallbacks when len(allowedFallbacks) > 0),
 // records an optional audit event, and persists state.json.
 func (s *Store) BumpFontRevision(fallbackReset string, allowedFallbacks []string, auditAction, ip, auditDetail string) (RuntimeSettings, error) {
+	return s.BumpFontRevisionWithFallbacks(fallbackReset, allowedFallbacks, nil, auditAction, ip, auditDetail)
+}
+
+// BumpFontRevisionWithFallbacks atomically increments FontRevision, resets FontFallback to fallbackReset
+// if removed from allowedFallbacks, and resets FontLatinFallback to "" (follow CJK fallback) if removed
+// from allowedLatinFallbacks, then records an optional audit event and persists state.json.
+func (s *Store) BumpFontRevisionWithFallbacks(fallbackReset string, allowedFallbacks, allowedLatinFallbacks []string, auditAction, ip, auditDetail string) (RuntimeSettings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -2258,12 +2402,13 @@ func (s *Store) BumpFontRevision(fallbackReset string, allowedFallbacks []string
 		return RuntimeSettings{}, ErrStatelessReadOnly
 	}
 	prev := s.state.Settings
-	prevAudit := s.state.Audit
 	if s.state.Settings.FontRevision < 0 {
 		s.state.Settings.FontRevision = 0
 	}
 	s.state.Settings.FontRevision++
 	s.state.Settings.FontFallback = NormalizeFontFallback(s.state.Settings.FontFallback)
+	s.state.Settings.FontLatinFallback = NormalizeFontLatinFallback(s.state.Settings.FontLatinFallback)
+	s.state.Settings.fontLatinFallbackSet = true
 
 	if len(allowedFallbacks) > 0 {
 		curLower := strings.ToLower(s.state.Settings.FontFallback)
@@ -2279,18 +2424,26 @@ func (s *Store) BumpFontRevision(fallbackReset string, allowedFallbacks []string
 		}
 	}
 
-	if strings.TrimSpace(auditAction) != "" {
-		s.appendAuditLocked(auditAction, AuditCategoryControl, "管理员 Web 会话", ip, auditDetail)
+	if len(allowedLatinFallbacks) > 0 && s.state.Settings.FontLatinFallback != "" {
+		curLower := strings.ToLower(s.state.Settings.FontLatinFallback)
+		found := false
+		for _, f := range allowedLatinFallbacks {
+			candLower := strings.ToLower(strings.TrimSpace(f))
+			if candLower == curLower || (candLower == "inter" && curLower == "inter variable") || (candLower == "inter variable" && curLower == "inter") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.state.Settings.FontLatinFallback = DefaultFontLatinFallback
+		}
 	}
-	if err := s.saveLocked(); err != nil {
+
+	if err := s.saveWithAuditLocked(auditAction, AuditCategoryControl, "管理员 Web 会话", ip, auditDetail); err != nil {
 		s.state.Settings = prev
-		s.state.Audit = prevAudit
 		return RuntimeSettings{}, err
 	}
-	out := s.state.Settings
-	out.AllowedProbeProxies = append([]string(nil), s.state.Settings.AllowedProbeProxies...)
-	out.ChromeExtensions = s.state.Settings.ChromeExtensions.Clone()
-	return out, nil
+	return s.settingsLocked(), nil
 }
 
 // AddAllowedProbeProxy appends entry to allowedProbeProxies if valid and not already present (used by OD-3 one-click allowlist).
@@ -2303,14 +2456,16 @@ func (s *Store) AddAllowedProbeProxy(entry, ip string) (RuntimeSettings, error) 
 		return RuntimeSettings{}, err
 	}
 
-	cur := s.GetSettings()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.settingsLocked()
 	for _, existing := range cur.AllowedProbeProxies {
 		if strings.EqualFold(existing, entry) {
 			return cur, nil
 		}
 	}
 	cur.AllowedProbeProxies = append(cur.AllowedProbeProxies, entry)
-	return s.UpdateSettings(cur, ip)
+	return s.updateSettingsLocked(cur, ip)
 }
 
 // RecordAudit appends an audit event to the 500-item ring buffer (marking dirty for lazy flush, or persisting immediately for security events).
@@ -2319,11 +2474,25 @@ func (s *Store) RecordAudit(action, category, actor, ip, detail string, immediat
 	defer s.mu.Unlock()
 
 	s.appendAuditLocked(action, category, actor, ip, detail)
+	s.dirty = true
 	if immediateFlush && !s.opts.Stateless {
 		_ = s.saveLocked()
-	} else {
-		s.dirty = true
 	}
+}
+
+// saveWithAuditLocked commits a mutation and its optional success event together.
+// appendAuditLocked never overwrites live entries, so the old slice also restores
+// the oldest entry when an insertion would have evicted it from a full ring.
+func (s *Store) saveWithAuditLocked(action, category, actor, ip, detail string) error {
+	previous, seq := s.state.Audit, s.auditSeq
+	if strings.TrimSpace(action) != "" {
+		s.appendAuditLocked(action, category, actor, ip, detail)
+	}
+	if err := s.saveLocked(); err != nil {
+		s.state.Audit, s.auditSeq = previous, seq
+		return err
+	}
+	return nil
 }
 
 func (s *Store) appendAuditLocked(action, category, actor, ip, detail string) {
@@ -2395,7 +2564,12 @@ func (s *Store) toKeyViewLocked(rec APIKeyRecord, nowUnix int64) APIKeyView {
 	} else if len(plain) > 0 {
 		secretLen = len(plain)
 	}
-	expired := rec.ExpiresAt != nil && nowUnix >= *rec.ExpiresAt
+	var expiresAt *int64
+	if rec.ExpiresAt != nil {
+		exp := *rec.ExpiresAt
+		expiresAt = &exp
+	}
+	expired := expiresAt != nil && nowUnix >= *expiresAt
 	effNS := EffectiveKeyNamespace(rec.ID, rec.Namespace)
 	hasCustom := false
 	var policySummary []string
@@ -2422,7 +2596,7 @@ func (s *Store) toKeyViewLocked(rec APIKeyRecord, nowUnix int64) APIKeyView {
 		HasCustomPolicy:    hasCustom,
 		PolicySummary:      policySummary,
 		CreatedAt:          rec.CreatedAt,
-		ExpiresAt:          rec.ExpiresAt,
+		ExpiresAt:          expiresAt,
 		LastUsedAt:         rec.LastUsedAt,
 		LastUsedIP:         rec.LastUsedIP,
 		UseCount:           rec.UseCount,

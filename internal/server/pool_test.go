@@ -30,6 +30,7 @@ import (
 
 type memPoolDocker struct {
 	failRemove      bool
+	afterRemove     func()
 	mu              sync.Mutex
 	hostData        string
 	gatewayNetworks map[string]dockerctl.ContainerNetwork
@@ -155,6 +156,9 @@ func (m *memPoolDocker) RemoveContainer(ctx context.Context, name string, force 
 		return fmt.Errorf("mock removal failure")
 	}
 	delete(m.containers, name)
+	if m.afterRemove != nil {
+		m.afterRemove()
+	}
 	return nil
 }
 

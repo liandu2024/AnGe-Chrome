@@ -286,7 +286,10 @@ func (s *Server) syncNamespaceChromePolicyAfterProxyChange(namespace, reason str
 	if ns == "" {
 		ns = store.StandaloneNamespace
 	}
-	err := s.syncNamespaceChromePolicy(ns)
+	// Publish results in the same order as the policy writes. An earlier
+	// success must not clear a newer failure from the retry queue.
+	s.policySyncMu.Lock()
+	err := s.syncNamespaceChromePolicyLocked(ns)
 	s.pendingProxySyncMu.Lock()
 	if s.pendingProxySyncNS == nil {
 		s.pendingProxySyncNS = make(map[string]struct{})
@@ -297,6 +300,7 @@ func (s *Server) syncNamespaceChromePolicyAfterProxyChange(namespace, reason str
 		delete(s.pendingProxySyncNS, ns)
 	}
 	s.pendingProxySyncMu.Unlock()
+	s.policySyncMu.Unlock()
 	if err != nil {
 		log.Printf("[ange-chrome] warning: failed to sync Chrome proxy policy for namespace %q (%s): %v", ns, reason, err)
 	}
@@ -569,7 +573,10 @@ func (s *Server) handleAPIWorkspacesProxyPut(w http.ResponseWriter, r *http.Requ
 		)
 	} else {
 		// Idempotent renewal: verify on-disk policy stays in sync (byte-identical no-op in the normal path).
-		_ = s.syncNamespaceChromePolicyAfterProxyChange(ns, "proxy_renew")
+		if err := s.syncNamespaceChromePolicyAfterProxyChange(ns, "proxy_renew"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "proxy_policy_sync_failed"})
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

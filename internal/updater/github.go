@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -73,7 +74,28 @@ func CompareSemver(a, b string) int {
 	if preA != "" && preB == "" {
 		return -1
 	}
-	return strings.Compare(preA, preB)
+	// Numeric prerelease identifiers sort before alphanumeric ones. Compare
+	// digit counts first so large build numbers need not fit in an int.
+	left, right := strings.Split(preA, "."), strings.Split(preB, ".")
+	for i := range min(len(left), len(right)) {
+		x, y := left[i], right[i]
+		if x == y {
+			continue
+		}
+		xNum := strings.Trim(x, "0123456789") == ""
+		yNum := strings.Trim(y, "0123456789") == ""
+		if xNum && !yNum {
+			return -1
+		}
+		if !xNum && yNum {
+			return 1
+		}
+		if xNum && yNum && len(x) != len(y) {
+			return cmp.Compare(len(x), len(y))
+		}
+		return strings.Compare(x, y)
+	}
+	return cmp.Compare(len(left), len(right))
 }
 
 func parseSemverParts(raw string) (major, minor, patch int, prerelease string) {

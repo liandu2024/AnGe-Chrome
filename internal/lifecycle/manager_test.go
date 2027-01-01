@@ -575,3 +575,98 @@ func TestWakeSubscribersBoundedAndUnknownRequestFinishes(t *testing.T) {
 		t.Fatalf("leaked wake history: %d records, %d ids", len(m.requests), len(m.reqOrder))
 	}
 }
+
+type failedStopDocker struct {
+	*fakeDocker
+	entered chan struct{}
+	proceed chan struct{}
+	err     error
+}
+
+func (d *failedStopDocker) StopContainer(context.Context, string, int) error {
+	close(d.entered)
+	<-d.proceed
+	return d.err
+}
+
+func TestSleepWaitersReceiveStopFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := &failedStopDocker{&fakeDocker{running: true}, make(chan struct{}), make(chan struct{}), errors.New("stop failed")}
+	closed := make(chan struct{}, 2)
+	m := NewManager(d, &fakeDriver{d.fakeDocker}, &fakeCDP{}, Options{IdleCheckTick: time.Hour, CloseAllWS: func() int { closed <- struct{}{}; return 0 }})
+	defer m.Close()
+	if err := m.SyncState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	sleep := func() { _, err := m.SleepNow(ctx); results <- err }
+	go sleep()
+	<-d.entered
+	<-closed
+	go sleep()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		close(d.proceed)
+		t.Fatal(ctx.Err())
+	}
+	close(d.proceed)
+	for range 2 {
+		if err := <-results; !errors.Is(err, d.err) {
+			t.Errorf("sleep waiter lost stop error: %v", err)
+		}
+	}
+}
+
+type cancelProbeDriver struct {
+	*fakeDriver
+	cancel context.CancelFunc
+}
+
+func (d *cancelProbeDriver) HealthCheck(ctx context.Context) error {
+	if d.cancel != nil {
+		d.cancel()
+		return ctx.Err()
+	}
+	return d.fakeDriver.HealthCheck(ctx)
+}
+
+func TestCanceledReadinessCheckPreservesHealthyBrowser(t *testing.T) {
+	d := &fakeDocker{running: true}
+	drv := &cancelProbeDriver{fakeDriver: &fakeDriver{d}}
+	m := NewManager(d, drv, &fakeCDP{}, Options{IdleCheckTick: time.Hour})
+	defer m.Close()
+	if err := m.SyncState(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	drv.cancel = cancel
+	if err := m.EnsureAwake(ctx, "cancel", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled request, got %v", err)
+	}
+	if m.State() != StateReady || d.startCalls.Load() != 0 {
+		t.Fatal("client cancellation started a recovery cycle")
+	}
+}
+
+func TestRecoveryCannotStartAfterInterveningDrain(t *testing.T) {
+	ctx := context.Background()
+	d := &fakeDocker{running: true}
+	m := NewManager(d, &fakeDriver{d}, &fakeCDP{}, Options{IdleCheckTick: time.Hour})
+	defer m.Close()
+	if err := m.SyncState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	seq := m.drainSeq
+	if _, err := m.SleepNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ensureContainerReady(ctx, "stale", &seq); err == nil || d.startCalls.Load() != 0 {
+		t.Fatalf("a delayed retry started a stopped container: err=%v starts=%d", err, d.startCalls.Load())
+	}
+	if err := m.EnsureAwake(ctx, "fresh", ""); err != nil {
+		t.Fatal(err)
+	}
+}

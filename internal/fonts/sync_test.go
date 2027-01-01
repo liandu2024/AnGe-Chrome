@@ -229,3 +229,28 @@ func TestSyncBundledBuiltinFontsColdStartIdempotentRepairAndPruneWithoutTouching
 		t.Fatalf("custom/PingFang.ttc was modified or deleted! err=%v", err)
 	}
 }
+
+func TestSyncBundledBuiltinFontsRejectsAliasOfCustom(t *testing.T) {
+	src, dir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "new.otf"), buildMockValidSFNTFont("OTTO", "Bundle", 16), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	custom := filepath.Join(dir, CustomSubdir)
+	if err := os.Mkdir(custom, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(custom, filepath.Join(dir, BuiltinSubdir)); err != nil {
+		t.Fatal(err)
+	}
+	userFont := buildMockValidSFNTFont("OTTO", "User", 16)
+	path := filepath.Join(custom, "user.otf")
+	if err := os.WriteFile(path, userFont, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := SyncBundledBuiltinFonts(src, dir); err == nil || result != (SyncResult{}) {
+		t.Errorf("sync through alias returned %+v, %v", result, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, userFont) {
+		t.Errorf("custom font changed: %v", err)
+	}
+}

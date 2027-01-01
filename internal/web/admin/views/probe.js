@@ -10,6 +10,8 @@ export function renderProbeView(container, ctx) {
     openModal,
     closeModal,
     launchCloudBrowser,
+    reserveBrowserPopup,
+    openBrowserTicket,
     setTopbar,
   } = ctx;
 
@@ -19,6 +21,7 @@ export function renderProbeView(container, ctx) {
   let recordConsole = true;
   let activeDiagTab = 'failed';
   let lastResult = null;
+  let pendingPopup = null;
 
   const renderEmptyResult = () => {
     const area = container.querySelector('#probe-result-area');
@@ -98,13 +101,13 @@ export function renderProbeView(container, ctx) {
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:16px;font-size:12.5px;color:var(--ink-secondary);">
         <label style="display:inline-flex;align-items:center;gap:6px;">
           <span>${t('probe.waitLabel')}</span>
-          <input type="number" class="input well mono" id="probe-wait" min="0" max="10000" step="100" value="1500" style="width:76px;padding:4px 8px;text-align:right;" />
+          <input type="number" class="input well mono" id="probe-wait" min="0" max="10000" step="1" value="1500" style="width:76px;padding:4px 8px;text-align:right;" />
           <span class="mono" style="color:var(--ink-muted);">ms</span>
         </label>
 
         <label style="display:inline-flex;align-items:center;gap:6px;">
           <span>${t('probe.timeoutLabel')}</span>
-          <input type="number" class="input well mono" id="probe-timeout" min="3000" max="45000" step="1000" value="20000" style="width:82px;padding:4px 8px;text-align:right;" />
+          <input type="number" class="input well mono" id="probe-timeout" min="3000" max="45000" step="1" value="20000" style="width:82px;padding:4px 8px;text-align:right;" />
           <span class="mono" style="color:var(--ink-muted);">ms</span>
         </label>
 
@@ -185,12 +188,12 @@ export function renderProbeView(container, ctx) {
     showToast(t('probe.downloadedToast', { name: a.download }), 'ok');
   };
 
-  const renderProbeResult = (res) => {
+  const renderProbeResult = (res, includeConsole) => {
     lastResult = res;
     syncTopbar();
     const area = container.querySelector('#probe-result-area');
     const failed = Array.isArray(res.failedRequests) ? res.failedRequests : [];
-    const errors = recordConsole && Array.isArray(res.consoleErrors) ? res.consoleErrors : [];
+    const errors = includeConsole && Array.isArray(res.consoleErrors) ? res.consoleErrors : [];
     const totalIssues = failed.length + errors.length;
     const hasShot = Boolean(res.screenshotBase64);
     const approxKB = hasShot ? ((res.screenshotBase64.length * 0.75) / 1024).toFixed(1) : '0';
@@ -291,15 +294,8 @@ export function renderProbeView(container, ctx) {
       shotBox.appendChild(empty);
     }
 
-    let unusedLaunchPath = res.launchPath || '';
     area.querySelector('#pr-enter-desktop-btn').onclick = () => {
-      if (unusedLaunchPath) {
-        const ticketUrl = unusedLaunchPath;
-        unusedLaunchPath = '';
-        window.open(ticketUrl, '_blank', 'noopener');
-      } else {
-        launchCloudBrowser(res.finalUrl || res.url || '');
-      }
+      launchCloudBrowser(res.finalUrl || res.url || '');
     };
 
     const paintDiagTab = () => {
@@ -363,7 +359,7 @@ export function renderProbeView(container, ctx) {
           body.appendChild(tblWrap);
         }
       } else if (activeDiagTab === 'console') {
-        if (!recordConsole) {
+        if (!includeConsole) {
           const empty = document.createElement('div');
           empty.className = 'empty-box';
           empty.style.padding = '24px 10px';
@@ -475,8 +471,16 @@ export function renderProbeView(container, ctx) {
       container.querySelector('#probe-url').focus();
       return;
     }
-    const waitMs = parseInt(container.querySelector('#probe-wait').value, 10) || 0;
-    const timeoutMs = parseInt(container.querySelector('#probe-timeout').value, 10) || 20000;
+    const waitInput = container.querySelector('#probe-wait');
+    const timeoutInput = container.querySelector('#probe-timeout');
+    for (const field of [container.querySelector('#probe-url'), waitInput, timeoutInput]) {
+      if (!field.checkValidity()) {
+        field.focus();
+        return;
+      }
+    }
+    const waitMs = waitInput.value === '' ? 1500 : waitInput.valueAsNumber;
+    const timeoutMs = timeoutInput.value === '' ? 20000 : timeoutInput.valueAsNumber;
     const proxyServer = container.querySelector('#probe-proxy').value.trim();
 
     if (keepTab && proxyServer) {
@@ -494,7 +498,9 @@ export function renderProbeView(container, ctx) {
     syncTopbar();
 
     try {
-      const res = await api.runProbe({
+      const includeConsole = recordConsole;
+      if (keepTab) pendingPopup = reserveBrowserPopup();
+      const { launchPath, ...res } = await api.runProbe({
         url,
         waitMs,
         timeoutMs,
@@ -504,10 +510,11 @@ export function renderProbeView(container, ctx) {
       });
       if (disposed) return;
       running = false;
-      renderProbeResult(res);
-      if (keepTab && res.launchPath) {
-        showToast(t('probe.takeoverIssued'), 'ok');
-        window.open(res.launchPath, '_blank', 'noopener');
+      if (!includeConsole) delete res.consoleErrors;
+      renderProbeResult(res, includeConsole);
+      if (keepTab) {
+        openBrowserTicket(pendingPopup, launchPath, t('probe.takeoverIssued'));
+        pendingPopup = null;
       } else {
         const stDesc = res.status ? `HTTP ${res.status}` : t('probe.reportReturned');
         showToast(t('probe.doneToast', { status: stDesc, ms: res.elapsedMs || 0 }), res.ok ? 'ok' : 'warn');
@@ -517,6 +524,8 @@ export function renderProbeView(container, ctx) {
       running = false;
       showToast(err.message || t('probe.runFail'), 'err');
     } finally {
+      if (pendingPopup && !pendingPopup.closed) pendingPopup.close();
+      pendingPopup = null;
       if (!disposed) {
         running = false;
         if (takeBtn) takeBtn.disabled = false;
@@ -536,6 +545,8 @@ export function renderProbeView(container, ctx) {
 
   return () => {
     disposed = true;
+    if (pendingPopup && !pendingPopup.closed) pendingPopup.close();
+    pendingPopup = null;
     lastResult = null;
   };
 }

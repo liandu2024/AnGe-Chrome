@@ -531,13 +531,17 @@ func TestTelemetryCollector_MultiTargetSanitizationEvictionAndClearVsReset(t *te
 		})
 	}
 
+	// Each request produces two sequence changes. A final ordered event
+	// confirms all 410 queued updates have run before checking eviction/clear.
+	emit("", "Target.targetInfoChanged", map[string]any{
+		"targetInfo": map[string]any{"targetId": "page-main", "type": "page", "url": "https://app.example.com/done", "title": "bulk complete"},
+	})
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		s2 := tc.Snapshot(0)
-		if s2.Seq >= snap.Seq+205 {
-			break
+	for tc.Snapshot(0).ActiveTitle != "bulk complete" {
+		if time.Now().After(deadline) {
+			t.Fatal("telemetry queue did not process the final event")
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	evictedSnap := tc.Snapshot(0)
@@ -983,5 +987,172 @@ func TestTelemetryCollector_SchemePortAndRecoveredMediaHealth(t *testing.T) {
 	}
 	if d := byDom["recover.example.com"]; d.Scheme != "http" || d.Port != 80 || d.LastStatus != 206 || d.LastError != "" {
 		t.Fatalf("recover.example.com should clear LastError after healthy 206, got %+v", d)
+	}
+}
+
+func TestTelemetryActivePageRedaction(t *testing.T) {
+	for _, test := range []struct{ raw, want string }{
+		{"https://user:pass@docs.example/login?code=secret#token", "https://docs.example/login"},
+		{"https://docs.example/login?", "https://docs.example/login"},
+		{"about:blank#secret", "about:blank"},
+		{"chrome://settings/people?secret", "chrome://settings/people"},
+		{"data:text/plain,secret", ""},
+		{"blob:https://docs.example/secret", ""},
+		{"file:///home/secret", ""},
+		{"javascript:secret", ""},
+		{"https:secret", ""},
+		{"about:secret", ""},
+	} {
+		tc := NewTelemetryCollector(nil)
+		tc.upsertPageTarget("tab", test.raw, test.raw)
+		got := tc.Snapshot(0)
+		if got.ActiveURL != test.want || got.ActiveTitle != test.want {
+			t.Errorf("redacting %q: URL %q title %q, want both %q", test.raw, got.ActiveURL, got.ActiveTitle, test.want)
+		}
+	}
+}
+
+func TestResetWorkspaceSessionCleanupFailures(t *testing.T) {
+	const cache = "Network.clearBrowserCache"
+	for _, test := range []struct {
+		name, failMethod    string
+		fallbackOK, wantErr bool
+	}{
+		{"page-cache-browser-fallback", cache, true, false},
+		{"cache-failure", cache, false, true},
+		{"cookie-failure", "Network.clearBrowserCookies", false, true},
+		{"storage-failure", "Storage.clearDataForOrigin", false, true},
+		{"navigation-failure", "Page.navigate", false, true},
+		{"close-failure", "close", false, true},
+		{"list-failure", "list", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := make(map[string]int)
+			srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/json/list":
+					if test.failMethod == "list" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]cdpTarget{
+						{ID: "extra", Type: "page", URL: "https://other.example/a"},
+						{ID: "main", Type: "page", URL: "https://app.example/", WebSocketDebuggerURL: "ws://mock/page"},
+					})
+				case "/json/version":
+					_ = json.NewEncoder(w).Encode(map[string]string{"webSocketDebuggerUrl": "ws://mock/browser"})
+				case "/json/close/extra", "/json/close/main":
+					mu.Lock()
+					calls[r.URL.Path]++
+					mu.Unlock()
+					if test.failMethod == "close" {
+						w.WriteHeader(http.StatusBadGateway)
+					}
+				case "/page", "/browser":
+					ws, err := upgradeMockCDPWS(w, r)
+					if err != nil {
+						return
+					}
+					defer ws.Close()
+					for {
+						req, err := ws.readJSON()
+						if err != nil {
+							return
+						}
+						method := req["method"].(string)
+						mu.Lock()
+						calls[r.URL.Path+"/"+method]++
+						mu.Unlock()
+						res := map[string]any{"id": req["id"]}
+						if test.failMethod == method && !(r.URL.Path == "/browser" && test.fallbackOK) {
+							res["error"] = map[string]any{"code": -32000, "message": "test failure"}
+						} else {
+							res["result"] = map[string]any{}
+						}
+						if ws.writeJSON(res) != nil {
+							return
+						}
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			c := NewClientWithDialer(srv.HostPort, true, srv.Listener.DialContext)
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := c.ResetWorkspaceSession(ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			if (err != nil) != test.wantErr {
+				t.Errorf("reset err=%v, want failure=%v", err, test.wantErr)
+			}
+			if test.failMethod == "list" {
+				if calls["/browser/"+cache] != 1 {
+					t.Errorf("missing fallback: %v", calls)
+				}
+				return
+			}
+			if calls["/page/Storage.clearDataForOrigin"] != 2 || calls["/page/Page.navigate"] != 1 ||
+				calls["/json/close/extra"] != 1 || calls["/json/close/main"] != 0 {
+				t.Errorf("incomplete cleanup or wrong primary tab: %v", calls)
+			}
+			if test.failMethod == cache && calls["/browser/"+cache] != 1 {
+				t.Errorf("missing fallback: %v", calls)
+			}
+		})
+	}
+}
+
+func TestReloadWorkspaceDoesNotUseUnrelatedTarget(t *testing.T) {
+	for _, missAt := range []int{1, 2} {
+		t.Run(fmt.Sprintf("missing-at-list-%d", missAt), func(t *testing.T) {
+			var mu sync.Mutex
+			listCount, otherCalls := 0, 0
+			srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/json/list" {
+					mu.Lock()
+					listCount++
+					missing := listCount >= missAt
+					mu.Unlock()
+					page := cdpTarget{Type: "page", ID: "requested", URL: "https://app.example/", WebSocketDebuggerURL: "ws://mock/requested"}
+					if missing {
+						page.ID = "other"
+						page.WebSocketDebuggerURL = "ws://mock/other"
+					}
+					_ = json.NewEncoder(w).Encode([]cdpTarget{page})
+					return
+				}
+				if r.URL.Path != "/requested" {
+					mu.Lock()
+					otherCalls++
+					mu.Unlock()
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				ws, err := upgradeMockCDPWS(w, r)
+				if err != nil {
+					return
+				}
+				defer ws.Close()
+				req, err := ws.readJSON()
+				if err == nil {
+					_ = ws.writeJSON(map[string]any{"id": req["id"], "error": map[string]any{"message": "Target closed", "code": -32000}})
+				}
+			}))
+			defer srv.Close()
+			client := NewClientWithDialer(srv.HostPort, true, srv.Listener.DialContext)
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err := client.ReloadWorkspace(ctx, ReloadOptions{TargetID: "requested"})
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil || otherCalls != 0 {
+				t.Errorf("target disappeared, err=%v, unrelated calls=%d", err, otherCalls)
+			}
+		})
 	}
 }

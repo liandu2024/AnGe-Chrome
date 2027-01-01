@@ -175,6 +175,7 @@ export function renderAboutView(container, ctx) {
   let cleanSerialized = JSON.stringify(loadedUpdatesConfig);
   let isDirty = false;
   let saving = false;
+  let settingsReady = false;
 
   let updatesSnapshot = null;
   let chromeChecking = false;
@@ -186,7 +187,7 @@ export function renderAboutView(container, ctx) {
 
   const version = (typeof boot.version === 'string' && boot.version.trim())
     ? boot.version.trim()
-    : '0.4.5';
+    : '0.4.6';
   const brandName = (typeof boot.brandName === 'string' && boot.brandName.trim())
     ? boot.brandName.trim()
     : 'AnGe-Chrome';
@@ -672,8 +673,9 @@ export function renderAboutView(container, ctx) {
   };
 
   const handleSaveUpdateSettings = async () => {
-    if (saving || typeof api.saveUpdateSettings !== 'function') return;
+    if (!settingsReady || saving || typeof api.saveUpdateSettings !== 'function') return;
     saving = true;
+    paintUpdateSettingsControls();
     syncTopbar();
     try {
       const res = await api.saveUpdateSettings({
@@ -682,7 +684,8 @@ export function renderAboutView(container, ctx) {
       });
       if (disposed) return;
       saving = false;
-      const saved = normalizeUpdatesConfig((res && res.settings) || updatesConfig);
+      if (!res?.settings) throw new Error(t('st.saveFail'));
+      const saved = normalizeUpdatesConfig(res.settings);
       loadedUpdatesConfig = { ...saved };
       updatesConfig = { ...saved };
       cleanSerialized = JSON.stringify(loadedUpdatesConfig);
@@ -698,6 +701,7 @@ export function renderAboutView(container, ctx) {
     } catch (err) {
       saving = false;
       if (disposed) return;
+      paintUpdateSettingsControls();
       syncTopbar();
       if (typeof showToast === 'function') {
         showToast((err && err.message) || t('st.saveFail'), 'err');
@@ -748,7 +752,7 @@ export function renderAboutView(container, ctx) {
           label: saving ? t('st.savingBtn') : t('st.saveBtn'),
           icon: icons.save,
           primary: true,
-          disabled: saving,
+          disabled: saving || !settingsReady,
           onClick: () => handleSaveUpdateSettings(),
         },
       ],
@@ -834,7 +838,10 @@ export function renderAboutView(container, ctx) {
     if (updPruneSwitch) {
       updPruneSwitch.setAttribute('aria-checked', String(Boolean(updatesConfig.chromePruneOldImages)));
     }
-    const schedDisabled = !updatesConfig.chromeAutoUpdate;
+    const locked = !settingsReady || saving;
+    if (updAutoSwitch) updAutoSwitch.disabled = locked;
+    if (updPruneSwitch) updPruneSwitch.disabled = locked;
+    const schedDisabled = locked || !updatesConfig.chromeAutoUpdate;
     if (updScheduleRow) updScheduleRow.classList.toggle('is-disabled', schedDisabled);
     if (updFreqSelect) updFreqSelect.disabled = schedDisabled;
     if (updWeekdaySelect) {
@@ -948,15 +955,10 @@ export function renderAboutView(container, ctx) {
       chromeLatestVerEl.classList.toggle('is-warn', Boolean(chrome.updateAvailable));
     }
     if (chromeCheckedSubEl) {
-      if (chrome.lastError) {
-        chromeCheckedSubEl.textContent = chrome.lastError;
-        chromeCheckedSubEl.classList.add('is-err');
-      } else {
-        chromeCheckedSubEl.classList.remove('is-err');
-        chromeCheckedSubEl.textContent = chrome.lastCheckedAt && typeof formatRelativeTime === 'function'
-          ? t('st.updLastChecked', { rel: formatRelativeTime(chrome.lastCheckedAt) })
-          : t('st.updNeverChecked');
-      }
+      chromeCheckedSubEl.title = chrome.lastError || '';
+      chromeCheckedSubEl.textContent = chrome.lastCheckedAt && typeof formatRelativeTime === 'function'
+        ? t('st.updLastChecked', { rel: formatRelativeTime(chrome.lastCheckedAt) })
+        : t('st.updNeverChecked');
     }
 
     const ws = chrome.workspaces || {};
@@ -1021,16 +1023,11 @@ export function renderAboutView(container, ctx) {
       gwLatestVerEl.classList.toggle('is-warn', Boolean(gw.updateAvailable));
     }
     if (gwRepoSubEl) {
-      if (gw.lastError) {
-        gwRepoSubEl.textContent = gw.lastError;
-        gwRepoSubEl.classList.add('is-err');
-      } else {
-        gwRepoSubEl.classList.remove('is-err');
-        const repoName = gw.repo || 'liandu2024/AnGe-Chrome';
-        gwRepoSubEl.textContent = gw.localBuild
-          ? t('st.updGwLocalSub')
-          : `github.com/${repoName}`;
-      }
+      gwRepoSubEl.title = gw.lastError || '';
+      const repoName = gw.repo || 'liandu2024/AnGe-Chrome';
+      gwRepoSubEl.textContent = gw.localBuild
+        ? t('st.updGwLocalSub')
+        : `github.com/${repoName}`;
     }
 
     gwCmdSegBtns.forEach((btn) => {
@@ -1061,16 +1058,14 @@ export function renderAboutView(container, ctx) {
   };
 
   const applyIncomingUpdatesSettings = (rawSettings) => {
-    if (!rawSettings || typeof rawSettings !== 'object') return;
-    const clean = normalizeUpdatesConfig(rawSettings);
-    loadedUpdatesConfig = { ...clean };
+    // Both initial requests include settings. A delayed response must not undo a later save.
+    if (settingsReady || !rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) return;
+    settingsReady = true;
+    loadedUpdatesConfig = normalizeUpdatesConfig(rawSettings);
     cleanSerialized = JSON.stringify(loadedUpdatesConfig);
-    if (!isDirty) {
-      updatesConfig = { ...clean };
-      paintUpdateSettingsControls();
-    } else {
-      recomputeDirty();
-    }
+    updatesConfig = { ...loadedUpdatesConfig };
+    paintUpdateSettingsControls();
+    syncTopbar();
   };
 
   const applyUpdatesSnapshotPayload = (snap, { fromPoll = false } = {}) => {
@@ -1110,8 +1105,12 @@ export function renderAboutView(container, ctx) {
     try {
       const res = await api.getUpdateSettings();
       if (disposed) return;
-      applyIncomingUpdatesSettings((res && res.settings) || res);
-    } catch (_) {}
+      applyIncomingUpdatesSettings(res.settings);
+    } catch (err) {
+      if (!disposed && !settingsReady && activeSubTab === 'updates') {
+        showToast(err.message || t('st.loadFail'), 'err');
+      }
+    }
   };
 
   const loadUpdatesSnapshot = async ({ fromPoll = false } = {}) => {
@@ -1120,8 +1119,9 @@ export function renderAboutView(container, ctx) {
       const snap = await api.getUpdates();
       if (disposed) return;
       applyUpdatesSnapshotPayload(snap, { fromPoll });
-    } catch (_) {
+    } catch (err) {
       if (!fromPoll && !disposed) {
+        if (activeSubTab === 'updates') showToast(err.message || t('st.loadFail'), 'err');
         paintUpdatesStatus();
       }
     }

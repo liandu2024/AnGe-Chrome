@@ -212,7 +212,7 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 			return err
 		}
 		if len(body) > maxHTMLInjectBytes {
-			resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), resp.Body))
+			restoreResponsePrefix(resp, body)
 			return nil
 		}
 		_ = resp.Body.Close()
@@ -252,7 +252,7 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 		return err
 	}
 	if len(body) > maxHTMLInjectBytes {
-		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), resp.Body))
+		restoreResponsePrefix(resp, body)
 		return nil
 	}
 	_ = resp.Body.Close()
@@ -271,18 +271,30 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 	return nil
 }
 
+// Keep the transport's Close when a large body must pass through unmodified.
+func restoreResponsePrefix(resp *http.Response, prefix []byte) {
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(prefix), resp.Body), resp.Body}
+}
+
 func injectAfterHeadTag(body []byte, snippet string) ([]byte, bool) {
-	lower := bytes.ToLower(body)
+	// Search the original bytes. Unicode case conversion can shift byte offsets.
 	searchFrom := 0
-	for searchFrom < len(lower) {
-		idx := bytes.Index(lower[searchFrom:], []byte("<head"))
+	for searchFrom < len(body) {
+		idx := bytes.IndexByte(body[searchFrom:], '<')
 		if idx < 0 {
 			return nil, false
 		}
 		pos := searchFrom + idx
 		afterTag := pos + len("<head")
-		if afterTag < len(lower) {
-			next := lower[afterTag]
+		if afterTag > len(body) || !bytes.EqualFold(body[pos:afterTag], []byte("<head")) {
+			searchFrom = pos + 1
+			continue
+		}
+		if afterTag < len(body) {
+			next := body[afterTag]
 			if next != '>' && next != ' ' && next != '\t' && next != '\n' && next != '\r' && next != '/' {
 				searchFrom = afterTag
 				continue

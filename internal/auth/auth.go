@@ -437,16 +437,23 @@ func (m *SessionManager) IssueWorkspaceCookie(w http.ResponseWriter, r *http.Req
 
 // ClearCookie expires the ange_chrome_sid cookie on the client.
 func (m *SessionManager) ClearCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
+	expired := &http.Cookie{
 		Name:     CookieName,
-		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0),
 		HttpOnly: true,
 		Secure:   m.shouldSetSecure(r),
 		SameSite: http.SameSiteLaxMode,
-	})
+	}
+	http.SetCookie(w, expired)
+	// CHIPS stores the embedded session separately from the regular cookie.
+	if IsHTTPSRequest(r, m.trustProxy) {
+		expired.Secure = true
+		expired.SameSite = http.SameSiteNoneMode
+		expired.Partitioned = true
+		http.SetCookie(w, expired)
+	}
 }
 
 // VerifyRequest validates the ange_chrome_sid cookie on r.

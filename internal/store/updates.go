@@ -63,14 +63,21 @@ func (u *UpdateSettings) UnmarshalJSON(data []byte) error {
 	_ = json.Unmarshal(trimmed, &fields)
 	out := UpdateSettings(raw)
 	_, hasConfigured := fields["configured"]
-	isZeroUnconfiguredStruct := !hasConfigured &&
+	// Only the complete encoding of UpdateSettings{} is the legacy unset sentinel.
+	// A partial object containing false or midnight is an explicit setting.
+	_, hasAuto := fields["chromeAutoUpdate"]
+	_, hasFreq := fields["chromeScheduleFreq"]
+	_, hasWeekday := fields["chromeScheduleWeekday"]
+	_, hasHour := fields["chromeScheduleHour"]
+	_, hasPrune := fields["chromePruneOldImages"]
+	isZeroUnconfiguredStruct := !hasConfigured && hasAuto && hasFreq && hasWeekday && hasHour && hasPrune &&
 		!raw.Configured &&
 		strings.TrimSpace(raw.ChromeScheduleFreq) == "" &&
 		!raw.ChromeAutoUpdate &&
 		!raw.ChromePruneOldImages &&
 		raw.ChromeScheduleWeekday == 0 &&
 		raw.ChromeScheduleHour == 0
-	if len(fields) > 0 && !isZeroUnconfiguredStruct {
+	if (hasConfigured || hasAuto || hasFreq || hasWeekday || hasHour || hasPrune) && !isZeroUnconfiguredStruct {
 		out.Configured = true
 	}
 	*u = out

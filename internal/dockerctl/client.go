@@ -390,12 +390,16 @@ func (c *Client) doAPI(ctx context.Context, httpCli *http.Client, method, path, 
 
 	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if maxVer := extractMaxSupportedAPIVersion(resp.Header, errBody); maxVer != "" {
-		if changed, _ := c.negotiateAPIVersion(maxVer); changed {
+		// Another request may already have lowered the shared version while
+		// this request was in flight. Retry only if its actual URL changes.
+		c.negotiateAPIVersion(maxVer)
+		retryReq, rErr := buildReq()
+		if rErr != nil {
 			_ = resp.Body.Close()
-			retryReq, rErr := buildReq()
-			if rErr != nil {
-				return nil, rErr
-			}
+			return nil, rErr
+		}
+		if retryReq.URL.String() != req.URL.String() {
+			_ = resp.Body.Close()
 			return httpCli.Do(retryReq)
 		}
 	}
@@ -703,7 +707,12 @@ func (c *Client) CreateContainer(ctx context.Context, spec CreateContainerSpec) 
 	var created struct {
 		ID string `json:"Id"`
 	}
-	_ = json.Unmarshal(body, &created)
+	if err := json.Unmarshal(body, &created); err != nil {
+		return "", fmt.Errorf("docker create %q decode response: %w", spec.Name, err)
+	}
+	if strings.TrimSpace(created.ID) == "" {
+		return "", fmt.Errorf("docker create %q missing container ID", spec.Name)
+	}
 	return created.ID, nil
 }
 

@@ -4754,7 +4754,10 @@ func (s *Server) handleShellTabSubroute(w http.ResponseWriter, r *http.Request) 
 		var body struct {
 			CloseTabID string `json:"closeTabId"`
 		}
-		_ = decodeJSONBody(r, &body)
+		if err := decodeOptionalControlBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
 		info, err := rt.tabs.SwitchBackFromPopup(ctx, tabID, body.CloseTabID)
@@ -4794,12 +4797,9 @@ func (s *Server) handleShellTabSubroute(w http.ResponseWriter, r *http.Request) 
 		var detachBody struct {
 			RelatedTabIDs []string `json:"relatedTabIds"`
 		}
-		if r.Body != nil {
-			raw, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
-			_ = r.Body.Close()
-			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
-				_ = json.Unmarshal(trimmed, &detachBody)
-			}
+		if err := decodeJSONObject(r, &detachBody, 16<<10); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+			return
 		}
 		rt.tabs.Detach(tabID, detachBody.RelatedTabIDs...)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

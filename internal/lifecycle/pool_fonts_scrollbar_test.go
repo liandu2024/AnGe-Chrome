@@ -128,8 +128,8 @@ func TestPoolManagerScrollbarFlagsFontMountsAndIdleVsActiveReconcile(t *testing.
 	if !sliceContains(specIdle.Binds, hostFonts+":/usr/local/share/fonts/ange:ro") {
 		t.Fatalf("Binds missing shared fonts RO mount: %v", specIdle.Binds)
 	}
-	if !sliceContains(specIdle.Env, "ANGE_FONT_FALLBACK=HarmonyOS Sans SC") || !sliceContains(specIdle.Env, "ANGE_FONT_REV=0") {
-		t.Fatalf("Env missing ANGE_FONT_FALLBACK/ANGE_FONT_REV: %v", specIdle.Env)
+	if !sliceContains(specIdle.Env, "ANGE_FONT_FALLBACK=HarmonyOS Sans SC") || !sliceContains(specIdle.Env, "ANGE_FONT_LATIN_FALLBACK=") || !sliceContains(specIdle.Env, "ANGE_FONT_REV=0") {
+		t.Fatalf("Env missing ANGE_FONT_FALLBACK/ANGE_FONT_LATIN_FALLBACK/ANGE_FONT_REV: %v", specIdle.Env)
 	}
 	foundOverlayFlag := false
 	for _, kv := range specIdle.Env {
@@ -202,6 +202,214 @@ func TestPoolManagerScrollbarFlagsFontMountsAndIdleVsActiveReconcile(t *testing.
 	specAppB, _ := dk.containerSpec(sleepID.ContainerName)
 	if specAppB.Labels[dockerctl.LabelScrollbarStyle] != store.ScrollbarStyleOverlay || specAppB.Labels[dockerctl.LabelFontConfig] != "PingFang SC|1" {
 		t.Fatalf("unexpected recreated labels on sleepID: %v", specAppB.Labels)
+	}
+
+	// Verify updating FontLatinFallback updates LabelFontConfig and ANGE_FONT_LATIN_FALLBACK env
+	rtLatin := st.GetSettings()
+	rtLatin.FontLatinFallback = "SF Pro"
+	if _, err := st.UpdateSettings(rtLatin, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateSettings(FontLatinFallback=SF Pro): %v", err)
+	}
+	specLatin := pool.BuildContainerSpec(idleID, store.UIModeStandard)
+	if specLatin.Labels[dockerctl.LabelFontConfig] != "PingFang SC|SF Pro|2" {
+		t.Fatalf("specLatin LabelFontConfig = %q, want PingFang SC|SF Pro|2", specLatin.Labels[dockerctl.LabelFontConfig])
+	}
+	if !sliceContains(specLatin.Env, "ANGE_FONT_LATIN_FALLBACK=SF Pro") {
+		t.Fatalf("specLatin Env missing ANGE_FONT_LATIN_FALLBACK=SF Pro: %v", specLatin.Env)
+	}
+}
+
+func TestKeepaliveFontconfigAndChromePrefsWithLatinFallback(t *testing.T) {
+	scriptBytes, err := os.ReadFile(filepath.Join("..", "..", "deploy", "init", "20-chrome-keepalive.sh"))
+	if err != nil {
+		t.Fatalf("ReadFile(20-chrome-keepalive.sh): %v", err)
+	}
+	raw := string(scriptBytes)
+
+	// 1. Verify 99-ange-fonts.conf prepends Inter -> Inter Variable before CJK fallback in both Python3 & POSIX paths
+	fcStart := strings.Index(raw, "# BEGIN_ANGE_FONTCONFIG_SH")
+	fcEnd := strings.Index(raw, "# END_ANGE_FONTCONFIG_SH")
+	if fcStart < 0 || fcEnd <= fcStart {
+		t.Fatal("missing fontconfig markers in 20-chrome-keepalive.sh")
+	}
+	fcSnippet := "set -eu\n" + raw[fcStart:fcEnd+len("# END_ANGE_FONTCONFIG_SH")] + "\n"
+
+	type fcAlias struct {
+		Family string   `xml:"family"`
+		Prefer []string `xml:"prefer>family"`
+	}
+	type fcRoot struct {
+		XMLName xml.Name  `xml:"fontconfig"`
+		Aliases []fcAlias `xml:"alias"`
+	}
+	verifyLatinChain := func(t *testing.T, label string, xmlBytes []byte, wantPrefix []string) {
+		t.Helper()
+		var parsed fcRoot
+		if err := xml.Unmarshal(xmlBytes, &parsed); err != nil {
+			t.Fatalf("[%s] invalid XML: %v\n%s", label, err, string(xmlBytes))
+		}
+		aliasMap := make(map[string][]string, len(parsed.Aliases))
+		for _, a := range parsed.Aliases {
+			aliasMap[a.Family] = a.Prefer
+		}
+		for _, gen := range []string{"sans-serif", "system-ui"} {
+			chain := aliasMap[gen]
+			if len(chain) < len(wantPrefix) || !reflect.DeepEqual(chain[:len(wantPrefix)], wantPrefix) {
+				t.Fatalf("[%s] %s chain = %v, want prefix %v", label, gen, chain, wantPrefix)
+			}
+			// Ensure no duplicate Inter entries
+			seen := make(map[string]int)
+			for _, f := range chain {
+				seen[strings.ToLower(f)]++
+				if seen[strings.ToLower(f)] > 1 {
+					t.Fatalf("[%s] duplicate family %q in %s chain: %v", label, f, gen, chain)
+				}
+			}
+		}
+	}
+
+	tmpDir := t.TempDir()
+	fontsMount := filepath.Join(tmpDir, "ange-fonts")
+	if err := os.MkdirAll(fontsMount, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	outPy := filepath.Join(tmpDir, "conf.d", "99-ange-fonts-py.conf")
+	cmdPy := exec.Command("bash", "-c", fcSnippet)
+	cmdPy.Env = append(os.Environ(),
+		"ANGE_FONTS_MOUNT_DIR="+fontsMount,
+		"ANGE_FONTCONFIG_OUT="+outPy,
+		"ANGE_FONT_FALLBACK=PingFang SC",
+		"ANGE_FONT_LATIN_FALLBACK=Inter",
+		"ANGE_SKIP_FC_CACHE=1",
+	)
+	if out, err := cmdPy.CombinedOutput(); err != nil {
+		t.Fatalf("python3 fontconfig latin snippet failed: %v\n%s", err, string(out))
+	}
+	xmlPy, err := os.ReadFile(outPy)
+	if err != nil {
+		t.Fatalf("ReadFile(outPy): %v", err)
+	}
+	verifyLatinChain(t, "python3-inter", xmlPy, []string{"Inter", "Inter Variable", "PingFang SC", "HarmonyOS Sans SC"})
+
+	noPyBin := filepath.Join(tmpDir, "no-py-bin")
+	if err := os.MkdirAll(noPyBin, 0o755); err != nil {
+		t.Fatalf("MkdirAll(noPyBin): %v", err)
+	}
+	for _, tool := range []string{"dirname", "mkdir", "printf", "tr", "awk", "cut", "sed", "chmod", "mv", "grep", "rm"} {
+		if p, lookErr := exec.LookPath(tool); lookErr == nil {
+			_ = os.Symlink(p, filepath.Join(noPyBin, tool))
+		}
+	}
+	outSh := filepath.Join(tmpDir, "conf.d", "99-ange-fonts-sh.conf")
+	cmdSh := exec.Command("bash", "-c", fcSnippet)
+	cmdSh.Env = []string{
+		"PATH=" + noPyBin,
+		"ANGE_FONTS_MOUNT_DIR=" + fontsMount,
+		"ANGE_FONTCONFIG_OUT=" + outSh,
+		"ANGE_FONT_FALLBACK=PingFang SC",
+		"ANGE_FONT_LATIN_FALLBACK=Inter",
+		"ANGE_SKIP_FC_CACHE=1",
+	}
+	if out, err := cmdSh.CombinedOutput(); err != nil {
+		t.Fatalf("posix fontconfig latin snippet failed: %v\n%s", err, string(out))
+	}
+	xmlSh, err := os.ReadFile(outSh)
+	if err != nil {
+		t.Fatalf("ReadFile(outSh): %v", err)
+	}
+	verifyLatinChain(t, "posix-inter", xmlSh, []string{"Inter", "Inter Variable", "PingFang SC", "HarmonyOS Sans SC"})
+
+	// 2. Verify Chrome Preferences resolves "Inter" -> "Inter Variable" via fc-list, falls back safely on missing font, and reverts cleanly on empty ""
+	cpStart := strings.Index(raw, "# BEGIN_ANGE_CHROME_PREFS_SH")
+	cpEnd := strings.Index(raw, "# END_ANGE_CHROME_PREFS_SH")
+	if cpStart < 0 || cpEnd <= cpStart {
+		t.Fatal("missing chrome prefs markers in 20-chrome-keepalive.sh")
+	}
+	cpSnippet := "set -eu\n" + raw[cpStart:cpEnd+len("# END_ANGE_CHROME_PREFS_SH")] + "\n"
+
+	toolBin := filepath.Join(tmpDir, "tool-bin")
+	if err := os.MkdirAll(toolBin, 0o755); err != nil {
+		t.Fatalf("MkdirAll(toolBin): %v", err)
+	}
+	for _, tool := range []string{"dirname", "mkdir", "chown", "python3"} {
+		if p, lookErr := exec.LookPath(tool); lookErr == nil {
+			if tool == "python3" && strings.Contains(p, ".local/bin") {
+				if _, stErr := os.Stat("/usr/bin/python3"); stErr == nil {
+					p = "/usr/bin/python3"
+				}
+			}
+			_ = os.Symlink(p, filepath.Join(toolBin, tool))
+		}
+	}
+	fakeFc := filepath.Join(toolBin, "fc-list")
+	if err := os.WriteFile(fakeFc, []byte("#!/bin/sh\nprintf 'Inter Variable\\nPingFang SC\\nSongti SC\\n'\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake fc-list): %v", err)
+	}
+
+	type prefsDoc struct {
+		Webkit struct {
+			Webprefs struct {
+				Fonts map[string]map[string]string `json:"fonts"`
+			} `json:"webprefs"`
+		} `json:"webkit"`
+	}
+	prefsFile := filepath.Join(tmpDir, "latin-profile", "Default", "Preferences")
+
+	// Inter -> resolved to installed "Inter Variable"
+	cmdCP1 := exec.Command("bash", "-c", cpSnippet)
+	cmdCP1.Env = []string{
+		"PATH=" + toolBin,
+		"ANGE_CHROME_PREFS_FILE=" + prefsFile,
+		"ANGE_FONT_FALLBACK=PingFang SC",
+		"ANGE_FONT_LATIN_FALLBACK=Inter",
+	}
+	if out, err := cmdCP1.CombinedOutput(); err != nil {
+		t.Fatalf("chrome prefs Inter failed: %v\n%s", err, string(out))
+	}
+	var doc1 prefsDoc
+	b1, _ := os.ReadFile(prefsFile)
+	_ = json.Unmarshal(b1, &doc1)
+	wantInter := map[string]string{"Zyyy": "Inter Variable", "Hans": "Inter Variable", "Hant": "Inter Variable"}
+	if !reflect.DeepEqual(doc1.Webkit.Webprefs.Fonts["standard"], wantInter) || !reflect.DeepEqual(doc1.Webkit.Webprefs.Fonts["sansserif"], wantInter) {
+		t.Fatalf("Inter prefs fonts = %#v, want standard/sansserif=%#v", doc1.Webkit.Webprefs.Fonts, wantInter)
+	}
+
+	// Missing Latin font falls back safely to CJK fallback "PingFang SC"
+	cmdCP2 := exec.Command("bash", "-c", cpSnippet)
+	cmdCP2.Env = []string{
+		"PATH=" + toolBin,
+		"ANGE_CHROME_PREFS_FILE=" + prefsFile,
+		"ANGE_FONT_FALLBACK=PingFang SC",
+		"ANGE_FONT_LATIN_FALLBACK=NotInstalledFont",
+	}
+	if out, err := cmdCP2.CombinedOutput(); err != nil {
+		t.Fatalf("chrome prefs missing latin fallback failed: %v\n%s", err, string(out))
+	}
+	var doc2 prefsDoc
+	b2, _ := os.ReadFile(prefsFile)
+	_ = json.Unmarshal(b2, &doc2)
+	wantPF := map[string]string{"Zyyy": "PingFang SC", "Hans": "PingFang SC", "Hant": "PingFang SC"}
+	if !reflect.DeepEqual(doc2.Webkit.Webprefs.Fonts["standard"], wantPF) || !reflect.DeepEqual(doc2.Webkit.Webprefs.Fonts["sansserif"], wantPF) {
+		t.Fatalf("missing latin fallback prefs = %#v, want %#v", doc2.Webkit.Webprefs.Fonts, wantPF)
+	}
+
+	// Switching back to "" (follow CJK) aligns cleanly to "PingFang SC"
+	cmdCP3 := exec.Command("bash", "-c", cpSnippet)
+	cmdCP3.Env = []string{
+		"PATH=" + toolBin,
+		"ANGE_CHROME_PREFS_FILE=" + prefsFile,
+		"ANGE_FONT_FALLBACK=PingFang SC",
+		"ANGE_FONT_LATIN_FALLBACK=",
+	}
+	if out, err := cmdCP3.CombinedOutput(); err != nil {
+		t.Fatalf("chrome prefs empty latin fallback failed: %v\n%s", err, string(out))
+	}
+	var doc3 prefsDoc
+	b3, _ := os.ReadFile(prefsFile)
+	_ = json.Unmarshal(b3, &doc3)
+	if !reflect.DeepEqual(doc3.Webkit.Webprefs.Fonts["standard"], wantPF) || !reflect.DeepEqual(doc3.Webkit.Webprefs.Fonts["sansserif"], wantPF) {
+		t.Fatalf("empty latin fallback prefs = %#v, want %#v", doc3.Webkit.Webprefs.Fonts, wantPF)
 	}
 }
 

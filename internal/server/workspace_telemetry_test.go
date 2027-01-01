@@ -537,14 +537,6 @@ func TestWorkspaceTelemetrySSE_ClearReloadAndReset(t *testing.T) {
 		t.Fatalf("unexpected SSE headers: %+v", sseResp.Header)
 	}
 
-	readNextSSEEvent := func() (string, string) {
-		t.Helper()
-		br := bufio.NewReader(sseResp.Body)
-		_ = br
-		return "", ""
-	}
-	_ = readNextSSEEvent
-
 	sseReader := bufio.NewReader(sseResp.Body)
 	nextTelemetryFrame := func() ([]byte, error) {
 		var evName string
@@ -647,6 +639,18 @@ func TestWorkspaceTelemetrySSE_ClearReloadAndReset(t *testing.T) {
 	}
 	if !gotCF {
 		t.Fatalf("did not receive %s failure domain over SSE", hostCF)
+	}
+	// A reconnect frame marked reset must repopulate the entire list even
+	// when the client last saw the current sequence or a previous process.
+	currentSeq := cdpCli.Telemetry().Snapshot(0).Seq
+	for _, tc := range []struct {
+		cursor uint64
+		reset  bool
+	}{{currentSeq, true}, {currentSeq + 1000, false}} {
+		got, _, _ := srvHandler.buildWorkspaceTelemetryPayload(sseCtx, &workspaceRuntime{cdp: cdpCli}, mgr.Status(), tc.cursor, tc.reset)
+		if !got.Reset || len(got.Domains) == 0 {
+			t.Fatalf("reconnect at seq=%d failed to restore snapshot: %+v", tc.cursor, got)
+		}
 	}
 	sseCancel()
 

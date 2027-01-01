@@ -261,3 +261,44 @@ func TestBrowserMemLimitZeroDisablesLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceLimitsRejectOverflowAndUnintendedZero(t *testing.T) {
+	for _, raw := range []string{"1ggb", "1mimb", "1kkib", "0.001b", "8589934592g", "9223372036854775808", "1e309g"} {
+		if n, err := ParseOptionalByteSize(raw); err == nil {
+			t.Errorf("invalid %s was accepted as %d bytes", raw, n)
+		}
+	}
+	for raw, want := range map[string]int64{"1.5 GiB": 1610612736, "512m": 536870912, "1024kb": 1048576, "0": 0, "17": 17, "9223372036854775807": 9223372036854775807} {
+		if n, err := ParseOptionalByteSize(raw); err != nil || n != want {
+			t.Errorf("%s: %d, %v, want %d", raw, n, err, want)
+		}
+	}
+	if n, err := ParseNanoCPUs("0.00000000001"); err == nil {
+		t.Errorf("tiny CPU allowance accepted as %d", n)
+	}
+}
+
+func TestSessionTTLRespectsCookiePrecision(t *testing.T) {
+	env := validBaseEnv()
+	env["ANGE_CHROME_SESSION_TTL"] = "100ms"
+	if _, err := LoadFromLookup(mapLookup(env)); err == nil {
+		t.Error("accepted session shorter than cookie precision")
+	}
+}
+
+func TestEffectiveFontsDir(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  *Config
+		want string
+	}{
+		{nil, ""},
+		{&Config{}, ""},
+		{&Config{FontsDir: " /custom ", DataDir: "/data"}, "/custom"},
+		{&Config{DataDir: " /data "}, "/data/fonts"},
+		{&Config{FontsDir: DefaultFontsDir}, DefaultFontsDir},
+	} {
+		if got := tc.cfg.EffectiveFontsDir(); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}

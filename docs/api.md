@@ -23,6 +23,8 @@ Content-Type: application/json
 
 ### 1.2 标准错误格式与状态码
 
+JSON 请求体最多 64 KiB，须为单个完整对象。可省略请求体的接口仍接受空正文。选择工作区时，`userId`、`operatorId` 和 `workspaceKey` 不能为 `null`。
+
 所有 API 响应均附带 `Cache-Control: no-store` 与 `Content-Type: application/json; charset=utf-8`。失败响应统一结构如下：
 
 ```json
@@ -53,7 +55,7 @@ Content-Type: application/json
 
 `POST /api/v1/sessions/revoke` 接收 `{"userId":"u_1001"}`，注销当前命名空间中该用户的桌面会话、未兑换票据和活跃串流。后续新票据仍可登录。删除工作区后即使使用相同 ID 重建，原 Cookie 仍然失效。磁盘上的 Chrome 用户数据会保留。
 
-管理员吊销密钥时，`DELETE /admin/api/keys/{id}` 返回 `cleanedWorkspaces` 和 `failedWorkspaces`。失败数大于零时，密钥已经吊销，请在概览中重试失败项。若命名空间仍有其他密钥，网关保留其工作区和策略。升级前的旧 Cookie 没有签发密钥标识，如需在共享命名空间作废旧会话，请执行工作区注销。
+管理员吊销密钥时，`DELETE /admin/api/keys/{id}` 返回 `cleanedWorkspaces` 和 `failedWorkspaces`。失败数大于零时，密钥已经吊销，请在概览中重试失败项。若命名空间仍有其他密钥，网关保留其工作区和策略。直接删除工作区时，若容器已回收但记录未能保存，返回 `500 workspace_record_delete_failed` 和 `containerRemoved: true`。浏览器用户目录会保留，可在存储恢复后重试。升级前的旧 Cookie 没有签发密钥标识，如需在共享命名空间作废旧会话，请执行工作区注销。
 
 ## 2. 接口契约全集
 
@@ -83,7 +85,7 @@ Content-Type: application/json
   ```json
   {
     "ok": true,
-    "version": "0.4.5",
+    "version": "0.4.6",
     "driver": "selkies",
     "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",
@@ -280,6 +282,7 @@ Content-Type: application/json
   - `proxyServer`：支持 `socks5` 与 `http` 上游（可内嵌 `user:pass@host:port`），默认放行所有合法代理地址（云元数据与链路本地网段始终硬拦截，不可达返回 `502 upstream_proxy_unreachable`）。
   - `verifyOnly: true`：仅验证网关到上游代理的 TCP / 握手可达性，不修改工作区代理绑定与 Managed Policy，返回脱敏地址 `{ "ok": true, "verified": true, "upstream": "..." }`。
   - `verifyOnly: false`：在网关侧绑定/原子热更新本地免密 SOCKS5 代理桥（主动切断存量在途连接，迫使 Chrome 立即放弃旧 HTTP/2 连接池），同时将 `ProxySettings`、`QuicAllowed: false`、`WebRtcIPHandling: "disable_non_proxied_udp"` 写入命名空间 `ange-chrome.json`，Chrome `inotify` 1 秒内零重启热生效。所有日志与响应均自动抹除账密。
+  - 同一代理续租时，若策略文件同步失败，返回 `500 proxy_policy_sync_failed`，保留原监听器和连接，后续可重试。全局或命名空间策略禁止访问私网后，已开启私网访问的代理桥会立即关闭旧连接并应用限制。重新放宽策略后，须再次显式请求 `allowPrivate: true` 才能启用。
 - **`DELETE /api/v1/workspaces/proxy`**：立即解绑当前命名空间代理桥、切断在途连接并从 `ange-chrome.json` 移除代理策略恢复直连。租约到期（且无活跃桌面 WebSocket）或工作区 `sleep`/`reset` 后空闲时亦会自动解绑回收。
 
 ---
@@ -290,10 +293,10 @@ Content-Type: application/json
   - 通过 Browser 级 `Target.setAutoAttach(flatten: true)` 对 `page`、`iframe`（跨源 OOPIF）、`worker`、`service_worker`、`shared_worker` 开启零载荷缓冲 `Network.enable`；
   - 彻底丢弃 URL 内嵌账密、Query 参数、Fragment、Headers、Cookies 与 Body，仅按规范化小写域名聚合到最多 `200` 个域名的有界环形表（满额时优先淘汰最早且 `failCount == 0` 的域名，每个域名最多保留 3 条脱敏 `samplePaths`）；
   - 非 `READY` 且非 SSE 请求时绝不触发唤醒，直接返回 `{ "state": "SLEEPING", "seq": 0, "activeUrl": "", "activeTitle": "", "domains": [] }`；
-  - 当传入 `stream=1`（或 `Accept: text/event-stream`）时，按 `300ms` 节流推送 `event: telemetry` JSON 帧，每 `15s` 发送 `: keepalive`，并在连接期间自动调用 `proxyBridge.Touch(ns)` 续期代理租约。
-- **`POST /api/v1/workspaces/telemetry/clear`（Scope: `browser:control`）**：仅清空内存遥测域名表（保留浏览器全部 Cookie 与登录态），可选 `"reload": true` 顺带刷新当前页面，返回 `{ "ok": true, "seq": <newSeq> }`。
+  - 当传入 `stream=1`（或 `Accept: text/event-stream`）时，按 `300ms` 节流推送 `event: telemetry` JSON 帧，每 `15s` 发送 `: keepalive`，并在连接期间自动调用 `proxyBridge.Touch(ns)` 续期代理租约。SSE 首帧提供完整快照。收到 `reset: true` 时，应以该帧替换本地域名列表。
+- **`POST /api/v1/workspaces/telemetry/clear`（Scope: `browser:control`）**：仅清空内存遥测域名表（保留浏览器全部 Cookie 与登录态），可选 `"reload": true` 顺带刷新当前页面，返回 `{ "ok": true, "seq": <newSeq> }`。清空成功但刷新失败时，返回 `502 cdp_reload_failed`，`seq` 仍为清空后的序号。
 - **`POST /api/v1/workspaces/reload`（Scope: `browser:control`）**：支持 `{ "userId": "...", "ignoreCache": true, "clearBrowserCache": true, "action": "reload" | "back" | "forward" }` 驱动网络缓存清理、硬刷新或历史后退/前进。
-- **`POST /api/v1/workspaces/reset`（Scope: `browser:control`）**：当工作区处于 `READY` 时经 CDP 执行 `Network.clearBrowserCookies`、`Network.clearBrowserCache`、`Storage.clearDataForOrigin` 并关闭多余页签，清空遥测缓冲、解绑空闲命名空间代理桥后调用 `SleepNow` 停止容器，返回 `{ "ok": true, "state": "SLEEPING" }`。
+- **`POST /api/v1/workspaces/reset`（Scope: `browser:control`）**：当工作区处于 `READY` 时经 CDP 执行 `Network.clearBrowserCookies`、`Network.clearBrowserCache`、`Storage.clearDataForOrigin` 并关闭多余页签，清空遥测缓冲、解绑空闲命名空间代理桥后调用 `SleepNow` 停止容器，返回 `{ "ok": true, "state": "SLEEPING" }`。站点存储清理仅覆盖当前打开的 HTTP(S) 页面源。若清痕失败，仍尝试休眠。休眠成功但清痕未完成时返回 `502 cdp_reset_failed` 和 `state: "SLEEPING"`。
 
 ---
 

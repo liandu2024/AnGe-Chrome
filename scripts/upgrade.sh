@@ -152,6 +152,7 @@ done
 INSTALL_DIR="$(cd "${INSTALL_DIR}" 2>/dev/null && pwd || printf '%s' "${INSTALL_DIR%/}")"
 DEPLOY_DIR="${INSTALL_DIR}/deploy"
 COMPOSE_FILE="${DEPLOY_DIR}/docker-compose.yml"
+COMPOSE_PENDING="${DEPLOY_DIR}/.ange-compose-pending"
 ENV_FILE="${DEPLOY_DIR}/.env"
 UPGRADE_SCRIPT_TARGET="${INSTALL_DIR}/scripts/upgrade.sh"
 
@@ -402,11 +403,20 @@ sync_compose_template() {
     return 1
   fi
 
+  if ! (cd "$DEPLOY_DIR" && docker compose -f "$tmp_compose" config --quiet); then
+    rm -f "$tmp_compose"
+    log_err "Invalid Compose template. Kept the existing ${COMPOSE_FILE}."
+    exit 1
+  fi
+
   # This function runs in an if condition. Check errors explicitly even with set -e.
+  # Persist the intent before replacement. If pull, up or the process fails,
+  # a retry must apply the change even if the image IDs already match.
   if ! tmp_backup="$(mktemp "${COMPOSE_FILE}.bak.XXXXXXXX")" ||
      ! cp "$COMPOSE_FILE" "$tmp_backup" ||
      ! mv "$tmp_backup" "${COMPOSE_FILE}.bak" ||
      ! chmod 644 "$tmp_compose" ||
+     ! mkdir -p "$COMPOSE_PENDING" ||
      ! mv "$tmp_compose" "$COMPOSE_FILE"; then
     rm -f "$tmp_compose" "${tmp_backup:-}"
     log_err "Failed to back up or replace the Compose template"
@@ -455,7 +465,7 @@ do_upgrade() {
   fi
 
   # A previous pull may have succeeded even though compose up failed.
-  if (( IF_CHANGED == 1 && compose_changed == 0 )); then
+  if (( IF_CHANGED == 1 && compose_changed == 0 )) && [[ ! -d "$COMPOSE_PENDING" ]]; then
     local gw_id sp_id
     gw_id="$(image_id_for_ref "$gw_ref")"
     sp_id="$(image_id_for_ref "$sp_ref")"
@@ -472,6 +482,9 @@ do_upgrade() {
     cd "$DEPLOY_DIR"
     docker compose up -d socket-proxy gateway
   )
+  if [[ -d "$COMPOSE_PENDING" ]]; then
+    rmdir "$COMPOSE_PENDING"
+  fi
   log_info "Upgrade complete! Embedded init scripts will auto-sync to /data/init on gateway startup."
 }
 

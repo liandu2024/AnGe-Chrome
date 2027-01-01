@@ -32,6 +32,7 @@ type Listener struct {
 	ch     chan net.Conn
 	closed chan struct{}
 	once   sync.Once
+	dials  sync.RWMutex
 }
 
 // Listen creates a new in-memory net.Listener with a unique synthetic host:port address.
@@ -46,8 +47,17 @@ func Listen() *Listener {
 
 func (l *Listener) Accept() (net.Conn, error) {
 	select {
-	case c := <-l.ch:
-		return c, nil
+	case c, ok := <-l.ch:
+		if !ok {
+			return nil, net.ErrClosed
+		}
+		select {
+		case <-l.closed:
+			_ = c.Close()
+			return nil, net.ErrClosed
+		default:
+			return c, nil
+		}
 	case <-l.closed:
 		return nil, net.ErrClosed
 	}
@@ -56,6 +66,14 @@ func (l *Listener) Accept() (net.Conn, error) {
 func (l *Listener) Close() error {
 	l.once.Do(func() {
 		close(l.closed)
+		// Signal blocked dialers before waiting for them. No sender can enter
+		// the queue once we hold the write lock and the listener is closed.
+		l.dials.Lock()
+		defer l.dials.Unlock()
+		close(l.ch)
+		for c := range l.ch {
+			_ = c.Close()
+		}
 	})
 	return nil
 }
@@ -71,6 +89,11 @@ func (l *Listener) Dial() (net.Conn, error) {
 
 // DialContext implements net.Dialer.DialContext semantics over net.Pipe().
 func (l *Listener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	l.dials.RLock()
+	defer l.dials.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case <-l.closed:
 		return nil, errors.New("connection refused: listener closed")
@@ -162,9 +185,12 @@ func (s *Server) Transport() *http.Transport {
 	return tr
 }
 
-// Client returns an *http.Client wired to this Server.
+// Client returns an *http.Client wired to this Server. The timeout is a
+// deadlock guard, not a latency assertion. Setup and password rotation use
+// real password derivations, which can take seconds on busy race builders.
+// Tests of latency or cancellation should set their own request deadline.
 func (s *Server) Client() *http.Client {
-	return &http.Client{Transport: s.Transport(), Timeout: 5 * time.Second}
+	return &http.Client{Transport: s.Transport(), Timeout: 20 * time.Second}
 }
 
 // Close shuts down the listener and server connections immediately.

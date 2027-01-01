@@ -220,3 +220,42 @@ func TestPBKDF2PasswordHashAndVerify(t *testing.T) {
 		t.Fatal("expected wrong password to fail")
 	}
 }
+
+func TestClearSessionCookieIncludesPartitionedScopeOnHTTPS(t *testing.T) {
+	for _, test := range []struct {
+		name                        string
+		tls, trust, wantPartitioned bool
+	}{
+		{"TLS", true, false, true},
+		{"trusted proxy", false, true, true},
+		{"HTTP", false, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			scheme := "http"
+			if test.tls {
+				scheme = "https"
+			}
+			req := httptest.NewRequest(http.MethodPost, joinTestURL(scheme, "gateway.test", "/logout"), nil)
+			req.Header.Set("X-Forwarded-Proto", "https")
+			w := httptest.NewRecorder()
+			NewSessionManager("test", time.Hour, test.trust, true).ClearCookie(w, req)
+			var plain, partitioned int
+			for _, c := range w.Result().Cookies() {
+				if c.Name != CookieName || c.MaxAge >= 0 || c.Path != "/" || !c.HttpOnly || c.Value != "" || !c.Expires.Before(time.Now()) {
+					t.Fatalf("unexpected expiry attributes: %+v", c)
+				}
+				if c.Partitioned {
+					partitioned++
+					if !c.Secure || c.SameSite != http.SameSiteNoneMode {
+						t.Fatal("missing CHIPS attributes")
+					}
+				} else {
+					plain++
+				}
+			}
+			if plain != 1 || (partitioned == 1) != test.wantPartitioned {
+				t.Fatalf("cleared plain=%d partitioned=%d", plain, partitioned)
+			}
+		})
+	}
+}

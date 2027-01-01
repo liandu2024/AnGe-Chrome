@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	Version = "0.4.5"
+	Version = "0.4.6"
 
 	DefaultProbeWaitMs    = 1500
 	MinProbeWaitMs        = 0
@@ -68,17 +68,17 @@ type workspaceRuntime struct {
 // Dependencies bundles pre-constructed components for Server.
 // Either Pool (multi-user dynamic container pool) or Driver+Lifecycle+Proxy (legacy single-container mode) must be provided.
 type Dependencies struct {
-	Config              *config.Config
-	Pool                *lifecycle.PoolManager
-	Driver              driver.BrowserDriver
-	Lifecycle           *lifecycle.Manager
-	Proxy               *proxy.Handler
-	CDP                 cdp.Inspector
-	Store               *store.Store
-	Updater             *updater.Manager
-	Tickets             *auth.TicketStore
-	Sessions            *auth.SessionManager
-	AdminSessions       *auth.AdminSessionManager
+	Config                   *config.Config
+	Pool                     *lifecycle.PoolManager
+	Driver                   driver.BrowserDriver
+	Lifecycle                *lifecycle.Manager
+	Proxy                    *proxy.Handler
+	CDP                      cdp.Inspector
+	Store                    *store.Store
+	Updater                  *updater.Manager
+	Tickets                  *auth.TicketStore
+	Sessions                 *auth.SessionManager
+	AdminSessions            *auth.AdminSessionManager
 	RateLimiter              *auth.RateLimiter
 	ProxyBridgeListenFn      func(network, address string) (net.Listener, error)
 	ProxyBridgeDialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -241,20 +241,20 @@ func New(deps Dependencies) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:           deps.Config,
-		pool:          deps.Pool,
-		drv:           deps.Driver,
-		mgr:           deps.Lifecycle,
-		px:            deps.Proxy,
-		cdp:           cdpInspector,
-		store:         st,
-		updater:       upd,
-		tickets:       tickets,
-		sess:          sess,
-		adminSess:     adminSess,
-		limiter:       limiter,
-		revealLimiter: auth.NewQuotaLimiter(time.Minute, RevealMaxPerMinute),
-		aboutIcons:    newAboutSiteIconResolver(),
+		cfg:                deps.Config,
+		pool:               deps.Pool,
+		drv:                deps.Driver,
+		mgr:                deps.Lifecycle,
+		px:                 deps.Proxy,
+		cdp:                cdpInspector,
+		store:              st,
+		updater:            upd,
+		tickets:            tickets,
+		sess:               sess,
+		adminSess:          adminSess,
+		limiter:            limiter,
+		revealLimiter:      auth.NewQuotaLimiter(time.Minute, RevealMaxPerMinute),
+		aboutIcons:         newAboutSiteIconResolver(),
 		wsTabs:             make(map[string]*tabRegistry),
 		wsDevices:          make(map[string]*workspaceDeviceState),
 		pendingProxySyncNS: make(map[string]struct{}),
@@ -3010,21 +3010,34 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 // Legacy wake/sleep calls may omit the body. Reject malformed input before
 // an empty or partially decoded user ID can select the shared workspace.
 func decodeOptionalControlBody(r *http.Request, dst any) error {
-	if r.Body == nil {
+	err := decodeJSONBody(r, dst)
+	if errors.Is(err, io.EOF) {
 		return nil
 	}
+	return err
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	return decodeJSONObject(r, dst, 64<<10)
+}
+
+// Read one complete object. A truncated prefix or a second value must never
+// cause an action on a partially decoded workspace or on the default workspace.
+func decodeJSONObject(r *http.Request, dst any, maxBody int64) error {
+	if r.Body == nil {
+		return io.EOF
+	}
 	defer r.Body.Close()
-	const maxBody = 64 << 10
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		return err
 	}
-	if len(raw) > maxBody {
-		return errors.New("control body exceeds 64 KiB")
+	if int64(len(raw)) > maxBody {
+		return fmt.Errorf("JSON body exceeds %d bytes", maxBody)
 	}
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
-		return nil
+		return io.EOF
 	}
 	if raw[0] != '{' {
 		return errors.New("expected a JSON object")
@@ -3035,20 +3048,11 @@ func decodeOptionalControlBody(r *http.Request, dst any) error {
 		return err
 	}
 	for name, value := range fields {
-		if (strings.EqualFold(name, "userId") || strings.EqualFold(name, "operatorId")) && string(value) == "null" {
+		if (strings.EqualFold(name, "userId") || strings.EqualFold(name, "operatorId") || strings.EqualFold(name, "workspaceKey")) && string(value) == "null" {
 			return fmt.Errorf("%s must be a string", name)
 		}
 	}
 	return json.Unmarshal(raw, dst)
-}
-
-func decodeJSONBody(r *http.Request, dst any) error {
-	if r.Body == nil {
-		return io.EOF
-	}
-	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
-	return dec.Decode(dst)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

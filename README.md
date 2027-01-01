@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.5</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.6</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.4.5`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.4.6`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
 网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过按命名空间隔离的 HTTP JSON API 接入。
 
@@ -81,7 +81,7 @@
 
 ### 3. 内建管理控制台（`/admin`）
 
-- **独立管理平面与零 CLI 初始化**：`/admin` 与 `/admin/api/*` 仅接受独立 HMAC 子密钥签名的 `ange_chrome_admin_sid` Cookie（`Path=/admin`），拒绝任何 Bearer API Key 与普通桌面会话 `ange_chrome_sid` 访问；所有写请求强制校验 `X-AnGe-Admin: 1` 头与同源 `Origin`/`Referer`。首次部署无需命令行预生成哈希，打开 `/admin` 即可通过初始化向导设置管理员口令。
+- **独立管理平面与零 CLI 初始化**：`/admin` 与 `/admin/api/*` 仅接受独立 HMAC 子密钥签名的 `ange_chrome_admin_sid` Cookie（`Path=/admin`），拒绝任何 Bearer API Key 与普通桌面会话 `ange_chrome_sid` 访问；所有管理写请求都要求 `X-AnGe-Admin: 1` 头，并在提供 `Origin` 或 `Referer` 时校验来源主机和端口。首次部署无需命令行预生成哈希，打开 `/admin` 即可通过初始化向导设置管理员口令。新设或修改口令时，长度须为 8–128 个 Unicode 码点。
 - **界面定制与多语言**：支持跟随系统 / 简体中文 / 繁體中文 / English 三语词典切换、浅色 / 深色 / 跟随系统主题切换，以及 `0px–28px` 全局界面圆角比例调节。
 - **多 API Key 鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，每枚有效密钥均拥有其命名空间下的读取、启动、控制和诊断权限。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
 - **真浏览器排错实验室与安全审计**：内置可视化排错工作台（对应开放接口 `POST /api/v1/probe`），可在无 Cookie 隔离 `BrowserContext` 中按可选 `proxyServer` 测试目标 URL，采集最终重定向 URL、HTTP 状态码、远端 IP、标题与正文摘要、失败子资源、Console 报错与 PNG 网页截图，或通过 `keepTab: true` 签发 30 秒一次性 `launchPath`（`/launch?ticket=...`）转交远程 Chrome 桌面人工处理验证码；内置 500 条定长环形审计日志。
@@ -89,12 +89,12 @@
 ### 4. 通用 Chrome 插件、预置开源字体与滚动条管理
 
 - **通用插件管理**：内置 AdGuard 广告拦截预设，支持输入 32 位扩展 ID 或 Chrome 应用商店链接添加扩展，通过 Chrome 官方 `ExtensionInstallForcelist` 托管策略实时下发至 `/chrome-policy`；支持将独立主工作区已配置好的扩展状态自动快照为模板供新用户工作区初始化复用，并支持按 API Key 独立勾选启用的扩展。
-- **预置开源中文字体与流式上传**：官方多架构镜像已直接预打包 4 套免费商用开源字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），网关启动时通过固定 `32 KiB` 流式缓冲自动原子同步至共享字体卷 `builtin/` 目录（零 Go 二进制内存膨胀），并支持在后台流式上传自备版权字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`，单文件上限 `128 MB`，纯 Go 解析 SFNT/TTC `name` 表识别中英文字体族名）。容器内 `99-ange-fonts.conf` 仅配置 `sans-serif`、`system-ui`、`serif`、`monospace` 通用字体族兜底链并校准中文 `500` 字重至常规字重，不覆盖网页显式声明的 `font-family` 与 `@font-face`。
+- **预置开源中文字体与流式上传**：官方多架构镜像已直接预打包 4 套免费商用开源字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），网关启动时通过固定 `32 KiB` 流式缓冲自动原子同步至共享字体卷 `builtin/` 目录（零 Go 二进制内存膨胀），并支持在后台流式上传自备版权字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`，单文件上限 `128 MiB`，纯 Go 解析 SFNT/TTC `name` 表识别中英文字体族名）。管理台支持独立选择中文和西文兜底字体，西文字体留空时跟随中文设置。容器内 `99-ange-fonts.conf` 仅配置 `sans-serif`、`system-ui`、`serif`、`monospace` 通用字体族兜底链并校准中文 `500` 字重至常规字重，不覆盖网页显式声明的 `font-family` 与 `@font-face`。
 - **滚动条样式**：支持通过 `--enable-features=OverlayScrollbar` 启用非侵入式悬浮滚动条（`overlay`，默认，不挤压视口宽度）与经典常驻滚动条（`classic`），可全局设置或按 API Key 独立覆盖。
 
 ### 5. 关于与双轨更新中心（`/admin#/about?updates`）
 
-- **云端 Chrome 浏览器更新**：在「关于 → 更新」页签（`/admin#/about?updates`）中，网关通过纯 Go OCI Registry v2 客户端直接查询远端 `lscr.io/linuxserver/chrome` 多架构摘要与完整镜像构建版本号（含 `-ls` 构建后缀，无需预先拉取大镜像）。支持后台一键拉取镜像、配置每日/每周低峰时段自动检查更新，以及可选自动清理未被任何容器引用的旧镜像（`force=false`）。更新完成后仅平滑重建休眠态与零连接空闲容器，当前存在活跃连接的用户会话不受中断，待其断开休眠后下次唤醒自动切换至新镜像；当前已是最新版本时，前后端双重拦截重复拉取。
+- **云端 Chrome 浏览器更新**：在「关于 → 更新」页签（`/admin#/about?updates`）中，网关通过纯 Go OCI Registry v2 客户端直接查询远端 `lscr.io/linuxserver/chrome` 多架构摘要与完整镜像构建版本号（含 `-ls` 构建后缀，无需预先拉取大镜像）。支持后台一键拉取镜像、配置每日/每周低峰时段自动检查更新，以及可选自动清理未被任何容器引用的无标签旧镜像（`force=false`）。更新完成后仅平滑重建休眠态与零连接空闲容器，当前存在活跃连接的用户会话不受中断，待其断开休眠后下次唤醒自动切换至新镜像；当前已是最新版本时，前后端双重拦截重复拉取。
 - **AnGe-Chrome 网关更新**：后台自动比对当前网关版本与 GitHub Releases 最新版本，并提供宿主机升级命令一键复制；配合宿主机 `scripts/upgrade.sh` 可手动平滑更新 `gateway` 与 `socket-proxy`（完整保留 `.env`、`./data/*` 与运行中的浏览器容器），或注册 `systemd timer` / `/etc/cron.d` 定时自动升级。新版网关启动时会自动将二进制内嵌的 `10-clean-chrome-locks.sh`、`20-chrome-keepalive.sh` 与镜像内置开源字体原子同步至对应数据卷。
 
 ### 6. 零重启工作区代理桥、CDP 脱敏遥测与双模受控嵌入
@@ -110,9 +110,9 @@
 - **纯标准库与最小只读容器**：网关基于 `go 1.24` 纯标准库静态编译（`CGO_ENABLED=0`，原生交叉编译支持 `linux/amd64` 与 `linux/arm64`），运行于 `FROM scratch`，以 `65534:65534`（`nobody`）、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`、`mem_limit: 96m` 运行。
 - **Unix Socket 物理隔离与最小正则白名单**：网关不直接挂载 `/var/run/docker.sock`，而是通过 `ghcr.io/wollomatic/socket-proxy:1`（`network_mode: "none"` + `64KB` `noexec,nosuid,nodev` 私有 `tmpfs` Unix Socket）访问受控接口。`socket-proxy` 正则白名单仅放行：
   - `GET`：`/_ping`、容器列表与受控容器 `ange-chrome-gateway` / `ange-chrome-browser` / `ange-chrome-u-[a-z0-9-]+` 状态查询、本地镜像列表与镜像元数据查询；
-  - `POST`：仅限 `ange-chrome-u-[a-z0-9-]+` 命名的受控用户浏览器容器创建、受控浏览器容器 `start` / `stop`、以及 `images/create` 镜像拉取；
+  - `POST`：创建用户浏览器容器、受控浏览器容器 `start` / `stop`、以及 `images/create` 镜像拉取；
   - `DELETE`：仅限 `ange-chrome-u-[a-z0-9-]+` 容器回收，以及按 `sha256` 摘要且 `force=false` 的未引用旧镜像清理；
-  - 永久拒绝 `exec`、`attach`、`volumes`、`networks`、未命名/非受控容器创建与 `force=true` 强制删镜像。
+  - 代理规则不包含 `exec`、`attach`、`volumes`、`networks`。网关 Docker 客户端在创建容器前校验名称符合 `^ange-chrome-u-[a-z0-9-]+$`，删除镜像时固定使用 `force=false`。Compose 中的代理正则允许省略查询参数，不能单独保证创建请求包含受控名称。
 - **调试端口阻断与反 SSRF 校验**：浏览器容器串流端口与 CDP 调试端口不对宿主机暴露，且网关反代层对 `/json*`、`/devtools*` 直接返回 `403 Forbidden`。所有外部传入的目标 URL 与 `proxyServer` 均经过协议限制、非标准 IP 编码拦截与云厂商链路本地元数据网段（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254` 等）永久拦截；已鉴权 API Key 可自由指定合法的 `socks5`/`http` 动态上游 `proxyServer`，无需配置白名单。
 - **上游桌面权限锁定**：默认对浏览器容器注入 `DISABLE_SUDO=true`、`DISABLE_TERMINALS=true`、`DISABLE_OPEN_TOOLS=true`、`HARDEN_KEYBINDS=true`、`NO_DECOR=true`、`SELKIES_ENABLE_SHARING=false`、`SELKIES_ENABLE_COLLAB=false`。
 
@@ -253,7 +253,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | 方法与路径 | 功能分类 | 功能说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes`、`capabilities` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.5`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.6`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
 | `PUT / DELETE /api/v1/workspaces/proxy` | `browser:control` | 零重启热切/验证/解绑工作区 SOCKS5 代理桥并同步 Chrome 托管策略 |
@@ -281,6 +281,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | `ANGE_CHROME_POLICY_DIR` | 空（Compose 设 `/chrome-policy`） | 否 | Chrome 托管策略共享目录（各命名空间独立 JSON，容器只读挂载热生效） |
 | `ANGE_CHROME_STATELESS` | `false` | 否 | 设为 `true` 时启用纯内存无状态模式（此时 `API_SECRET` 与 `SESSION_SECRET` 均必填，在线持久化变更返回 `409`） |
 | `ANGE_CHROME_API_SECRET` | 空 | 仅无状态必填 | 可选环境变量主密钥（空或 ≥ 32 字节；推荐留空并在 `/admin` 签发具名密钥） |
+| `ANGE_CHROME_SESSION_TTL` | `12h` | 否 | 会话有效期，最短 `1s` |
 | `ANGE_CHROME_SESSION_SECRET` | 空（由 `seal.key` 自动派生） | 仅无状态必填 | 会话签名主密钥（空或 ≥ 32 字节） |
 | `ANGE_CHROME_POOL_ENABLED` | `true` | 否 | 是否启用多应用/多用户按需动态容器池（设为 `false` 并配合 `--profile legacy-single` 可回退旧单容器模式） |
 | `ANGE_CHROME_GATEWAY_CONTAINER` | `ange-chrome-gateway` | 否 | 网关容器名称，供宿主机挂载探测使用。仅在宿主机直接运行网关时显式设为空字符串，使用本地数据目录。 |
@@ -313,7 +314,16 @@ for file in scripts/*.sh deploy/scripts/*.sh deploy/init/*.sh internal/initscrip
   bash -n "$file" || exit 1
 done
 bash scripts/test-deploy.sh
-node --check internal/web/admin/*.js internal/web/admin/views/*.js
+for file in internal/web/admin/*.js internal/web/admin/views/*.js internal/web/testdata/*.js internal/web/testdata/*.mjs; do
+  node --check "$file" || exit 1
+done
+```
+
+如已安装 Chrome，可额外运行隔离的浏览器测试。将环境变量设为本机 Chromium 或 Chrome 可执行文件的路径。测试使用临时用户目录和本机回环服务，覆盖管理台交互、标签页刷新、探针隔离、截图、Cookie 和站点存储清理。
+
+```bash
+ANGE_CHROME_WEB_TEST_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  go test -race -count=1 -run 'Test(AdminBrowser|LocalChromeWorkspace)$' ./internal/web ./internal/cdp
 ```
 
 ---

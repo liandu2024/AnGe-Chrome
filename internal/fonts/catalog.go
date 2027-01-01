@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -42,6 +43,11 @@ var baselineFallbacks = []string{
 	"HarmonyOS Sans SC",
 	"MiSans",
 	"Noto Sans CJK SC",
+}
+
+var baselineLatinFallbacks = []string{
+	"Inter",
+	"Liberation Sans",
 }
 
 // BuiltinFontSpec defines a commercial-safe open-source built-in font family group.
@@ -104,16 +110,17 @@ type CustomFontFile struct {
 
 // Inventory summarizes the full font directory state for GET /admin/api/fonts.
 type Inventory struct {
-	FontsDir           string                  `json:"fontsDir"`
-	Writable           bool                    `json:"writable"`
-	Fingerprint        string                  `json:"fingerprint"`
-	BuiltinReadyCount  int                     `json:"builtinReadyCount"`
-	BuiltinTotalCount  int                     `json:"builtinTotalCount"`
-	CustomFileCount    int                     `json:"customFileCount"`
-	Builtin            []BuiltinFontStatus     `json:"builtin"`
-	ProprietaryRefs    []ProprietaryFontStatus `json:"proprietaryRefs"`
-	CustomFiles        []CustomFontFile        `json:"customFiles"`
-	AvailableFallbacks []string                `json:"availableFallbacks"`
+	FontsDir                string                  `json:"fontsDir"`
+	Writable                bool                    `json:"writable"`
+	Fingerprint             string                  `json:"fingerprint"`
+	BuiltinReadyCount       int                     `json:"builtinReadyCount"`
+	BuiltinTotalCount       int                     `json:"builtinTotalCount"`
+	CustomFileCount         int                     `json:"customFileCount"`
+	Builtin                 []BuiltinFontStatus     `json:"builtin"`
+	ProprietaryRefs         []ProprietaryFontStatus `json:"proprietaryRefs"`
+	CustomFiles             []CustomFontFile        `json:"customFiles"`
+	AvailableFallbacks      []string                `json:"availableFallbacks"`
+	AvailableLatinFallbacks []string                `json:"availableLatinFallbacks"`
 }
 
 // BuiltinFontCatalog returns the 5 canonical built-in open-source font groups.
@@ -289,7 +296,7 @@ func ProprietaryFontCatalog() []ProprietaryFontRef {
 // rejecting path separators, "..", leading dots, control characters, and XML/shell metacharacters.
 func SanitizeFontFilename(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" || len(s) > 180 {
+	if s == "" || len(s) > 180 || !utf8.ValidString(s) {
 		return "", ErrInvalidFontFilename
 	}
 	if strings.ContainsAny(s, "/\\") || strings.Contains(s, "..") {
@@ -315,6 +322,26 @@ func SanitizeFontFilename(raw string) (string, error) {
 	return base, nil
 }
 
+// Managed subdirectories must be real directories. Following a builtin or
+// custom symlink could make the two inventories overwrite or prune each other.
+func checkFontSubdir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a font directory: %w", path, ErrInvalidFontFilename)
+	}
+	return nil
+}
+
+func ensureFontSubdir(path string) error {
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return err
+	}
+	return checkFontSubdir(path)
+}
+
 // SaveCustomFont streams up to maxBytes from r into a temporary file under <fontsDir>/custom/
 // using a fixed 32 KiB buffer (preventing gateway memory spikes), validates SFNT/TTC headers and
 // extracts real family names via io.ReadSeeker, sets mode 0644, and atomically renames into place.
@@ -334,7 +361,7 @@ func SaveCustomFont(fontsDir, rawFilename string, r io.Reader, maxBytes int64) (
 	}
 
 	customDir := filepath.Join(fontsDir, CustomSubdir)
-	if err := os.MkdirAll(customDir, 0o755); err != nil {
+	if err := ensureFontSubdir(customDir); err != nil {
 		return CustomFontFile{}, fmt.Errorf("prepare custom fonts dir: %w", err)
 	}
 	_ = os.Chmod(customDir, 0o755)
@@ -414,6 +441,12 @@ func SaveCustomFont(fontsDir, rawFilename string, r io.Reader, maxBytes int64) (
 
 // DeleteCustomFont safely deletes a regular font file strictly within <fontsDir>/custom/.
 func DeleteCustomFont(fontsDir, rawFilename string) error {
+	return DeleteCustomFontWithRevision(fontsDir, rawFilename, nil)
+}
+
+// DeleteCustomFontWithRevision keeps a recoverable copy on the same filesystem
+// until saveRevision succeeds. Serialize with other writers as for UploadBatch.
+func DeleteCustomFontWithRevision(fontsDir, rawFilename string, saveRevision func() error) error {
 	if strings.TrimSpace(fontsDir) == "" {
 		return errors.New("fonts directory is not configured")
 	}
@@ -427,6 +460,12 @@ func DeleteCustomFont(fontsDir, rawFilename string) error {
 		return ErrInvalidFontFilename
 	}
 
+	if err := checkFontSubdir(customDir); err != nil {
+		if os.IsNotExist(err) {
+			return ErrFontNotFound
+		}
+		return err
+	}
 	fi, err := os.Lstat(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -437,7 +476,29 @@ func DeleteCustomFont(fontsDir, rawFilename string) error {
 	if !fi.Mode().IsRegular() {
 		return ErrInvalidFontFilename
 	}
-	return os.Remove(targetPath)
+	if saveRevision == nil {
+		return os.Remove(targetPath)
+	}
+	stage, err := os.MkdirTemp(customDir, ".delete-*")
+	if err != nil {
+		return err
+	}
+	backup := filepath.Join(stage, "original")
+	if err := os.Rename(targetPath, backup); err != nil {
+		_ = os.Remove(stage)
+		return err
+	}
+	if err := saveRevision(); err != nil {
+		if restoreErr := os.Rename(backup, targetPath); restoreErr != nil {
+			// Leave the original available for manual recovery.
+			return errors.Join(err, fmt.Errorf("restore font from %s: %w", backup, restoreErr))
+		}
+		_ = os.Remove(stage)
+		return err
+	}
+	_ = os.Remove(backup)
+	_ = os.Remove(stage)
+	return nil
 }
 
 type scannedFontEntry struct {
@@ -447,9 +508,13 @@ type scannedFontEntry struct {
 	modTimeNs int64
 	modTime   int64
 	families  []string
+	coverage  map[string]scriptCoverage
 }
 
 func scanFontSubdir(dirPath, subdir string) []scannedFontEntry {
+	if err := checkFontSubdir(dirPath); err != nil {
+		return nil
+	}
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		return nil
@@ -457,7 +522,7 @@ func scanFontSubdir(dirPath, subdir string) []scannedFontEntry {
 	var out []scannedFontEntry
 	for _, ent := range entries {
 		name := ent.Name()
-		if _, sErr := SanitizeFontFilename(name); sErr != nil {
+		if clean, sErr := SanitizeFontFilename(name); sErr != nil || clean != name {
 			continue
 		}
 		fullPath := filepath.Join(dirPath, name)
@@ -469,9 +534,9 @@ func scanFontSubdir(dirPath, subdir string) []scannedFontEntry {
 		if oErr != nil {
 			continue
 		}
-		fams, pErr := ParseFontFamilies(f)
+		meta, pErr := ParseFontMeta(f)
 		_ = f.Close()
-		if pErr != nil || len(fams) == 0 {
+		if pErr != nil || len(meta.Families) == 0 {
 			continue
 		}
 		out = append(out, scannedFontEntry{
@@ -480,7 +545,8 @@ func scanFontSubdir(dirPath, subdir string) []scannedFontEntry {
 			sizeBytes: fi.Size(),
 			modTimeNs: fi.ModTime().UnixNano(),
 			modTime:   fi.ModTime().Unix(),
-			families:  fams,
+			families:  meta.Families,
+			coverage:  meta.coverage,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -489,12 +555,76 @@ func scanFontSubdir(dirPath, subdir string) []scannedFontEntry {
 	return out
 }
 
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildKnownScriptSets(builtinSpecs []BuiltinFontSpec, propSpecs []ProprietaryFontRef) (knownCJK, knownLatin map[string]bool) {
+	knownCJK = make(map[string]bool)
+	knownLatin = make(map[string]bool)
+	for _, fam := range baselineFallbacks {
+		knownCJK[strings.ToLower(strings.TrimSpace(fam))] = true
+	}
+	for _, fam := range baselineLatinFallbacks {
+		knownLatin[strings.ToLower(strings.TrimSpace(fam))] = true
+	}
+	for _, spec := range builtinSpecs {
+		switch spec.Role {
+		case "cjk_sans", "cjk_serif":
+			for _, mf := range spec.MatchFamilies {
+				knownCJK[strings.ToLower(strings.TrimSpace(mf))] = true
+			}
+		case "latin_sans":
+			for _, mf := range spec.MatchFamilies {
+				knownLatin[strings.ToLower(strings.TrimSpace(mf))] = true
+			}
+		}
+	}
+	for _, spec := range propSpecs {
+		isLatinProp := spec.ID == "sf-pro" || spec.ID == "segoe-arial"
+		for _, mf := range spec.MatchFamilies {
+			key := strings.ToLower(strings.TrimSpace(mf))
+			if isLatinProp {
+				knownLatin[key] = true
+			} else {
+				knownCJK[key] = true
+			}
+		}
+	}
+	return knownCJK, knownLatin
+}
+
+func isPureLatinFontFamily(fam string, coverage scriptCoverage, knownCJK, knownLatin map[string]bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(fam))
+	if lower == "" {
+		return false
+	}
+	if knownCJK[lower] || containsHanRune(fam) {
+		return false
+	}
+	if knownLatin[lower] {
+		return true
+	}
+	return coverage.latin && !coverage.cjk
+}
+
+// Match the runtime settings limit without truncating a real family name.
+// Longer names still belong in CustomFiles for inspection and deletion.
+func selectableFallback(name string) bool {
+	return name != "" && !strings.HasPrefix(name, ".") && utf8.RuneCountInString(name) <= 80 && !strings.ContainsAny(name, `<>&"'`)
+}
+
 func probeCustomDirWritable(fontsDir string) bool {
 	if strings.TrimSpace(fontsDir) == "" {
 		return false
 	}
 	customDir := filepath.Join(fontsDir, CustomSubdir)
-	if err := os.MkdirAll(customDir, 0o755); err != nil {
+	if err := ensureFontSubdir(customDir); err != nil {
 		return false
 	}
 	f, err := os.CreateTemp(customDir, ".probe-*.tmp")
@@ -581,14 +711,23 @@ func ScanInventory(fontsDir string) Inventory {
 		})
 	}
 
+	knownCJK, knownLatin := buildKnownScriptSets(builtinSpecs, propSpecs)
+	// Different weights or subsets of the same family can live in separate
+	// files. Use their combined coverage so a family appears in only one list.
+	coverage := make(map[string]scriptCoverage)
+	for _, list := range [][]scannedFontEntry{builtinEntries, customEntries} {
+		for _, e := range list {
+			for key, scripts := range e.coverage {
+				coverage[key] = coverage[key].union(scripts)
+			}
+		}
+	}
+
 	fallbacks := make([]string, 0, len(baselineFallbacks)+len(customEntries)*2)
 	seenFallback := make(map[string]bool)
 	addFallback := func(fam string) {
 		trimmed := strings.TrimSpace(fam)
-		if trimmed == "" || strings.HasPrefix(trimmed, ".") {
-			return
-		}
-		if strings.ContainsAny(trimmed, `<>&"'`) {
+		if !selectableFallback(trimmed) {
 			return
 		}
 		k := strings.ToLower(trimmed)
@@ -597,17 +736,40 @@ func ScanInventory(fontsDir string) Inventory {
 			fallbacks = append(fallbacks, trimmed)
 		}
 	}
+
+	latinFallbacks := make([]string, 0, len(baselineLatinFallbacks)+len(customEntries)*2)
+	seenLatinFallback := make(map[string]bool)
+	addLatinFallback := func(fam string) {
+		trimmed := strings.TrimSpace(fam)
+		if !selectableFallback(trimmed) {
+			return
+		}
+		k := strings.ToLower(trimmed)
+		// Built-in InterVariable.ttf declares "Inter Variable"; deduplicate under canonical "Inter".
+		if k == "inter variable" && seenLatinFallback["inter"] {
+			return
+		}
+		if !seenLatinFallback[k] {
+			seenLatinFallback[k] = true
+			latinFallbacks = append(latinFallbacks, trimmed)
+		}
+	}
+
 	for _, base := range baselineFallbacks {
 		addFallback(base)
 	}
-	for _, e := range builtinEntries {
-		for _, fam := range e.families {
-			addFallback(fam)
-		}
+	for _, base := range baselineLatinFallbacks {
+		addLatinFallback(base)
 	}
-	for _, e := range customEntries {
-		for _, fam := range e.families {
-			addFallback(fam)
+	for _, list := range [][]scannedFontEntry{builtinEntries, customEntries} {
+		for _, e := range list {
+			for _, fam := range e.families {
+				if isPureLatinFontFamily(fam, coverage[strings.ToLower(fam)], knownCJK, knownLatin) {
+					addLatinFallback(fam)
+				} else {
+					addFallback(fam)
+				}
+			}
 		}
 	}
 
@@ -627,16 +789,17 @@ func ScanInventory(fontsDir string) Inventory {
 	fp := hex.EncodeToString(h.Sum(nil))[:16]
 
 	return Inventory{
-		FontsDir:           cleanDir,
-		Writable:           writable,
-		Fingerprint:        fp,
-		BuiltinReadyCount:  readyCount,
-		BuiltinTotalCount:  len(builtinStatuses),
-		CustomFileCount:    len(customFiles),
-		Builtin:            builtinStatuses,
-		ProprietaryRefs:    propStatuses,
-		CustomFiles:        customFiles,
-		AvailableFallbacks: fallbacks,
+		FontsDir:                cleanDir,
+		Writable:                writable,
+		Fingerprint:             fp,
+		BuiltinReadyCount:       readyCount,
+		BuiltinTotalCount:       len(builtinStatuses),
+		CustomFileCount:         len(customFiles),
+		Builtin:                 builtinStatuses,
+		ProprietaryRefs:         propStatuses,
+		CustomFiles:             customFiles,
+		AvailableFallbacks:      fallbacks,
+		AvailableLatinFallbacks: latinFallbacks,
 	}
 }
 

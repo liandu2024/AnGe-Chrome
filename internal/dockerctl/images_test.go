@@ -202,3 +202,29 @@ func TestImageControllerInspectListPullProgressRemoveGuardAndContainerImageID(t 
 		t.Fatalf("RemoveImage HTTP call = (%q, %q), want (/v1.45/images/%s, force=false)", lastDeletePath, lastDeleteQuery, oldImgID)
 	}
 }
+
+func TestPullImageRejectsTruncatedOrInvalidStreams(t *testing.T) {
+	for _, body := range []string{
+		"",
+		"not-json",
+		`{"status":"Downloading","id":"1"}`,
+		`{"status":"Status: Image is up to date for repo:latest"}` + "\n" + `{"errorDetail":`,
+		`{"status":"Status: Image is up to date for repo:latest"}` + "\n" + `{"error":"failed"}`,
+	} {
+		srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		cli, err := NewClientWithDialer(srv.BaseURL, "v1.45", srv.Listener.DialContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var complete bool
+		err = cli.PullImage(context.Background(), "repo:latest", func(p PullProgress) {
+			complete = complete || p.Percent == 100
+		})
+		srv.Close()
+		if err == nil || complete {
+			t.Errorf("stream %q produced err=%v complete=%v", body, err, complete)
+		}
+	}
+}

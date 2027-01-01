@@ -517,17 +517,28 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
   volumeGain.connect(ctx.destination);
   assert.strictEqual(workletNode.connectedTo[0], volumeGain);
 
-  const statsReplies = [];
-  workletNode.port.onmessage = (ev) => {
-    if (ev && ev.data && ev.data.type === 'audioBufferSize') {
-      statsReplies.push(ev.data);
+  // Ask for stats through the PCM port itself to put the request behind
+  // all preceding packets in the same FIFO, regardless of host load.
+  const requestStats = (port) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('audioBufferSize timed out')), 5000);
+    workletNode.port.onmessage = (ev) => {
+      if (!ev.data || ev.data.type !== 'audioBufferSize') return;
+      clearTimeout(timer);
+      resolve(ev.data);
+    };
+    port.postMessage({ type: 'getBufferSize' });
+  });
+  const waitForSource = async (count) => {
+    const end = Date.now() + 5000;
+    while (createdSources.length < count && Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
+    assert.strictEqual(createdSources.length, count, 'scheduled audio source count');
   };
 
   // 4) Hand over direct pcmPort via MessageChannel (exact Selkies Ce() flow)
   const pcmChan = new MessageChannel();
   workletNode.port.postMessage({ type: 'pcmPort', port: pcmChan.port1 }, [pcmChan.port1]);
-  await new Promise((r) => setTimeout(r, 15));
 
   // Send 10ms 48kHz 2ch Float32 interleaved PCM (480 frames * 2 channels = 960 floats)
   const makeStereoFrame = (frames, leftVal, rightVal) => {
@@ -540,7 +551,7 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
   };
   const pcm1 = makeStereoFrame(480, 0.5, -0.25);
   pcmChan.port2.postMessage({ audioData: pcm1.buffer }, [pcm1.buffer]);
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSource(1);
 
   assert.strictEqual(createdBuffers.length, 1, 'expected createBuffer called once');
   assert.strictEqual(createdBuffers[0].numberOfChannels, 2);
@@ -565,7 +576,7 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
   subFloats.set(makeStereoFrame(480, 0.4, -0.4));
   const unalignedView = new Uint8Array(padded, 12, 960 * 4);
   pcmChan.port2.postMessage({ audioData: unalignedView });
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSource(2);
 
   assert.strictEqual(createdSources.length, 2, 'expected second source scheduled from ArrayBufferView');
   assert.ok(Math.abs(createdSources[1].startedAt - 1.045) < 1e-6, 'second packet must stitch seamlessly at 1.045s');
@@ -573,14 +584,12 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
   assert.ok(Math.abs(createdBuffers[1].getChannelData(0)[0] - 0.4) < 1e-6);
 
   // 5) Query getBufferSize -> replies audioBufferSize with size=2, durationMs > 0 (~55ms), level > 0
-  workletNode.port.postMessage({ type: 'getBufferSize' });
-  await new Promise((r) => setTimeout(r, 15));
-  assert.strictEqual(statsReplies.length, 1, 'expected audioBufferSize reply');
-  assert.strictEqual(statsReplies[0].size, 2);
-  assert.ok(statsReplies[0].durationMs > 50 && statsReplies[0].durationMs < 60, 'expected ~55ms durationMs, got ' + statsReplies[0].durationMs);
-  assert.strictEqual(statsReplies[0].underrunSamples, 0);
-  assert.strictEqual(statsReplies[0].droppedOldest, 0);
-  assert.ok(statsReplies[0].level > 0.3, 'expected positive RMS level, got ' + statsReplies[0].level);
+  const stats = await requestStats(workletNode.port);
+  assert.strictEqual(stats.size, 2);
+  assert.ok(stats.durationMs > 50 && stats.durationMs < 60, 'expected ~55ms durationMs, got ' + stats.durationMs);
+  assert.strictEqual(stats.underrunSamples, 0);
+  assert.strictEqual(stats.droppedOldest, 0);
+  assert.ok(stats.level > 0.3, 'expected positive RMS level, got ' + stats.level);
 
   // Simulate first source finishing on hardware audio thread -> size decrements cleanly
   createdSources[0]._finishHardwarePlayback();
@@ -591,10 +600,7 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
     const pkt = makeStereoFrame(480, 0.2, 0.2);
     pcmChan.port2.postMessage({ audioData: pkt.buffer }, [pkt.buffer]);
   }
-  await new Promise((r) => setTimeout(r, 20));
-  workletNode.port.postMessage({ type: 'getBufferSize' });
-  await new Promise((r) => setTimeout(r, 15));
-  const afterFloodStats = statsReplies[statsReplies.length - 1];
+  const afterFloodStats = await requestStats(pcmChan.port2);
   assert.ok(afterFloodStats.droppedOldest > 0, 'expected high-water backlog >250ms to drop packets and increment droppedOldest');
   assert.ok(afterFloodStats.durationMs <= 265, 'expected durationMs capped near 250ms ceiling, got ' + afterFloodStats.durationMs);
 
@@ -612,12 +618,8 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
   // Send packet while suspended -> must be dropped without creating any new AudioBufferSourceNode
   const droppedWhileMuted = makeStereoFrame(480, 0.5, 0.5);
   pcmChan.port2.postMessage({ audioData: droppedWhileMuted.buffer }, [droppedWhileMuted.buffer]);
-  await new Promise((r) => setTimeout(r, 15));
+  const suspendedStats = await requestStats(pcmChan.port2);
   assert.strictEqual(createdSources.length, sourcesBeforeSuspend, 'must reject incoming packets while suspended');
-
-  workletNode.port.postMessage({ type: 'getBufferSize' });
-  await new Promise((r) => setTimeout(r, 15));
-  const suspendedStats = statsReplies[statsReplies.length - 1];
   assert.strictEqual(suspendedStats.size, 0);
   assert.strictEqual(suspendedStats.durationMs, 0);
 
@@ -630,7 +632,7 @@ const HTTPS_ORIGIN = ['https:', '', 'securehost'].join('/');
 
   const resumedPkt = makeStereoFrame(480, 0.6, -0.6);
   pcmChan.port2.postMessage({ audioData: resumedPkt.buffer }, [resumedPkt.buffer]);
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSource(sourcesBeforeSuspend + 1);
   assert.strictEqual(createdSources.length, sourcesBeforeSuspend + 1, 'must resume scheduling after ange-audio-control: resume');
   const resumedSrc = createdSources[createdSources.length - 1];
   assert.ok(Math.abs(resumedSrc.startedAt - 5.035) < 1e-6, 'expected fresh 35ms priming at 5.035 after resume, got ' + resumedSrc.startedAt);

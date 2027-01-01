@@ -335,3 +335,76 @@ func TestProbeRequiresDocumentResponse(t *testing.T) {
 		t.Errorf("no document response, no load event, got ok=true status=%d elapsedMs=%d", got.Status, got.ElapsedMs)
 	}
 }
+
+func TestProbeTracksDocumentChangesAndRetiresFinishedRequests(t *testing.T) {
+	p := newProbeCollector("https://app.example/start")
+	p.mainFrameID = "main"
+	for _, test := range []struct {
+		id, frame string
+		status    int
+	}{
+		{"one", "main", 200}, {"two", "main", 404}, {"three", "child", 200},
+	} {
+		p.onEvent("Network.requestWillBeSent", json.RawMessage(fmt.Sprintf(`{"requestId":%q,"frameId":%q,"type":"Document","request":{"url":"https://app.example/%s"}}`, test.id, test.frame, test.id)))
+		p.onEvent("Network.responseReceived", json.RawMessage(fmt.Sprintf(`{"requestId":%q,"frameId":%q,"type":"Document","response":{"status":%d}}`, test.id, test.frame, test.status)))
+		p.onEvent("Network.loadingFinished", json.RawMessage(fmt.Sprintf(`{"requestId":%q}`, test.id)))
+	}
+	p.onEvent("Network.requestWillBeSent", json.RawMessage(`{"requestId":"four","type":"Script","request":{"url":"https://app.example/app.js"}}`))
+	p.onEvent("Network.loadingFailed", json.RawMessage(`{"requestId":"four","errorText":"net::ERR_FAILED"}`))
+	if p.status != 404 || p.finalURL != "https://app.example/two" {
+		t.Errorf("status=%d url=%q, want final main document", p.status, p.finalURL)
+	}
+	if len(p.requests) != 0 {
+		t.Errorf("%d finished requests retained", len(p.requests))
+	}
+}
+
+func TestProbeIgnoresPreviousPageEventsAndHonorsCancellation(t *testing.T) {
+	for _, cancelDuringLoad := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelDuringLoad), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			srv := testpipe.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := upgradeMockCDPWS(w, r)
+				if err != nil {
+					return
+				}
+				defer ws.Close()
+				for {
+					req, err := ws.readJSON()
+					if err != nil {
+						return
+					}
+					if req["method"] == "Runtime.enable" {
+						_ = ws.writeJSON(map[string]any{"method": "Network.responseReceived", "params": map[string]any{"requestId": "old", "frameId": "main", "type": "Document", "response": map[string]any{"url": "https://old.example/", "status": 200}}})
+					}
+					if req["method"] == "Page.navigate" {
+						if cancelDuringLoad {
+							cancel()
+							continue
+						}
+						_ = ws.writeJSON(map[string]any{"method": "Page.loadEventFired", "params": map[string]any{}})
+					}
+					_ = ws.writeJSON(map[string]any{"id": req["id"], "result": map[string]any{}})
+				}
+			}))
+			defer srv.Close()
+			client := NewClientWithDialer(srv.HostPort, true, srv.Listener.DialContext)
+			defer client.Close()
+			ws, err := client.dialCDPWS(ctx, "ws://mock/page")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+			start := time.Now()
+			res, err := client.runPageProbe(ctx, ws, "https://new.example/", 0, false, true, start)
+			if cancelDuringLoad {
+				if !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+					t.Fatalf("canceled probe took %v, err=%v", time.Since(start), err)
+				}
+			} else if err != nil || res.OK || res.Status != 0 {
+				t.Fatalf("previous page changed probe result: %+v, err=%v", res, err)
+			}
+		})
+	}
+}

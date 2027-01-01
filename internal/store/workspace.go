@@ -717,10 +717,8 @@ func (s *Store) DeleteWorkspace(workspaceKey, ip, reason string) (bool, error) {
 	if strings.TrimSpace(reason) != "" {
 		detail += " (" + strings.TrimSpace(reason) + ")"
 	}
-	s.appendAuditLocked("WORKSPACE_DELETE", AuditCategoryControl, "管理员 Web 会话", ip, detail)
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveWithAuditLocked("WORKSPACE_DELETE", AuditCategoryControl, "管理员 Web 会话", ip, detail); err != nil {
 		s.state = prev
-		s.auditSeq--
 		return false, err
 	}
 	return existed, nil

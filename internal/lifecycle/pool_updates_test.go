@@ -213,3 +213,113 @@ func TestWorkspaceImageSyncSummaryCountsOnlyRealManagedContainersAndIgnoresHisto
 		t.Fatalf("unexpected fallback WorkspaceImageSyncSummary: %+v (want Total=2 UpToDate=1 PendingSleep=1 ActiveUsingOld=1)", sumFallback)
 	}
 }
+
+type failingPoolDocker struct {
+	*fakePoolDocker
+	inspectErr, stopErr, removeErr error
+}
+
+func (d *failingPoolDocker) InspectContainer(ctx context.Context, name string) (dockerctl.ContainerState, error) {
+	if d.inspectErr != nil && store.IsValidManagedContainerName(name) {
+		return dockerctl.ContainerState{}, d.inspectErr
+	}
+	st, err := d.fakePoolDocker.InspectContainer(ctx, name)
+	st.ImageID = "old"
+	return st, err
+}
+
+func (d *failingPoolDocker) ListManagedContainers(ctx context.Context) ([]dockerctl.ManagedContainer, error) {
+	list, err := d.fakePoolDocker.ListManagedContainers(ctx)
+	for i := range list {
+		list[i].ImageID = "old"
+	}
+	return list, err
+}
+
+func (d *failingPoolDocker) StopContainer(ctx context.Context, name string, sec int) error {
+	if d.stopErr != nil {
+		return d.stopErr
+	}
+	return d.fakePoolDocker.StopContainer(ctx, name, sec)
+}
+
+func (d *failingPoolDocker) RemoveContainer(ctx context.Context, name string, force bool) error {
+	if d.removeErr != nil {
+		return d.removeErr
+	}
+	return d.fakePoolDocker.RemoveContainer(ctx, name, force)
+}
+
+func TestReconcileNeverReplacesUnverifiedOrUnstoppableContainer(t *testing.T) {
+	for _, stage := range []string{"inspect", "stop"} {
+		t.Run(stage, func(t *testing.T) {
+			p, dk, _ := newActivityTestPool(t, 1)
+			ctx := context.Background()
+			id, _ := store.DeriveWorkspaceIdentity("app", "legacy")
+			spec := p.BuildContainerSpec(id, store.UIModeImmersive)
+			spec.Labels[dockerctl.LabelInitHash] = "legacy"
+			if _, err := dk.CreateContainer(ctx, spec); err != nil {
+				t.Fatal(err)
+			}
+			if err := dk.StartContainer(ctx, id.ContainerName); err != nil {
+				t.Fatal(err)
+			}
+			failure := errors.New(stage + " failed")
+			d := &failingPoolDocker{fakePoolDocker: dk}
+			if stage == "inspect" {
+				d.inspectErr = failure
+			} else {
+				d.stopErr = failure
+			}
+			p.docker = d
+			if err := p.Reconcile(ctx); !errors.Is(err, failure) {
+				t.Errorf("ignored %s failure: %v", stage, err)
+			}
+			dk.mu.Lock()
+			defer dk.mu.Unlock()
+			if dk.stopCount[id.ContainerName] != 0 || dk.removeCount[id.ContainerName] != 0 || dk.createCount[id.ContainerName] != 1 {
+				t.Errorf("replaced container despite %s failure", stage)
+			}
+		})
+	}
+}
+
+func TestImageReconcileRetainsUnverifiedContainersAndMetadata(t *testing.T) {
+	for _, stage := range []string{"inspect", "remove", "idle-remove", "success"} {
+		t.Run(stage, func(t *testing.T) {
+			p, dk, _ := newActivityTestPool(t, 1)
+			ctx := context.Background()
+			d := &failingPoolDocker{fakePoolDocker: dk}
+			p.docker = d
+			id, _ := store.DeriveWorkspaceIdentity("app", "existing")
+			inst, err := p.EnsureAwake(ctx, id, store.UIModeStandard, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stage != "idle-remove" {
+				if _, err := inst.Manager.SleepNow(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, token := inst.AppLauncherConfig()
+			if stage == "inspect" {
+				d.inspectErr = errors.New("inspect failed")
+			} else if stage != "success" {
+				d.removeErr = errors.New("remove failed")
+			}
+			got := p.ReconcileImageUpdate(ctx, "new")
+			_, stillExists := dk.containerSpec(id.ContainerName)
+			exists, _ := inst.containerMeta()
+			_, after := inst.AppLauncherConfig()
+			if stage == "success" {
+				if stillExists || exists || after != "" || got.ReconciledIdle != 1 {
+					t.Fatalf("sleeping old container not recycled: %+v", got)
+				}
+				return
+			}
+			if !stillExists || !exists || after != token || got.PendingSleep != 1 || got.ReconciledIdle != 0 {
+				t.Fatalf("%s failure lost container metadata. remains=%v tracked=%v tokenKept=%v summary=%+v", stage, stillExists, exists, after == token, got)
+			}
+		})
+	}
+}

@@ -33,20 +33,50 @@ func isValidSFNTMagic(magic uint32) bool {
 	return magic == sfntMagicTrueType || magic == sfntMagicAppleTT || magic == sfntMagicOTTO
 }
 
+// FontMeta contains extracted family names and optional OS/2 script coverage hints
+// parsed from an OpenType/TrueType (.ttf/.otf) or TrueType Collection (.ttc/.otc) file.
+type FontMeta struct {
+	Families      []string
+	HasOS2        bool
+	SupportsLatin bool
+	SupportsCJK   bool
+	// A TTC can contain unrelated families. Preserve coverage per family in
+	// addition to the public file-wide summary.
+	coverage map[string]scriptCoverage
+}
+
+type scriptCoverage struct {
+	latin, cjk bool
+}
+
+func (c scriptCoverage) union(other scriptCoverage) scriptCoverage {
+	return scriptCoverage{latin: c.latin || other.latin, cjk: c.cjk || other.cjk}
+}
+
 // ParseFontFamilies parses an OpenType/TrueType (.ttf/.otf) or TrueType Collection (.ttc/.otc)
 // from an io.ReadSeeker without loading the full font file into memory, returning deduplicated
 // family names ordered by typographic priority (nameID 16 before nameID 1, canonical ASCII/English first).
 func ParseFontFamilies(r io.ReadSeeker) ([]string, error) {
+	meta, err := ParseFontMeta(r)
+	if err != nil {
+		return nil, err
+	}
+	return meta.Families, nil
+}
+
+// ParseFontMeta extracts deduplicated family names plus OS/2 Unicode/CodePage script coverage flags
+// from an OpenType/TrueType (.ttf/.otf) or TrueType Collection (.ttc/.otc) stream.
+func ParseFontMeta(r io.ReadSeeker) (FontMeta, error) {
 	if r == nil {
-		return nil, ErrInvalidFontHeader
+		return FontMeta{}, ErrInvalidFontHeader
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seek font start: %w", err)
+		return FontMeta{}, fmt.Errorf("seek font start: %w", err)
 	}
 
 	var magicBuf [4]byte
 	if _, err := io.ReadFull(r, magicBuf[:]); err != nil {
-		return nil, fmt.Errorf("%w: file too short", ErrInvalidFontMagic)
+		return FontMeta{}, fmt.Errorf("%w: file too short", ErrInvalidFontMagic)
 	}
 	magic := binary.BigEndian.Uint32(magicBuf[:])
 
@@ -54,11 +84,11 @@ func ParseFontFamilies(r io.ReadSeeker) ([]string, error) {
 	if magic == ttcMagic {
 		var hdr [8]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return nil, fmt.Errorf("%w: truncated TTC header", ErrInvalidFontHeader)
+			return FontMeta{}, fmt.Errorf("%w: truncated TTC header", ErrInvalidFontHeader)
 		}
 		numFonts := binary.BigEndian.Uint32(hdr[4:8])
 		if numFonts == 0 || numFonts > 65536 {
-			return nil, fmt.Errorf("%w: invalid TTC font count %d", ErrInvalidFontHeader, numFonts)
+			return FontMeta{}, fmt.Errorf("%w: invalid TTC font count %d", ErrInvalidFontHeader, numFonts)
 		}
 		limit := int(numFonts)
 		if limit > maxTTCSubfonts {
@@ -66,14 +96,14 @@ func ParseFontFamilies(r io.ReadSeeker) ([]string, error) {
 		}
 		offBytes := make([]byte, limit*4)
 		if _, err := io.ReadFull(r, offBytes); err != nil {
-			return nil, fmt.Errorf("%w: truncated TTC offset directory", ErrInvalidFontHeader)
+			return FontMeta{}, fmt.Errorf("%w: truncated TTC offset directory", ErrInvalidFontHeader)
 		}
 		offsets = make([]int64, 0, limit)
 		seenOff := make(map[int64]bool, limit)
 		for i := 0; i < limit; i++ {
 			off := int64(binary.BigEndian.Uint32(offBytes[i*4 : (i+1)*4]))
 			if off < 12 {
-				return nil, fmt.Errorf("%w: invalid TTC subfont offset %d", ErrInvalidFontHeader, off)
+				return FontMeta{}, fmt.Errorf("%w: invalid TTC subfont offset %d", ErrInvalidFontHeader, off)
 			}
 			if !seenOff[off] {
 				seenOff[off] = true
@@ -83,33 +113,42 @@ func ParseFontFamilies(r io.ReadSeeker) ([]string, error) {
 	} else if isValidSFNTMagic(magic) {
 		offsets = []int64{0}
 	} else {
-		return nil, ErrInvalidFontMagic
+		return FontMeta{}, ErrInvalidFontMagic
 	}
 
-	var allFamilies []string
-	seenLower := make(map[string]bool)
+	result := FontMeta{coverage: make(map[string]scriptCoverage)}
 
 	for _, off := range offsets {
-		subFamilies, err := parseSingleSFNTFamilies(r, off)
+		subMeta, err := parseSingleSFNTMeta(r, off)
 		if err != nil {
 			if len(offsets) == 1 {
-				return nil, err
+				return FontMeta{}, err
 			}
 			continue
 		}
-		for _, fam := range subFamilies {
+		if subMeta.HasOS2 {
+			result.HasOS2 = true
+		}
+		if subMeta.SupportsLatin {
+			result.SupportsLatin = true
+		}
+		if subMeta.SupportsCJK {
+			result.SupportsCJK = true
+		}
+		for _, fam := range subMeta.Families {
 			key := strings.ToLower(fam)
-			if !seenLower[key] {
-				seenLower[key] = true
-				allFamilies = append(allFamilies, fam)
+			prev, seen := result.coverage[key]
+			if !seen {
+				result.Families = append(result.Families, fam)
 			}
+			result.coverage[key] = prev.union(scriptCoverage{latin: subMeta.SupportsLatin, cjk: subMeta.SupportsCJK})
 		}
 	}
 
-	if len(allFamilies) == 0 {
-		return nil, ErrNoFontFamily
+	if len(result.Families) == 0 {
+		return FontMeta{}, ErrNoFontFamily
 	}
-	return allFamilies, nil
+	return result, nil
 }
 
 type nameCandidate struct {
@@ -119,55 +158,88 @@ type nameCandidate struct {
 	order    int
 }
 
-func parseSingleSFNTFamilies(r io.ReadSeeker, baseOffset int64) ([]string, error) {
+func parseSingleSFNTMeta(r io.ReadSeeker, baseOffset int64) (FontMeta, error) {
 	if _, err := r.Seek(baseOffset, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("%w: seek subfont %d: %v", ErrInvalidFontHeader, baseOffset, err)
+		return FontMeta{}, fmt.Errorf("%w: seek subfont %d: %v", ErrInvalidFontHeader, baseOffset, err)
 	}
 	var sfntHdr [12]byte
 	if _, err := io.ReadFull(r, sfntHdr[:]); err != nil {
-		return nil, fmt.Errorf("%w: truncated SFNT header", ErrInvalidFontHeader)
+		return FontMeta{}, fmt.Errorf("%w: truncated SFNT header", ErrInvalidFontHeader)
 	}
 	version := binary.BigEndian.Uint32(sfntHdr[0:4])
 	if !isValidSFNTMagic(version) {
-		return nil, ErrInvalidFontMagic
+		return FontMeta{}, ErrInvalidFontMagic
 	}
 	numTables := int(binary.BigEndian.Uint16(sfntHdr[4:6]))
 	if numTables <= 0 || numTables > maxSFNTTables {
-		return nil, fmt.Errorf("%w: invalid SFNT table count %d", ErrInvalidFontHeader, numTables)
+		return FontMeta{}, fmt.Errorf("%w: invalid SFNT table count %d", ErrInvalidFontHeader, numTables)
 	}
 
 	dirBytes := make([]byte, numTables*16)
 	if _, err := io.ReadFull(r, dirBytes); err != nil {
-		return nil, fmt.Errorf("%w: truncated SFNT table directory", ErrInvalidFontHeader)
+		return FontMeta{}, fmt.Errorf("%w: truncated SFNT table directory", ErrInvalidFontHeader)
 	}
 
-	var foundName bool
+	var foundName, foundOS2 bool
 	var nameOffset, nameLength uint32
+	var os2Offset, os2Length uint32
 	for i := 0; i < numTables; i++ {
 		rec := dirBytes[i*16 : (i+1)*16]
-		if string(rec[0:4]) == "name" {
+		tag := string(rec[0:4])
+		switch tag {
+		case "name":
 			nameOffset = binary.BigEndian.Uint32(rec[8:12])
 			nameLength = binary.BigEndian.Uint32(rec[12:16])
 			foundName = true
-			break
+		case "OS/2":
+			os2Offset = binary.BigEndian.Uint32(rec[8:12])
+			os2Length = binary.BigEndian.Uint32(rec[12:16])
+			foundOS2 = true
 		}
 	}
 	if !foundName || nameLength < 6 {
-		return nil, fmt.Errorf("%w: missing or empty name table", ErrInvalidFontHeader)
+		return FontMeta{}, fmt.Errorf("%w: missing or empty name table", ErrInvalidFontHeader)
 	}
 	if nameLength > maxNameTableBytes {
-		return nil, fmt.Errorf("%w: name table exceeds %d bytes", ErrInvalidFontHeader, maxNameTableBytes)
+		return FontMeta{}, fmt.Errorf("%w: name table exceeds %d bytes", ErrInvalidFontHeader, maxNameTableBytes)
 	}
 
 	if _, err := r.Seek(int64(nameOffset), io.SeekStart); err != nil {
-		return nil, fmt.Errorf("%w: seek name table: %v", ErrInvalidFontHeader, err)
+		return FontMeta{}, fmt.Errorf("%w: seek name table: %v", ErrInvalidFontHeader, err)
 	}
 	table := make([]byte, int(nameLength))
 	if _, err := io.ReadFull(r, table); err != nil {
-		return nil, fmt.Errorf("%w: truncated name table payload", ErrInvalidFontHeader)
+		return FontMeta{}, fmt.Errorf("%w: truncated name table payload", ErrInvalidFontHeader)
 	}
 
-	return extractFamiliesFromNameTable(table)
+	families, err := extractFamiliesFromNameTable(table)
+	if err != nil {
+		return FontMeta{}, err
+	}
+	meta := FontMeta{Families: families}
+
+	if foundOS2 && os2Length >= 50 {
+		var os2Buf [86]byte
+		readLen := int(min(os2Length, uint32(len(os2Buf))))
+		if _, seekErr := r.Seek(int64(os2Offset), io.SeekStart); seekErr == nil {
+			if _, readErr := io.ReadFull(r, os2Buf[:readLen]); readErr == nil {
+				os2Ver := binary.BigEndian.Uint16(os2Buf[0:2])
+				ulUnicodeRange1 := binary.BigEndian.Uint32(os2Buf[42:46])
+				ulUnicodeRange2 := binary.BigEndian.Uint32(os2Buf[46:50])
+				meta.HasOS2 = true
+				meta.SupportsLatin = (ulUnicodeRange1 & (1 << 0)) != 0
+				meta.SupportsCJK = (ulUnicodeRange2 & (1 << 27)) != 0 // bit 59: CJK Unified Ideographs
+				if os2Ver >= 1 && readLen >= 82 {
+					ulCodePageRange1 := binary.BigEndian.Uint32(os2Buf[78:82])
+					if (ulCodePageRange1 & ((1 << 18) | (1 << 20))) != 0 { // CP936 Simplified / CP950 Traditional
+						meta.SupportsCJK = true
+					}
+				}
+			}
+		}
+	}
+
+	return meta, nil
 }
 
 func extractFamiliesFromNameTable(table []byte) ([]string, error) {

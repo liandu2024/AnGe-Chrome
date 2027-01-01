@@ -1165,6 +1165,13 @@ func (s *Server) handleAdminWorkspaceSubroute(w http.ResponseWriter, r *http.Req
 			return
 		}
 		closedWS, err := s.purgeWorkspace(r.Context(), wsID, ip, "")
+		if errors.Is(err, lifecycle.ErrWorkspaceRecordDeleteFailed) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": "workspace_record_delete_failed", "message": lifecycle.ErrWorkspaceRecordDeleteFailed.Error(),
+				"containerRemoved": true, "deleted": false, "closedWs": closedWS,
+			})
+			return
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "delete_workspace_failed", "message": err.Error()})
 			return
@@ -1290,6 +1297,12 @@ func (s *Server) handleAdminKeySubroute(w http.ResponseWriter, r *http.Request) 
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "key_not_found", "message": "未找到该 API Key"})
 				return
 			}
+			if errors.Is(err, store.ErrAuditSaveFailed) {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"error": "audit_save_failed", "message": "审计记录保存失败，无法显示密钥",
+				})
+				return
+			}
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":   "key_unseal_failed",
 				"message": "本地封存主密钥校验失败，无法还原明文",
@@ -1391,21 +1404,20 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 	}
 
 	ns := keyView.EffectiveNamespace
-	isKeyScoped := strings.TrimSpace(keyView.Namespace) == ""
-
-	collectSharedKeys := func() []string {
-		if isKeyScoped {
-			return []string{keyView.Name}
+	// An explicit namespace may match another key's auto-generated one.
+	allKeys, env := s.store.ListAPIKeys()
+	sharedKeys := make([]string, 0, 2)
+	for _, k := range allKeys {
+		if k.EffectiveNamespace == ns {
+			sharedKeys = append(sharedKeys, k.Name)
 		}
-		allKeys, _ := s.store.ListAPIKeys()
-		names := make([]string, 0, 2)
-		for _, k := range allKeys {
-			if k.EffectiveNamespace == ns {
-				names = append(names, k.Name)
-			}
-		}
-		return names
 	}
+	if env.Configured && env.EffectiveNamespace == ns {
+		if master, ok := s.store.GetAPIKeyByID(store.EnvMasterKeyID); ok {
+			sharedKeys = append(sharedKeys, master.Name)
+		}
+	}
+	isKeyScoped := strings.TrimSpace(keyView.Namespace) == "" && len(sharedKeys) == 1
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1419,7 +1431,7 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 			"isKeyScoped":     isKeyScoped,
 			"hasCustomPolicy": hasCustom,
 			"policySummary":   store.SummarizeAppPolicy(override),
-			"sharedKeys":      collectSharedKeys(),
+			"sharedKeys":      sharedKeys,
 			"override":        override,
 			"effective":       effective,
 			"globalDefault":   globalDefault,
@@ -1449,6 +1461,9 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 			return
 		}
 
+		if !effective.AllowPrivateURLs && s.proxyBridge != nil {
+			s.proxyBridge.DisallowPrivate(ns)
+		}
 		chromePolicySynced := s.syncNamespaceChromePolicy(ns) == nil
 		if s.pool != nil {
 			s.pool.UpdateNamespacePolicy(ns)
@@ -1488,7 +1503,7 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request, ke
 			"isKeyScoped":              isKeyScoped,
 			"hasCustomPolicy":          !override.IsEmpty(),
 			"policySummary":            store.SummarizeAppPolicy(override),
-			"sharedKeys":               collectSharedKeys(),
+			"sharedKeys":               sharedKeys,
 			"override":                 override,
 			"effective":                effective,
 			"globalDefault":            s.store.ResolveEffectivePolicy(store.StandaloneNamespace),
@@ -1541,7 +1556,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 				"poolNetwork":        s.cfg.PoolNetwork,
 				"targetContainer":    s.cfg.TargetContainer,
 				"dataDir":            s.cfg.DataDir,
-				"fontsDir":           s.effectiveFontsDir(),
+				"fontsDir":           s.cfg.EffectiveFontsDir(),
 				"stateless":          s.store.Stateless(),
 				"chromePolicyActive": s.chromePolicyActive(),
 			},
@@ -1564,6 +1579,16 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, status, map[string]any{"error": "settings_update_failed", "message": err.Error()})
 			return
 		}
+		// Coordinate with the policy recheck and commit in the proxy bind handler.
+		if !saved.AllowPrivateURLs && s.proxyBridge != nil {
+			s.keyMutationMu.Lock()
+			for ns := range s.proxyBridge.ActiveLocalProxies() {
+				if !s.effectivePolicy(ns).AllowPrivateURLs {
+					s.proxyBridge.DisallowPrivate(ns)
+				}
+			}
+			s.keyMutationMu.Unlock()
+		}
 		s.applyRuntimeSettings(saved)
 		if s.updater != nil {
 			s.updater.NotifySettingsChanged(saved.Updates)
@@ -1585,7 +1610,8 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			s.hotSyncSingleTabModeWorkspaces(r.Context(), s.store.NamespacesInheritingSingleTabMode()...)
 		}
 		scrollbarStyleChanged := store.NormalizeScrollbarStyle(prevSettings.ScrollbarStyle) != store.NormalizeScrollbarStyle(saved.ScrollbarStyle)
-		fontFallbackChanged := store.NormalizeFontFallback(prevSettings.FontFallback) != store.NormalizeFontFallback(saved.FontFallback)
+		fontLatinFallbackChanged := store.NormalizeFontLatinFallback(prevSettings.FontLatinFallback) != store.NormalizeFontLatinFallback(saved.FontLatinFallback)
+		fontFallbackChanged := store.NormalizeFontFallback(prevSettings.FontFallback) != store.NormalizeFontFallback(saved.FontFallback) || fontLatinFallbackChanged
 		reconciledIdle, activeAffected := 0, 0
 		if s.pool != nil {
 			if fontFallbackChanged {
@@ -1595,13 +1621,14 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                    true,
-			"settings":              saved,
-			"defaultUiModeChanged":  defaultUIModeChanged,
-			"scrollbarStyleChanged": scrollbarStyleChanged,
-			"fontFallbackChanged":   fontFallbackChanged,
-			"reconciledIdleCount":   reconciledIdle,
-			"activeAffectedCount":   activeAffected,
+			"ok":                       true,
+			"settings":                 saved,
+			"defaultUiModeChanged":     defaultUIModeChanged,
+			"scrollbarStyleChanged":    scrollbarStyleChanged,
+			"fontFallbackChanged":      fontFallbackChanged,
+			"fontLatinFallbackChanged": fontLatinFallbackChanged,
+			"reconciledIdleCount":      reconciledIdle,
+			"activeAffectedCount":      activeAffected,
 		})
 
 	default:
@@ -1735,9 +1762,11 @@ func (s *Server) purgeWorkspace(ctx context.Context, wsID store.WorkspaceIdentit
 		return 0, err
 	}
 	closedWS := s.closeWorkspaceWebSockets(wsID.WorkspaceKey)
+	var recordErr error
 	if s.pool != nil {
-		if err := s.pool.DeleteWorkspaceAndRecord(ctx, wsID, ip, reason); err != nil {
-			return closedWS, err
+		recordErr = s.pool.DeleteWorkspaceAndRecord(ctx, wsID, ip, reason)
+		if recordErr != nil && !errors.Is(recordErr, lifecycle.ErrWorkspaceRecordDeleteFailed) {
+			return closedWS, recordErr
 		}
 	} else if _, err := s.store.DeleteWorkspace(wsID.WorkspaceKey, ip, reason); err != nil {
 		return closedWS, err
@@ -1757,6 +1786,9 @@ func (s *Server) purgeWorkspace(ctx context.Context, wsID store.WorkspaceIdentit
 	s.wsDevicesMu.Lock()
 	delete(s.wsDevices, wsID.WorkspaceKey)
 	s.wsDevicesMu.Unlock()
+	if recordErr != nil {
+		return closedWS, recordErr
+	}
 	if !s.store.IsNamespaceReferenced(wsID.Namespace) && len(s.store.WorkspacesByNamespace(wsID.Namespace)) == 0 {
 		s.clearOrphanNamespace(wsID.Namespace, ip)
 	}

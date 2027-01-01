@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -107,5 +108,25 @@ func TestUpdateUpdateSettingsIsolationValidationStatelessAndAudit(t *testing.T) 
 	defer func() { _ = stStateless.Close() }()
 	if _, err := stStateless.UpdateUpdateSettings(DefaultUpdateSettings(), "127.0.0.1"); !errors.Is(err, ErrStatelessReadOnly) {
 		t.Fatalf("expected ErrStatelessReadOnly in stateless mode, got %v", err)
+	}
+}
+
+func TestPartialUpdateJSONRecognizesExplicitFalseAndMidnight(t *testing.T) {
+	for _, payload := range []string{`{"chromeAutoUpdate":false}`, `{"chromePruneOldImages":false}`, `{"chromeScheduleHour":0}`} {
+		var upd UpdateSettings
+		if err := json.Unmarshal([]byte(payload), &upd); err != nil {
+			t.Fatal(err)
+		}
+		if !upd.Configured {
+			t.Errorf("treated explicit zero as omitted: %s", payload)
+		}
+	}
+	var legacy UpdateSettings
+	data, err := json.Marshal(UpdateSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil || legacy.Configured {
+		t.Errorf("legacy unconfigured updates changed: %+v err=%v", legacy, err)
 	}
 }

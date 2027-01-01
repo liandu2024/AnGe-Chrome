@@ -31,7 +31,11 @@ func (s *Server) handleAdminUpdatesSettings(w http.ResponseWriter, r *http.Reque
 			"settings": upd,
 		})
 	case http.MethodPut:
-		var in store.UpdateSettings
+		// Decode over the saved policy so explicit false/zero values take effect
+		// without resetting unrelated fields. The store's JSON migration decoder
+		// treats omitted fields as legacy state and is inappropriate for edits.
+		type updateInput store.UpdateSettings
+		in := updateInput(store.NormalizeUpdateSettings(s.store.GetSettings().Updates))
 		if err := decodeJSONBody(r, &in); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":      false,
@@ -41,7 +45,7 @@ func (s *Server) handleAdminUpdatesSettings(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		ip := auth.ClientIP(r, s.cfg.TrustProxy)
-		saved, err := s.store.UpdateUpdateSettings(in, ip)
+		saved, err := s.store.UpdateUpdateSettings(store.UpdateSettings(in), ip)
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, store.ErrStatelessReadOnly) {

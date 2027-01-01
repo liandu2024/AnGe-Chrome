@@ -366,3 +366,44 @@ func TestProxyPatchesSelkiesCoreJSForInsecureWebKit(t *testing.T) {
 		t.Fatalf("GET /other.js was unexpectedly modified: %q", string(otherBody))
 	}
 }
+
+type closeRecordingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeRecordingBody) Close() error { b.closed = true; return nil }
+
+func TestOversizePassThroughRetainsUpstreamClose(t *testing.T) {
+	h := &Handler{snippetFn: func(*http.Request) string { return "<base>" }}
+	for path, contentType := range map[string]string{"/": "text/html", "/selkies-core.js": "application/javascript"} {
+		t.Run(path, func(t *testing.T) {
+			content := strings.Repeat("a", maxHTMLInjectBytes+80)
+			body := &closeRecordingBody{Reader: strings.NewReader(content)}
+			resp := &http.Response{Request: httptest.NewRequest("GET", path, nil), StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: body}
+			if err := h.modifyResponse(resp); err != nil {
+				t.Fatal(err)
+			}
+			if body.closed {
+				t.Fatal("upstream was closed before streaming")
+			}
+			got, err := io.ReadAll(resp.Body)
+			if err != nil || string(got) != content {
+				t.Fatalf("pass-through truncated: %d %v", len(got), err)
+			}
+			if err := resp.Body.Close(); err != nil || !body.closed {
+				t.Error("response lost upstream Close")
+			}
+		})
+	}
+}
+
+func TestInjectHeadUsesOriginalByteOffsets(t *testing.T) {
+	for _, prefix := range []string{"<!-- KKKK -->", "<!-- ȺȺȺ -->", "<!-- prefix -->"} {
+		src := prefix + "<HTML><HEAD><title>test</title>"
+		got, ok := injectAfterHeadTag([]byte(src), "<base>")
+		if !ok || string(got) != strings.Replace(src, "<title>", "<base><title>", 1) {
+			t.Errorf("injection shifted: %q, ok=%v", got, ok)
+		}
+	}
+}

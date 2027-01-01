@@ -353,11 +353,26 @@
         }, 3000);
       }
 
-      const startTs = performance.now();
-      const clockId = setInterval(function () {
-        const sec = ((performance.now() - startTs) / 1000).toFixed(1);
-        timerEl.textContent = (sec < 10 ? "0" : "") + sec + "s";
-      }, 100);
+      let clockId;
+      function startClock() {
+        clearInterval(clockId);
+        const startTs = performance.now();
+        timerEl.textContent = "00.0s";
+        clockId = setInterval(function () {
+          const sec = ((performance.now() - startTs) / 1000).toFixed(1);
+          timerEl.textContent = (sec < 10 ? "0" : "") + sec + "s";
+        }, 100);
+      }
+      startClock();
+
+      function showRetry(message) {
+        clearInterval(clockId);
+        if (es) es.close();
+        es = null;
+        titleText.textContent = "云浏览器唤醒未完成";
+        retryBtn.classList.add("show");
+        showToast(message, true);
+      }
 
       function renderStage(stage, msg) {
         const mapped = stage === "navigating" ? "waiting_cdp" : stage;
@@ -412,16 +427,14 @@
           try { data = JSON.parse(e.data || "{}"); } catch (_) {}
           const st = data.stage || e.type;
           if (st === "error") {
-            es.close();
-            titleText.textContent = "云浏览器唤醒未完成";
-            retryBtn.classList.add("show");
-            showToast(data.error || data.message || "容器启动超时，请点击重试", true);
+            showRetry(data.error || data.message || "容器启动超时，请点击重试");
             return;
           }
           renderStage(st, data.message);
           if (st === "ready") {
             clearInterval(clockId);
             es.close();
+            es = null;
             window.location.replace(window.__angeEmbedPath ? window.__angeEmbedPath(nextRedirectPath) : nextRedirectPath);
           }
         }
@@ -432,12 +445,20 @@
         es.onmessage = handlePayload;
         es.onerror = function (event) {
           if (event.data || source !== es) return;
+          const handleClosedStream = function () {
+            if (es === source && source.readyState === EventSource.CLOSED) {
+              showRetry("网络请求失败，请稍后重试");
+            }
+          };
           fetch("/waking/events?probe=1", { credentials: "same-origin" }).then(function (r) {
+            if (es !== source) return;
             if (r.status === 401) {
               var errPath = "/error?code=session_required";
               window.location.replace(window.__angeEmbedPath ? window.__angeEmbedPath(errPath) : errPath);
+              return;
             }
-          }).catch(function () {});
+            handleClosedStream();
+          }).catch(handleClosedStream);
         };
       }
 
@@ -445,6 +466,7 @@
 
       retryBtn.addEventListener("click", function () {
         retryBtn.classList.remove("show");
+        startClock();
         titleText.textContent = "正在唤醒云端浏览器";
         renderStage("starting", "正在重新发起容器唤醒...");
         fetch("/waking/retry", { method: "POST", credentials: "same-origin" })
@@ -462,13 +484,10 @@
               connectSSE(data.reqId);
               return;
             }
-            titleText.textContent = "云浏览器唤醒未完成";
-            retryBtn.classList.add("show");
-            showToast(data.message || data.error || "唤醒失败，请稍后重试", true);
+            showRetry(data.message || data.error || "唤醒失败，请稍后重试");
           })
           .catch(function () {
-            retryBtn.classList.add("show");
-            showToast("网络请求失败，请稍后重试", true);
+            showRetry("网络请求失败，请稍后重试");
           });
       });
     })();

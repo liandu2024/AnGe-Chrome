@@ -249,133 +249,80 @@ func (p *PoolManager) ReconcileImageUpdate(ctx context.Context, targetImageID st
 	}
 
 	var sum ImageSyncSummary
-	if managed, err := p.docker.ListManagedContainers(ctx); err == nil {
-		for _, mc := range managed {
-			st, iErr := p.docker.InspectContainer(ctx, mc.Name)
-			if iErr != nil {
-				if errors.Is(iErr, dockerctl.ErrContainerNotFound) {
-					continue
-				}
-				st = dockerctl.ContainerState{
-					ID:      mc.ID,
-					Name:    mc.Name,
-					ImageID: strings.TrimSpace(mc.ImageID),
-					Running: strings.EqualFold(strings.TrimSpace(mc.State), "running"),
-					Labels:  mc.Labels,
-				}
-			}
-			imgID := strings.TrimSpace(st.ImageID)
-			if imgID == "" {
-				imgID = strings.TrimSpace(mc.ImageID)
-			}
-			if target == "" || imgID == "" || imgID == target {
-				sum.Total++
-				sum.UpToDate++
-				continue
-			}
-
-			wsID, inst := p.resolveManagedContainerWorkspace(mc)
-			var busy bool
-			mgrRunning := false
-			if inst != nil {
-				busy = inst.Manager.inUse()
-				mgrRunning = inst.Manager.State() != StateSleeping
-			}
-			isRunning := st.Running || mgrRunning
-
-			// Strictly never interrupt active user sessions!
-			if isRunning && busy {
-				sum.Total++
-				sum.ActiveUsingOld++
-				sum.PendingSleep++
-				continue
-			}
-
-			if isRunning && wsID.WorkspaceKey != "" {
-				if cleanErr := p.cleanupWorkspaceContainer(ctx, wsID, true); cleanErr == nil {
-					sum.ReconciledIdle++
-				} else {
-					sum.Total++
-					sum.PendingSleep++
-				}
-				continue
-			}
-
-			// Exited sleeping (or orphan managed) container on old ImageID: remove stale container shell (preserving /config).
-			if inst != nil {
-				inst.Manager.ResetSleeping()
-				inst.setAppLauncher(0, "")
-				inst.setContainerMeta(false, "")
-			}
-			if isRunning {
-				stopSec := int(p.cfg.StopTimeout.Seconds())
-				if stopSec <= 0 {
-					stopSec = 20
-				}
-				_ = p.docker.StopContainer(ctx, mc.Name, stopSec)
-			}
-			if rmErr := p.docker.RemoveContainer(ctx, mc.Name, true); rmErr == nil {
-				sum.ReconciledIdle++
-			} else {
-				sum.Total++
-				sum.PendingSleep++
-			}
+	managed, err := p.docker.ListManagedContainers(ctx)
+	if err != nil {
+		for _, id := range p.collectKnownWorkspaces(ctx) {
+			managed = append(managed, dockerctl.ManagedContainer{Name: id.ContainerName})
 		}
-		return sum
 	}
-
-	workspaces := p.collectKnownWorkspaces(ctx)
-	for _, id := range workspaces {
-		st, err := p.docker.InspectContainer(ctx, id.ContainerName)
-		if err != nil {
-			if errors.Is(err, dockerctl.ErrContainerNotFound) {
-				continue
-			}
-			continue
-		}
-		if target == "" || strings.TrimSpace(st.ImageID) == "" || strings.TrimSpace(st.ImageID) == target {
-			sum.Total++
-			sum.UpToDate++
-			continue
-		}
-
-		inst, hasInst := p.Get(id.WorkspaceKey)
-		var busy bool
-		mgrRunning := false
-		if hasInst {
-			busy = inst.Manager.inUse()
-			mgrRunning = inst.Manager.State() != StateSleeping
-		}
-		isRunning := st.Running || mgrRunning
-
-		if isRunning && busy {
-			sum.Total++
-			sum.ActiveUsingOld++
-			sum.PendingSleep++
-			continue
-		}
-
-		if isRunning {
-			if cleanErr := p.cleanupWorkspaceContainer(ctx, id, true); cleanErr == nil {
-				sum.ReconciledIdle++
-			} else {
-				sum.Total++
-				sum.PendingSleep++
-			}
-			continue
-		}
-
-		if hasInst {
-			inst.Manager.ResetSleeping()
-			inst.setAppLauncher(0, "")
-			inst.setContainerMeta(false, "")
-		}
-		if rmErr := p.docker.RemoveContainer(ctx, id.ContainerName, true); rmErr == nil {
-			sum.ReconciledIdle++
-		} else {
-			sum.Total++
-			sum.PendingSleep++
-		}
+	for _, mc := range managed {
+		p.reconcileImageContainer(ctx, mc, target, &sum)
 	}
 	return sum
+}
+
+func (p *PoolManager) reconcileImageContainer(ctx context.Context, mc dockerctl.ManagedContainer, target string, sum *ImageSyncSummary) {
+	// A concurrent wake can provision a replacement under the same name. Hold the
+	// slot lock from the fresh inspection through removal, including sleeping shells.
+	p.slotMu.Lock()
+	defer p.slotMu.Unlock()
+
+	st, err := p.docker.InspectContainer(ctx, mc.Name)
+	if errors.Is(err, dockerctl.ErrContainerNotFound) {
+		return
+	}
+	if err != nil {
+		if mc.ID != "" {
+			sum.Total++
+			sum.PendingSleep++
+		}
+		return
+	}
+	if st.Labels[dockerctl.LabelManaged] != "true" {
+		return
+	}
+	imgID := strings.TrimSpace(st.ImageID)
+	if imgID == "" && mc.ID != "" && mc.ID == st.ID {
+		imgID = strings.TrimSpace(mc.ImageID)
+	}
+	if target == "" || imgID == target {
+		sum.Total++
+		sum.UpToDate++
+		return
+	}
+
+	mc.Labels = st.Labels
+	id, inst := p.resolveManagedContainerWorkspace(mc)
+	// Strictly never interrupt active user sessions!
+	if inst != nil && inst.Manager.inUse() {
+		sum.Total++
+		sum.PendingSleep++
+		sum.ActiveUsingOld++
+		return
+	}
+	if imgID == "" || (id.WorkspaceKey != "" && id.ContainerName != mc.Name) {
+		sum.Total++
+		sum.PendingSleep++
+		return
+	}
+	if st.Running || (inst != nil && inst.Manager.State() != StateSleeping) {
+		if id.WorkspaceKey == "" {
+			sum.Total++
+			sum.PendingSleep++
+			return
+		}
+		err = p.cleanupWorkspaceContainerLocked(ctx, id, true)
+	} else {
+		// Exited sleeping (or orphan managed) container on old ImageID: remove stale container shell (preserving /config).
+		err = p.removeStoppedContainer(ctx, mc.Name, inst)
+	}
+	if err == nil {
+		sum.ReconciledIdle++
+		return
+	}
+	sum.Total++
+	sum.PendingSleep++
+	if errors.Is(err, errWorkspaceBusy) {
+		sum.ActiveUsingOld++
+	}
 }

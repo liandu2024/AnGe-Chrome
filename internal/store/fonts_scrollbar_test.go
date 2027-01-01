@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -116,5 +117,86 @@ func TestScrollbarStyleAndFontFallbackDefaultsValidationAndLegacyState(t *testin
 	wantInheriting := []string{"appb", StandaloneNamespace}
 	if !reflect.DeepEqual(inheriting, wantInheriting) {
 		t.Fatalf("NamespacesInheritingScrollbarStyle = %v, want %v", inheriting, wantInheriting)
+	}
+
+	// 7. FontLatinFallback defaults to "" (follow CJK), validates/normalizes safely, preserves on partial JSON, clears on explicit "" JSON, and auto-resets on custom delete
+	if got, err := ValidateFontLatinFallback(""); err != nil || got != DefaultFontLatinFallback {
+		t.Fatalf("empty ValidateFontLatinFallback = (%q, %v), want empty", got, err)
+	}
+	if got, err := ValidateFontLatinFallback("  SF   Pro  "); err != nil || got != "SF Pro" {
+		t.Fatalf("whitespace ValidateFontLatinFallback = (%q, %v), want SF Pro", got, err)
+	}
+	for _, bad := range []string{"Evil<font>", `Bad"Quote`, "Line\nBreak", strings.Repeat("Z", MaxFontFallbackRunes+1)} {
+		if _, err := ValidateFontLatinFallback(bad); err == nil {
+			t.Fatalf("ValidateFontLatinFallback(%q) expected error, got nil", bad)
+		}
+	}
+	if st.GetSettings().FontLatinFallback != "" {
+		t.Fatalf("default FontLatinFallback = %q, want empty (follow CJK)", st.GetSettings().FontLatinFallback)
+	}
+
+	// Set FontLatinFallback = "SF Pro" -> increments FontRevision
+	cur := st.GetSettings()
+	cur.FontLatinFallback = "SF Pro"
+	savedLatin, err := st.UpdateSettings(cur, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpdateSettings(FontLatinFallback=SF Pro): %v", err)
+	}
+	if savedLatin.FontLatinFallback != "SF Pro" || savedLatin.FontRevision != 3 {
+		t.Fatalf("savedLatin = (%q, rev=%d), want (SF Pro, 3)", savedLatin.FontLatinFallback, savedLatin.FontRevision)
+	}
+	if eff := st.ResolveEffectivePolicy("appb"); eff.FontLatinFallback != "SF Pro" {
+		t.Fatalf("effective policy FontLatinFallback = %q, want SF Pro", eff.FontLatinFallback)
+	}
+
+	// Partial JSON payload omitting fontLatinFallback must preserve "SF Pro"
+	partialJSON := `{"idleTimeoutMin":15,"keepAliveMaxMin":180,"probeMaxConcurrency":2,"fontFallback":"HarmonyOS Sans SC"}`
+	var partialIn RuntimeSettings
+	if err := json.Unmarshal([]byte(partialJSON), &partialIn); err != nil {
+		t.Fatalf("Unmarshal(partialJSON): %v", err)
+	}
+	savedPartial, err := st.UpdateSettings(partialIn, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpdateSettings(partialJSON): %v", err)
+	}
+	if savedPartial.FontLatinFallback != "SF Pro" || savedPartial.FontRevision != 3 {
+		t.Fatalf("partial JSON clobbered FontLatinFallback: got (%q, rev=%d), want (SF Pro, 3)", savedPartial.FontLatinFallback, savedPartial.FontRevision)
+	}
+
+	// BumpFontRevisionWithFallbacks auto-resets FontLatinFallback to "" when removed from allowedLatinFallbacks
+	bumpedLatin, err := st.BumpFontRevisionWithFallbacks(
+		DefaultFontFallback,
+		[]string{"HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC"},
+		[]string{"Inter", "Liberation Sans"},
+		"font_deleted",
+		"127.0.0.1",
+		"删除自备字体 SF-Pro.ttf",
+	)
+	if err != nil {
+		t.Fatalf("BumpFontRevisionWithFallbacks: %v", err)
+	}
+	if bumpedLatin.FontLatinFallback != "" || bumpedLatin.FontRevision != 4 {
+		t.Fatalf("after BumpFontRevisionWithFallbacks = (%q, rev=%d), want (\"\", 4)", bumpedLatin.FontLatinFallback, bumpedLatin.FontRevision)
+	}
+
+	// Explicit JSON "fontLatinFallback": "Inter" then explicit "fontLatinFallback": "" resets back to follow CJK
+	setInterJSON := `{"idleTimeoutMin":15,"keepAliveMaxMin":180,"probeMaxConcurrency":2,"fontFallback":"HarmonyOS Sans SC","fontLatinFallback":"Inter"}`
+	var setInterIn RuntimeSettings
+	if err := json.Unmarshal([]byte(setInterJSON), &setInterIn); err != nil {
+		t.Fatalf("Unmarshal(setInterJSON): %v", err)
+	}
+	savedInter, err := st.UpdateSettings(setInterIn, "127.0.0.1")
+	if err != nil || savedInter.FontLatinFallback != "Inter" || savedInter.FontRevision != 5 {
+		t.Fatalf("savedInter = (%q, rev=%d, err=%v), want (Inter, 5, nil)", savedInter.FontLatinFallback, savedInter.FontRevision, err)
+	}
+
+	clearLatinJSON := `{"idleTimeoutMin":15,"keepAliveMaxMin":180,"probeMaxConcurrency":2,"fontFallback":"HarmonyOS Sans SC","fontLatinFallback":""}`
+	var clearLatinIn RuntimeSettings
+	if err := json.Unmarshal([]byte(clearLatinJSON), &clearLatinIn); err != nil {
+		t.Fatalf("Unmarshal(clearLatinJSON): %v", err)
+	}
+	savedClear, err := st.UpdateSettings(clearLatinIn, "127.0.0.1")
+	if err != nil || savedClear.FontLatinFallback != "" || savedClear.FontRevision != 6 {
+		t.Fatalf("savedClear = (%q, rev=%d, err=%v), want (\"\", 6, nil)", savedClear.FontLatinFallback, savedClear.FontRevision, err)
 	}
 }
