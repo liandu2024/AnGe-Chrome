@@ -3,7 +3,7 @@
   <h1>AnGe-Chrome</h1>
   <p><strong>零内存休眠 · 多用户隔离的自托管云端浏览器按需网关与真浏览器诊断服务</strong></p>
   <p>
-    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.7</code></a>
+    <a href="https://github.com/liandu2024/AnGe-Chrome/releases"><code>v0.4.8</code></a>
     &nbsp;·&nbsp;
     <code>Go 1.24 Pure Stdlib</code>
     &nbsp;·&nbsp;
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**AnGe-Chrome (`v0.4.7`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
+**AnGe-Chrome (`v0.4.8`)** 是基于 Go 标准库编写的云端浏览器按需网关、真实 Chrome 排错诊断与容器生命周期管理服务。
 
 网关纯 Go 静态二进制约 `10 MB`（`go.mod` 无任何第三方 `require` 依赖，内嵌原生 ESM 管理前端，无 Node/npm 构建环节，待机常驻内存 `< 25 MB`），官方多架构容器镜像已直接预打包 4 套免费商用开源中文字体（`HarmonyOS Sans SC`、`MiSans`、`Noto Serif CJK SC`、`Inter`），开箱即用无需单独下载。服务直接编排上游官方 `lscr.io/linuxserver/chrome`（或 `chromium`）容器，不修改浏览器内核与 Selkies 串流引擎；外部系统（如 `AnGe-Panel`、`Open-Box` 路由器代理面板、巡检脚本或其他自托管服务）可通过按命名空间隔离的 HTTP JSON API 接入。
 
@@ -83,7 +83,7 @@
 
 - **独立管理平面与零 CLI 初始化**：`/admin` 与 `/admin/api/*` 仅接受独立 HMAC 子密钥签名的 `ange_chrome_admin_sid` Cookie（`Path=/admin`），拒绝任何 Bearer API Key 与普通桌面会话 `ange_chrome_sid` 访问；所有管理写请求都要求 `X-AnGe-Admin: 1` 头，并在提供 `Origin` 或 `Referer` 时校验来源主机和端口。首次部署无需命令行预生成哈希，打开 `/admin` 即可通过初始化向导设置管理员口令。新设或修改口令时，长度须为 8–128 个 Unicode 码点。
 - **界面定制与多语言**：支持跟随系统 / 简体中文 / 繁體中文 / English 三语词典切换、浅色 / 深色 / 跟随系统主题切换，以及 `0px–28px` 全局界面圆角比例调节。
-- **多 API Key 鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，每枚有效密钥均拥有其命名空间下的读取、启动、控制和诊断权限。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
+- **多 API Key 鉴权与本地封存**：支持签发最多 50 枚具名 `agc_*` 密钥，按四项精细权限范围（`browser:read`、`browser:launch`、`browser:control`、`browser:probe`）独立授权，内置 `AnGe-Panel 全权`、`Open-Box 排错` 与 `自定义` 模板（未指定权限的历史存量密钥默认保持全部 4 项权限兼容）。密钥明文使用 `/data/seal.key` 派生的 AES-256-GCM 密钥并以 `KeyID` 作为 AAD 本地加密封存；列表接口仅返回脱敏掩码，管理员点击小眼睛查看明文时受独立速率限制（20 次/分钟）、强制写入 `KEY_REVEAL` 审计记录，并在 30 秒后自动恢复遮蔽。
 - **真浏览器排错实验室与安全审计**：内置可视化排错工作台（对应开放接口 `POST /api/v1/probe`），可在无 Cookie 隔离 `BrowserContext` 中按可选 `proxyServer` 测试目标 URL，采集最终重定向 URL、HTTP 状态码、远端 IP、标题与正文摘要、失败子资源、Console 报错与 PNG 网页截图，或通过 `keepTab: true` 签发 30 秒一次性 `launchPath`（`/launch?ticket=...`）转交远程 Chrome 桌面人工处理验证码；内置 500 条定长环形审计日志。
 
 ### 4. 通用 Chrome 插件、预置开源字体与滚动条管理
@@ -253,7 +253,7 @@ cd /opt/ange-chrome && sudo ./scripts/upgrade.sh --disable-auto-update
 | 方法与路径 | 功能分类 | 功能说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/whoami` | 任意有效 API Key | 返回当前密钥 ID、名称、有效命名空间（`namespace`）、已授权 `scopes`、`capabilities` 与生效应用策略摘要 |
-| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.7`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
+| `GET /api/v1/health` | `browser:read` | 网关存活检查、版本号（`0.4.8`）、驱动类型、池模式状态、默认工作区状态与 `capabilities` 能力列表 |
 | `GET /api/v1/status` | `browser:read` | 查询工作区生命周期快照（支持 `?userId=...`，含活跃 WS 连接数、休眠倒计时、保活截止时间） |
 | `GET /api/v1/tabs` | `browser:read` | 查询指定工作区当前打开的页面标签列表（脱敏 `id`、`title`、`url`，休眠态不触发唤醒） |
 | `PUT / DELETE /api/v1/workspaces/proxy` | `browser:control` | 零重启热切/验证/解绑工作区 SOCKS5 代理桥并同步 Chrome 托管策略 |

@@ -12,7 +12,7 @@
 
 ### 1.1 Bearer API 密钥认证
 
-所有 `/api/v1/*` 接口均要求携带后台签发的 `agc_*` 密钥或已启用的环境变量主密钥 `ANGE_CHROME_API_SECRET`。v0.4.2 起，所有有效密钥都具有其命名空间下全部四项浏览器权限。旧版密钥的 `scopes` 子集不再限制操作。下文 Scope 表示功能分类。
+所有 `/api/v1/*` 接口均要求携带后台签发的 `agc_*` 密钥或已启用的环境变量主密钥 `ANGE_CHROME_API_SECRET`。每枚密钥按其配置的精细权限范围（`browser:read`、`browser:launch`、`browser:control`、`browser:probe`）在所属命名空间内鉴权，缺少所需权限时返回 `403 insufficient_scope`；未指定权限的历史存量密钥及环境变量主密钥默认拥有全部 4 项权限。
 
 ```http
 Authorization: Bearer <API_KEY>
@@ -38,6 +38,7 @@ JSON 请求体最多 64 KiB，须为单个完整对象。可省略请求体的�
 | :---: | :--- | :--- |
 | `400` | `invalid_json` / `invalid_target_url` / `invalid_wait_ms` / `invalid_timeout_ms` / `invalid_proxy_server` / `invalid_probe_options` / `invalid_keepalive` | 请求 JSON 格式错误、目标 URL 非 Web 协议或命中 SSRF 拦截、参数超出允许区间 |
 | `401` | `unauthorized` | `Authorization: Bearer <secret>` 缺失、无效、已停用或过期 |
+| `403` | `insufficient_scope` | 当前 API 密钥缺少该接口所需的精细权限 Scope（响应含 `requiredScope` 字段） |
 | `405` | `method_not_allowed` | HTTP 方法不匹配（如对 `POST` 端点发起 `GET`） |
 | `409` | `browser_not_ready` | 调用 `POST /api/v1/open` 且显式指定 `"wakeNow": false` 时，浏览器容器当前处于休眠态 |
 | `429` | `capacity_reached` / `probe_concurrency_exceeded` | 活跃工作区达到上限且无法回收，或并发 `probe` 超过 `ANGE_CHROME_PROBE_MAX_CONCURRENCY`（默认 `2`）；请按 `Retry-After` 头退避重试 |
@@ -85,7 +86,7 @@ JSON 请求体最多 64 KiB，须为单个完整对象。可省略请求体的�
   ```json
   {
     "ok": true,
-    "version": "0.4.7",
+    "version": "0.4.8",
     "driver": "selkies",
     "poolEnabled": true,
     "targetContainer": "ange-chrome-browser",

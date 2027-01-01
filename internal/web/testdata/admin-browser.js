@@ -36,6 +36,7 @@ const fetchTemplate = window.fetch.bind(window);
 let keyPending = false;
 let lastUpdate = false;
 let lastPolicy;
+let lastCreatedKey;
 window.fetch = async (url, { method, body, headers }) => {
   const path = url.split('?')[0].slice('/admin/api/'.length);
   calls.push(method + ' ' + path);
@@ -62,7 +63,12 @@ window.fetch = async (url, { method, body, headers }) => {
       return response({ settings: lastUpdate });
     case 'updates': return delay('updates');
     case 'updates/check': return failure('update failure');
-    case 'keys': return response({ keys: [{ id: 'demo', name: 'demo', enabled: true, masked: 'a•••z' }] });
+    case 'keys':
+      if (method === 'POST') {
+        lastCreatedKey = JSON.parse(body);
+        return response({ item: { id: 'demo2', name: lastCreatedKey.name, enabled: true, scopes: lastCreatedKey.scopes, masked: 'b•••y' }, key: 'agc_created_test_key' });
+      }
+      return response({ keys: [{ id: 'demo', name: 'demo', enabled: true, scopes: ['browser:read', 'browser:probe'], masked: 'a•••z' }] });
     case 'keys/demo/policy':
       if (method === 'GET') return response({ override: { idleTimeoutMin: 15 }, effective: {}, globalDefault: {} });
       lastPolicy = JSON.parse(body);
@@ -163,6 +169,21 @@ async function test() {
   pending.policy(response({ ok: true }));
   await tick();
   assert($('#create-key-form'), 'old save closed the next modal');
+  const presetIds = [...document.querySelectorAll('#ck-presets [data-preset]')].map((b) => b.dataset.preset);
+  assert(presetIds.join(',') === 'panel,openbox,custom', 'expected 3 presets including custom');
+  assert($('#ck-presets [data-preset="panel"]').classList.contains('is-active'), 'panel preset active by default');
+  assert(document.querySelectorAll('#ck-scopes input[type="checkbox"]:checked').length === 4, 'all 4 scopes checked for panel preset');
+  click('#ck-presets [data-preset="openbox"]');
+  assert($('#ck-presets [data-preset="openbox"]').classList.contains('is-active'), 'openbox preset should activate');
+  assert(!$('#ck-scopes input[value="browser:control"]').checked, 'openbox preset should uncheck browser:control');
+  assert(document.querySelectorAll('#ck-scopes input[type="checkbox"]:checked').length === 3, 'openbox preset should check 3 scopes');
+  click('#ck-scopes input[value="browser:control"]');
+  assert($('#ck-presets [data-preset="custom"]').classList.contains('is-active'), 'toggling any scope must switch preset to custom');
+  click('#modal-root [data-close]');
+  click('#keys-tbody .key-meta-row .text-act-btn:nth-of-type(2)');
+  await tick();
+  assert(document.querySelectorAll('#ek-scopes input[type="checkbox"]').length === 4, 'edit modal must render all 4 scope checkboxes');
+  assert($('#ek-scopes input[value="browser:read"]').checked && $('#ek-scopes input[value="browser:probe"]').checked && !$('#ek-scopes input[value="browser:control"]').checked, 'edit modal must reflect key scopes');
   click('#modal-root [data-close]');
   Object.defineProperty(navigator, 'clipboard', { value: null });
   document.execCommand = () => { throw new Error('clipboard denied'); };

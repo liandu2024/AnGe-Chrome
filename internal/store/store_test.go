@@ -202,11 +202,58 @@ func TestMultiKeyLifecycleScopesEnvPolicyAndCrossRowAADTamper(t *testing.T) {
 		t.Fatalf("GetAPIKeyByID(__env__) = %+v ok=%v, want SecretLength=%d", envView, ok, len(envSecret))
 	}
 
-	// All valid API keys carry full permissions regardless of input scope subset
-	for _, sc := range AllScopes {
-		if vk, err := st.VerifyBearerKey(probePlain, "192.0.2.21", sc); err != nil || vk.ID != probeView.ID {
-			t.Fatalf("expected valid key to pass %s: vk=%+v err=%v", sc, vk, err)
-		}
+	if len(probeView.Scopes) != 2 || probeView.Scopes[0] != ScopeBrowserRead || probeView.Scopes[1] != ScopeBrowserProbe {
+		t.Fatalf("probeView.Scopes = %v, want [%s %s]", probeView.Scopes, ScopeBrowserRead, ScopeBrowserProbe)
+	}
+
+	// Scope verification: probe key succeeds on read & probe, fails with InsufficientScopeError on control/launch
+	if vk, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserProbe); err != nil || vk.ID != probeView.ID || len(vk.Scopes) != 2 {
+		t.Fatalf("expected probe key to pass browser:probe with exact scopes: vk=%+v err=%v", vk, err)
+	}
+	var scopeErr *InsufficientScopeError
+	if _, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserControl); !errors.As(err, &scopeErr) || scopeErr.RequiredScope != ScopeBrowserControl {
+		t.Fatalf("expected InsufficientScopeError(browser:control), got: %v", err)
+	}
+	// Combined scope check (e.g. probe with keepTab=true requires probe + launch)
+	if _, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserProbe, ScopeBrowserLaunch); !errors.As(err, &scopeErr) || scopeErr.RequiredScope != ScopeBrowserLaunch {
+		t.Fatalf("expected InsufficientScopeError(browser:launch), got: %v", err)
+	}
+
+	// UpdateAPIKey scopes takes effect immediately for both view and bearer verification
+	updatedProbe, err := st.UpdateAPIKey(probeView.ID, UpdateKeyInput{
+		Scopes: []string{ScopeBrowserRead, ScopeBrowserProbe, ScopeBrowserLaunch},
+	}, "192.0.2.10")
+	if err != nil {
+		t.Fatalf("UpdateAPIKey scopes add launch: %v", err)
+	}
+	if len(updatedProbe.Scopes) != 3 {
+		t.Fatalf("updatedProbe.Scopes = %v, want 3 scopes", updatedProbe.Scopes)
+	}
+	if _, err := st.VerifyBearerKey(probePlain, "192.0.2.21", ScopeBrowserProbe, ScopeBrowserLaunch); err != nil {
+		t.Fatalf("expected updated probe key to pass probe+launch, got: %v", err)
+	}
+	if _, err := st.UpdateAPIKey(probeView.ID, UpdateKeyInput{
+		Scopes: []string{ScopeBrowserRead, ScopeBrowserProbe},
+	}, "192.0.2.10"); err != nil {
+		t.Fatalf("UpdateAPIKey restore probe scopes: %v", err)
+	}
+
+	// Omitted (nil) scopes default to AllScopes for backward compatibility; explicit empty slice is rejected
+	defaultView, defaultPlain, err := st.CreateAPIKey(CreateKeyInput{Name: "Default Full"}, "192.0.2.10")
+	if err != nil {
+		t.Fatalf("CreateAPIKey nil scopes: %v", err)
+	}
+	if len(defaultView.Scopes) != len(AllScopes) {
+		t.Fatalf("nil-scope key got %v, want AllScopes", defaultView.Scopes)
+	}
+	if _, err := st.VerifyBearerKey(defaultPlain, "192.0.2.21", ScopeBrowserControl); err != nil {
+		t.Fatalf("expected nil-scope default key to pass control, got: %v", err)
+	}
+	if _, _, err := st.CreateAPIKey(CreateKeyInput{Name: "Empty Scopes", Scopes: []string{}}, "192.0.2.10"); err == nil {
+		t.Fatal("expected explicit empty scopes slice to fail validation")
+	}
+	if err := st.DeleteAPIKey(defaultView.ID, "192.0.2.10"); err != nil {
+		t.Fatalf("DeleteAPIKey defaultView: %v", err)
 	}
 
 	// Env master key works initially for all scopes, then is rejected when IgnoreEnvAPISecret=true

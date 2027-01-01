@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -151,9 +152,11 @@ func TestStoreVerifyEmbedHMAC_ConstantTimeAndScopeChecks(t *testing.T) {
 		t.Fatal("expected tampered userId to fail")
 	}
 
-	// 5. Any valid API key carries full permissions for embed HMAC
+	// 5. Key lacking browser:launch scope must return *InsufficientScopeError!
 	roSig := computeTestEmbedHMAC(readOnlyPlain, "/_chrome", tsStr, "openbox-diag", false)
-	if vkRO, err := st.VerifyEmbedHMAC("/_chrome", tsStr, "openbox-diag", "", roSig, "127.0.0.1"); err != nil || vkRO == nil {
-		t.Fatalf("expected valid key to pass VerifyEmbedHMAC with full permissions, got vk=%+v err=%v", vkRO, err)
+	_, err = st.VerifyEmbedHMAC("/_chrome", tsStr, "openbox-diag", "", roSig, "127.0.0.1")
+	var scopeErr *InsufficientScopeError
+	if !errors.As(err, &scopeErr) || scopeErr.RequiredScope != ScopeBrowserLaunch {
+		t.Fatalf("expected InsufficientScopeError(browser:launch), got %v", err)
 	}
 }

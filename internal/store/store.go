@@ -1438,12 +1438,15 @@ func (s *Store) CreateAPIKey(in CreateKeyInput, ip string) (APIKeyView, string, 
 	if err != nil {
 		return APIKeyView{}, "", err
 	}
-	if len(in.Scopes) > 0 {
-		if _, err := ValidateScopes(in.Scopes); err != nil {
+	var scopes []string
+	if in.Scopes == nil {
+		scopes = append([]string(nil), AllScopes...)
+	} else {
+		scopes, err = ValidateScopes(in.Scopes)
+		if err != nil {
 			return APIKeyView{}, "", err
 		}
 	}
-	scopes := append([]string(nil), AllScopes...)
 
 	var idBytes [8]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
@@ -1640,12 +1643,14 @@ func (s *Store) UpdateAPIKey(id string, in UpdateKeyInput, ip string) (APIKeyVie
 		}
 	}
 	if in.Scopes != nil {
-		if len(in.Scopes) > 0 {
-			if _, err := ValidateScopes(in.Scopes); err != nil {
-				return APIKeyView{}, err
-			}
+		scopes, err := ValidateScopes(in.Scopes)
+		if err != nil {
+			return APIKeyView{}, err
 		}
-		updated.Scopes = append([]string(nil), AllScopes...)
+		if !stringSlicesEqual(effectiveKeyScopes(updated.Scopes), scopes) {
+			changes = append(changes, "权限=["+strings.Join(shortScopes(scopes), ",")+"]")
+		}
+		updated.Scopes = scopes
 	}
 	if in.Enabled != nil && *in.Enabled != updated.Enabled {
 		updated.Enabled = *in.Enabled
@@ -1838,7 +1843,7 @@ func (s *Store) SetIgnoreEnvAPISecret(ignore bool, ip string) error {
 }
 
 // VerifyBearerKey authenticates token in constant time against stored API keys (and .env master key if enabled),
-// checks enabled/expiry state, and updates usage counters. All valid keys carry all browser scopes.
+// checks enabled/expiry state and required scopes, and updates usage counters.
 func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string) (*VerifiedKey, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -1892,6 +1897,16 @@ func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string
 		return nil, ErrInvalidBearer
 	}
 
+	recScopes := effectiveKeyScopes(rec.Scopes)
+	for _, reqScope := range requiredScopes {
+		if reqScope == "" {
+			continue
+		}
+		if !containsScope(recScopes, reqScope) {
+			return nil, &InsufficientScopeError{RequiredScope: reqScope}
+		}
+	}
+
 	rec.UseCount++
 	rec.LastUsedAt = nowUnix
 	rec.LastUsedIP = clientIP
@@ -1903,7 +1918,7 @@ func (s *Store) VerifyBearerKey(token, clientIP string, requiredScopes ...string
 		Caller:    rec.Caller,
 		Namespace: rec.Namespace,
 		IsEnv:     false,
-		Scopes:    append([]string(nil), AllScopes...),
+		Scopes:    recScopes,
 	}, nil
 }
 
@@ -2664,7 +2679,7 @@ func (s *Store) toKeyViewLocked(rec APIKeyRecord, nowUnix int64) APIKeyView {
 		Masked:             maskPrefixSuffix(rec.Prefix, rec.Suffix),
 		SecretLength:       secretLen,
 		SealState:          sealState,
-		Scopes:             append([]string(nil), AllScopes...),
+		Scopes:             effectiveKeyScopes(rec.Scopes),
 		Enabled:            rec.Enabled,
 		Expired:            expired,
 		HasCustomPolicy:    hasCustom,
@@ -2675,6 +2690,25 @@ func (s *Store) toKeyViewLocked(rec APIKeyRecord, nowUnix int64) APIKeyView {
 		LastUsedIP:         rec.LastUsedIP,
 		UseCount:           rec.UseCount,
 	}
+}
+
+func effectiveKeyScopes(raw []string) []string {
+	if len(raw) == 0 {
+		return append([]string(nil), AllScopes...)
+	}
+	return append([]string(nil), raw...)
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func extractPrefixSuffix(secret string) (string, string) {

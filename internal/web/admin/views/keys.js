@@ -82,6 +82,7 @@ const getPresets = () => [
     id: 'panel',
     title: t('keys.presetPanelTitle'),
     sub: t('keys.presetPanelSub'),
+    scopes: ['browser:read', 'browser:launch', 'browser:control', 'browser:probe'],
     defaultName: 'AnGe-Panel',
     defaultNs: 'ange-panel',
     caller: 'ange-panel',
@@ -90,11 +91,71 @@ const getPresets = () => [
     id: 'openbox',
     title: t('keys.presetOpenboxTitle'),
     sub: t('keys.presetOpenboxSub'),
+    scopes: ['browser:read', 'browser:launch', 'browser:probe'],
     defaultName: 'Open-Box',
     defaultNs: 'open-box',
     caller: 'open-box',
   },
+  {
+    id: 'custom',
+    title: t('keys.presetCustomTitle'),
+    sub: t('keys.presetCustomSub'),
+    scopes: null,
+    defaultName: '',
+    defaultNs: '',
+    caller: '',
+  },
 ];
+
+const getScopeMeta = () => [
+  { id: 'browser:read', short: 'read', desc: t('keys.scopeReadDesc') },
+  { id: 'browser:launch', short: 'launch', desc: t('keys.scopeLaunchDesc') },
+  { id: 'browser:control', short: 'control', desc: t('keys.scopeControlDesc') },
+  { id: 'browser:probe', short: 'probe', desc: t('keys.scopeProbeDesc') },
+];
+
+const canonicalizeScopes = (scopes) => {
+  const set = new Set(Array.isArray(scopes) ? scopes : []);
+  return ALL_SCOPES.filter((sc) => set.has(sc));
+};
+
+const isAllScopes = (scopes) => canonicalizeScopes(scopes).length === ALL_SCOPES.length;
+
+// Shared scope checkbox renderer reused by both Create Key and Edit Key modals.
+function renderScopeCheckboxes(boxEl, selectedScopes, onChange) {
+  if (!boxEl) return;
+  boxEl.innerHTML = '';
+  getScopeMeta().forEach((sm) => {
+    const lbl = document.createElement('label');
+    lbl.className = 'scope-check-item';
+
+    const left = document.createElement('span');
+    left.className = 'scope-check-left';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'scope-check-input';
+    cb.value = sm.id;
+    cb.checked = selectedScopes.has(sm.id);
+    cb.onchange = () => {
+      if (cb.checked) selectedScopes.add(sm.id);
+      else selectedScopes.delete(sm.id);
+      if (typeof onChange === 'function') onChange(sm.id, cb.checked);
+    };
+
+    const code = document.createElement('code');
+    code.className = 'mono scope-check-code';
+    code.textContent = sm.id;
+    left.append(cb, code);
+
+    const desc = document.createElement('span');
+    desc.className = 'scope-check-desc';
+    desc.textContent = sm.desc;
+
+    lbl.append(left, desc);
+    boxEl.appendChild(lbl);
+  });
+}
 
 function validateNamespaceInput(raw) {
   const ns = (raw || '').trim().toLowerCase();
@@ -512,6 +573,9 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
 
   const openEditKeyModal = (keyItem) => {
     openModal((dialog) => {
+      const initialScopes = canonicalizeScopes(keyItem.scopes);
+      const selectedScopes = new Set(initialScopes.length > 0 ? initialScopes : ALL_SCOPES);
+
       dialog.innerHTML = `
         <div class="modal-head">
           <h3 class="modal-title">${t('keys.editTitle')}</h3>
@@ -532,6 +596,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
               <label class="field-label" for="ek-caller">${t('keys.fieldCallerOpt')}</label>
               <input class="input mono" id="ek-caller" type="text" maxlength="64" placeholder="${t('keys.callerPlaceholder')}" />
             </div>
+            <div class="field">
+              <span class="field-label">${t('keys.fieldScopes')}</span>
+              <div class="scope-check-list" id="ek-scopes"></div>
+            </div>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-cancel>${t('common.cancel')}</button>
@@ -543,10 +611,12 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       const nameInput = dialog.querySelector('#ek-name');
       const nsInput = dialog.querySelector('#ek-namespace');
       const callerInput = dialog.querySelector('#ek-caller');
+      const scopesBox = dialog.querySelector('#ek-scopes');
 
       nameInput.value = keyItem.name || '';
       nsInput.value = keyItem.namespace || '';
       callerInput.value = keyItem.caller || '';
+      renderScopeCheckboxes(scopesBox, selectedScopes);
 
       dialog.querySelector('[data-close]').onclick = closeModal;
       dialog.querySelector('[data-cancel]').onclick = closeModal;
@@ -567,6 +637,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           nsInput.focus();
           return;
         }
+        if (selectedScopes.size === 0) {
+          showToast(t('keys.scopeRequiredWarn'), 'warn');
+          return;
+        }
         const submitBtn = dialog.querySelector('button[type="submit"]');
         submitBtn.disabled = true;
         try {
@@ -574,7 +648,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             name,
             caller,
             namespace: nsCheck.value,
-            scopes: ALL_SCOPES,
+            scopes: canonicalizeScopes(Array.from(selectedScopes)),
           });
           if (disposed) return;
           if (dialog.isConnected) closeModal();
@@ -1810,6 +1884,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       const scWrap = document.createElement('div');
       scWrap.style.display = 'inline-flex';
       scWrap.style.alignItems = 'center';
+      scWrap.style.flexWrap = 'wrap';
       scWrap.style.gap = '5px';
 
       const stDot = document.createElement('span');
@@ -1817,12 +1892,30 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       stDot.title = k.expired ? t('keys.statusExpired') : (k.enabled ? t('keys.statusEnabled') : t('keys.statusDisabled'));
       scWrap.appendChild(stDot);
 
-      const sp = document.createElement('span');
-      sp.className = k.enabled && !k.expired ? 'scope-tag mono' : 'scope-tag';
-      sp.textContent = k.expired
-        ? t('keys.statusExpired')
-        : (k.enabled ? t('keys.allPermissions') : t('keys.statusDisabled'));
-      scWrap.appendChild(sp);
+      const keyScopes = canonicalizeScopes(k.scopes);
+      if (k.expired || !k.enabled) {
+        const sp = document.createElement('span');
+        sp.className = 'scope-tag';
+        sp.textContent = k.expired ? t('keys.statusExpired') : t('keys.statusDisabled');
+        if (keyScopes.length > 0) sp.title = keyScopes.join(', ');
+        scWrap.appendChild(sp);
+      } else if (keyScopes.length === 0 || isAllScopes(keyScopes)) {
+        const sp = document.createElement('span');
+        sp.className = 'scope-tag mono';
+        sp.textContent = t('keys.allPermissions');
+        sp.title = ALL_SCOPES.join(', ');
+        scWrap.appendChild(sp);
+      } else {
+        const scopeMetaMap = new Map(getScopeMeta().map((m) => [m.id, m]));
+        keyScopes.forEach((sc) => {
+          const meta = scopeMetaMap.get(sc);
+          const sp = document.createElement('span');
+          sp.className = 'scope-tag mono';
+          sp.textContent = meta ? meta.short : sc.replace(/^browser:/, '');
+          sp.title = meta ? `${sc} — ${meta.desc}` : sc;
+          scWrap.appendChild(sp);
+        });
+      }
       tdScopes.appendChild(scWrap);
 
       const tdLast = document.createElement('td');
@@ -1947,6 +2040,7 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
     openModal((dialog) => {
       let activePreset = 'panel';
       const presets = getPresets();
+      const selectedScopes = new Set(presets[0].scopes);
 
       dialog.innerHTML = `
         <div class="modal-head">
@@ -1958,6 +2052,10 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             <div class="field">
               <span class="field-label">${t('keys.fieldPreset')}</span>
               <div class="preset-grid" id="ck-presets"></div>
+            </div>
+            <div class="field">
+              <span class="field-label">${t('keys.fieldFineScopes')}</span>
+              <div class="scope-check-list" id="ck-scopes"></div>
             </div>
             <div class="field">
               <label class="field-label" for="ck-name">${t('keys.fieldName')}</label>
@@ -1991,19 +2089,25 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
       const callerInput = dialog.querySelector('#ck-caller');
       const nsInput = dialog.querySelector('#ck-namespace');
       const presetBox = dialog.querySelector('#ck-presets');
+      const scopesBox = dialog.querySelector('#ck-scopes');
 
       const isPresetValue = (val, field) =>
-        !val || presets.some((item) => item[field] === val);
+        !val || presets.some((item) => item[field] && item[field] === val);
 
       const paintPresets = () => {
         presetBox.innerHTML = '';
         presets.forEach((p) => {
           const btn = document.createElement('button');
           btn.type = 'button';
+          btn.dataset.preset = p.id;
           btn.className = p.id === activePreset ? 'preset-btn is-active' : 'preset-btn';
           btn.innerHTML = `<span class="preset-btn-title">${p.title}</span><span class="preset-btn-sub">${p.sub}</span>`;
           btn.onclick = () => {
             activePreset = p.id;
+            if (Array.isArray(p.scopes)) {
+              selectedScopes.clear();
+              p.scopes.forEach((s) => selectedScopes.add(s));
+            }
             callerInput.value = p.caller;
             if (isPresetValue(nameInput.value.trim(), 'defaultName')) {
               nameInput.value = p.defaultName;
@@ -2011,15 +2115,25 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
             if (isPresetValue(nsInput.value.trim(), 'defaultNs')) {
               nsInput.value = p.defaultNs;
             }
-            paintPresets();
+            paintPresetsAndScopes();
           };
           presetBox.appendChild(btn);
         });
       };
 
+      const paintPresetsAndScopes = () => {
+        paintPresets();
+        renderScopeCheckboxes(scopesBox, selectedScopes, () => {
+          if (activePreset !== 'custom') {
+            activePreset = 'custom';
+            paintPresets();
+          }
+        });
+      };
+
       nameInput.value = presets[0].defaultName;
       nsInput.value = presets[0].defaultNs;
-      paintPresets();
+      paintPresetsAndScopes();
       dialog.querySelector('[data-close]').onclick = closeModal;
       dialog.querySelector('[data-cancel]').onclick = closeModal;
       nameInput.focus();
@@ -2039,13 +2153,17 @@ curl -fsSL -X POST "${origin}/api/v1/probe" \\
           nsInput.focus();
           return;
         }
+        if (selectedScopes.size === 0) {
+          showToast(t('keys.scopeRequiredWarn'), 'warn');
+          return;
+        }
         const submitBtn = dialog.querySelector('button[type="submit"]');
         submitBtn.disabled = true;
         try {
           const payload = {
             name,
             caller,
-            scopes: ALL_SCOPES,
+            scopes: canonicalizeScopes(Array.from(selectedScopes)),
             expiresInDays,
           };
           if (nsCheck.value) payload.namespace = nsCheck.value;

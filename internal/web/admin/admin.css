@@ -1803,6 +1803,60 @@ input[type="radio"] {
   }
 }
 
+/* Granular API Key Scope Checkboxes (shared by Create & Edit key modals) */
+.scope-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+}
+.scope-check-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.scope-check-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.scope-check-input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.scope-check-code {
+  font-weight: 600;
+  color: var(--ink);
+}
+.scope-check-desc {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  text-align: right;
+}
+@media (max-width: 600px) {
+  .scope-check-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .scope-check-desc {
+    text-align: left;
+    padding-left: 23px;
+  }
+}
+
 /* Compact Switch Grid (Sync Types & Policy Modal) */
 .stream-switch-grid {
   display: grid;

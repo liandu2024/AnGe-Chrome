@@ -189,10 +189,10 @@ func computeEmbedHMAC(secret, prefix, tsRaw, userID string) []byte {
 
 // VerifyEmbedHMAC authenticates an X-AnGe-Embed-* request in constant time over active API keys
 // (and the .env master secret when enabled) using HMAC-SHA256(plainKey, prefix + "\n" + ts + "\n" + userId).
-// Valid keys carry all browser scopes. Keep the parameter for compatibility.
+// By default it requires ScopeBrowserLaunch when requiredScopes is empty.
 func (s *Store) VerifyEmbedHMAC(
 	prefix, tsRaw, userID, keyIDHint, sigRaw, clientIP string,
-	_ ...string,
+	requiredScopes ...string,
 ) (*VerifiedKey, error) {
 	cleanPrefix, err := ValidateEmbedPrefix(prefix)
 	if err != nil {
@@ -225,6 +225,9 @@ func (s *Store) VerifyEmbedHMAC(
 		return nil, ErrInvalidEmbedAuth
 	}
 
+	if len(requiredScopes) == 0 {
+		requiredScopes = []string{ScopeBrowserLaunch}
+	}
 	hint := strings.TrimSpace(keyIDHint)
 
 	type keyCandidate struct {
@@ -324,6 +327,15 @@ func (s *Store) VerifyEmbedHMAC(
 	if !rec.Enabled || rec.Namespace != matched.namespace || (rec.ExpiresAt != nil && nowUnix >= *rec.ExpiresAt) {
 		return nil, ErrInvalidEmbedAuth
 	}
+	recScopes := effectiveKeyScopes(rec.Scopes)
+	for _, reqScope := range requiredScopes {
+		if reqScope == "" {
+			continue
+		}
+		if !containsScope(recScopes, reqScope) {
+			return nil, &InsufficientScopeError{RequiredScope: reqScope}
+		}
+	}
 	rec.UseCount++
 	if nowUnix-rec.LastUsedAt >= 30 || rec.LastUsedIP != clientIP {
 		rec.LastUsedAt = nowUnix
@@ -337,6 +349,6 @@ func (s *Store) VerifyEmbedHMAC(
 		Caller:    rec.Caller,
 		Namespace: matched.namespace,
 		IsEnv:     false,
-		Scopes:    append([]string(nil), AllScopes...),
+		Scopes:    recScopes,
 	}, nil
 }
